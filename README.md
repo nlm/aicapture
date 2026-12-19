@@ -274,6 +274,9 @@ are separate rows). A row becomes visible as pending when the request body is
 complete and is upserted when the exchange finishes or is finalized as
 `incomplete` after an idle timeout.
 
+See [`docs/ROADMAP.md`](docs/ROADMAP.md) for deferred improvements and follow-up
+checks.
+
 ## Privacy
 
 `aicapture` never persists request or response bodies, header values, API keys,
