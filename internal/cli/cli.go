@@ -12,9 +12,12 @@ import (
 	"syscall"
 	"time"
 
+	tea "github.com/charmbracelet/bubbletea"
+
 	"aicapture/internal/config"
 	"aicapture/internal/probes"
 	"aicapture/internal/store"
+	"aicapture/internal/tui"
 )
 
 func usage(w io.Writer) {
@@ -247,12 +250,32 @@ func runDoctorCmd(args []string, stdout, stderr io.Writer) int {
 func runTUICmd(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("tui", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	_ = fs.String("config", "", "config file path")
-	_ = fs.String("db", "", "SQLite database path")
-	_ = fs.String("since", "24h", "initial time window")
+	configPath := fs.String("config", "", "config file path")
+	dbFlag := fs.String("db", "", "SQLite database path")
+	sinceStr := fs.String("since", "24h", "initial time window")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	fmt.Fprintln(stderr, "aicapture tui: tui not implemented")
-	return 1
+	since, err := ParseSince(*sinceStr)
+	if err != nil {
+		fmt.Fprintf(stderr, "aicapture tui: %v\n", err)
+		return 2
+	}
+	_, dbPath, err := resolveConfig(*configPath, *dbFlag)
+	if err != nil {
+		fmt.Fprintf(stderr, "aicapture tui: %v\n", err)
+		return 1
+	}
+	st, err := store.OpenReadOnly(dbPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "aicapture tui: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+	model := tui.NewModel(tui.NewStoreSource(st), tui.Options{DBPath: dbPath, Since: since})
+	if _, err := tea.NewProgram(model, tea.WithAltScreen()).Run(); err != nil {
+		fmt.Fprintf(stderr, "aicapture tui: %v\n", err)
+		return 1
+	}
+	return 0
 }
