@@ -32,8 +32,10 @@ type Record struct {
 }
 
 type Parser struct {
-	r       *bufio.Reader
-	skipped int
+	r           *bufio.Reader
+	skipped     int
+	pushback    string
+	hasPushback bool
 }
 
 func NewParser(r io.Reader) *Parser {
@@ -41,6 +43,21 @@ func NewParser(r io.Reader) *Parser {
 }
 
 func (p *Parser) Skipped() int { return p.skipped }
+
+func (p *Parser) nextLine() (string, error) {
+	if p.hasPushback {
+		p.hasPushback = false
+		line := p.pushback
+		p.pushback = ""
+		return line, nil
+	}
+	return p.readLine()
+}
+
+func (p *Parser) unreadLine(line string) {
+	p.pushback = line
+	p.hasPushback = true
+}
 
 func (p *Parser) readLine() (string, error) {
 	line, err := p.r.ReadString('\n')
@@ -54,7 +71,7 @@ func (p *Parser) readLine() (string, error) {
 
 func (p *Parser) Next() (*Record, error) {
 	for {
-		line, err := p.readLine()
+		line, err := p.nextLine()
 		if err != nil {
 			return nil, io.EOF
 		}
@@ -70,7 +87,7 @@ func (p *Parser) Next() (*Record, error) {
 		}
 		var payload string
 		for {
-			payload, err = p.readLine()
+			payload, err = p.nextLine()
 			if err != nil {
 				return nil, io.EOF
 			}
@@ -79,11 +96,13 @@ func (p *Parser) Next() (*Record, error) {
 			}
 		}
 		if len(payload) != int(rec.Length)*2 {
+			p.unreadLine(payload)
 			p.skipped++
 			continue
 		}
 		data, err := hex.DecodeString(payload)
 		if err != nil {
+			p.unreadLine(payload)
 			p.skipped++
 			continue
 		}

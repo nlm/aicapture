@@ -26,3 +26,7 @@ func (s *storeSource) Aggregates(q store.Query) ([]store.AggregateRow, error) {
 func (s *storeSource) RecentOps(since time.Time, limit int) ([]store.OpEvent, error) {
 	return s.st.RecentOps(since, limit)
 }
+
+func (s *storeSource) LatestProbeOps() ([]store.OpEvent, error) {
+	return s.st.LatestProbeOps()
+}

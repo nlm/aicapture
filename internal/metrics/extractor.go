@@ -60,6 +60,8 @@ type exchangeState struct {
 	contentTypeSSE bool
 	respBytes      int64
 	respBuf        []byte
+	respComplete   bool
+	respEndAt      time.Time
 
 	firstTokenAt time.Time
 	lastTokenAt  time.Time
@@ -108,25 +110,38 @@ func (x *Extractor) getState(exchangeID string) *exchangeState {
 	return x.states[exchangeID]
 }
 
-func (x *Extractor) handleRequestHeaders(ev httpstream.Event) []Record {
-	if ev.Request == nil {
-		return nil
+func (x *Extractor) ensureState(ev httpstream.Event) *exchangeState {
+	if st := x.states[ev.ExchangeID]; st != nil {
+		return st
 	}
 	st := &exchangeState{
 		connID:    ev.ConnectionID,
 		streamID:  ev.StreamID,
-		protocol:  ev.Request.Protocol,
 		startedAt: ev.Time,
-		host:      ev.Request.Host,
-		path:      ev.Request.Path,
-		method:    ev.Request.Method,
 		pid:       ev.PID,
 		pname:     ev.PName,
-		candidate: endpointMatches(ev.Request.Path, x.opt.EndpointPatterns),
-		provider:  providerFor(ev.Request.Host, x.opt.Providers),
-		endpoint:  stripQuery(ev.Request.Path),
 	}
 	x.states[ev.ExchangeID] = st
+	return st
+}
+
+func (x *Extractor) handleRequestHeaders(ev httpstream.Event) []Record {
+	if ev.Request == nil {
+		return nil
+	}
+	st := x.ensureState(ev)
+	st.connID = ev.ConnectionID
+	st.streamID = ev.StreamID
+	st.protocol = ev.Request.Protocol
+	st.startedAt = ev.Time
+	st.host = ev.Request.Host
+	st.path = ev.Request.Path
+	st.method = ev.Request.Method
+	st.pid = ev.PID
+	st.pname = ev.PName
+	st.candidate = endpointMatches(ev.Request.Path, x.opt.EndpointPatterns)
+	st.provider = providerFor(ev.Request.Host, x.opt.Providers)
+	st.endpoint = stripQuery(ev.Request.Path)
 	return nil
 }
 
@@ -156,15 +171,7 @@ func (x *Extractor) handleRequestBodyComplete(ev httpstream.Event) []Record {
 		return nil
 	}
 	st.requestSentAt = ev.Time
-	var obj map[string]any
-	if len(st.reqBuf) > 0 && json.Unmarshal(st.reqBuf, &obj) == nil {
-		if s, ok := obj["model"].(string); ok {
-			st.model = s
-		}
-		if b, ok := obj["stream"].(bool); ok {
-			st.stream = b
-		}
-	}
+	applyRequestJSON(st)
 	detect := x.opt.DetectAnyModelJSON && strings.EqualFold(st.method, "POST") && st.model != ""
 	if !st.candidate && !detect {
 		st.ignored = true
@@ -190,12 +197,36 @@ func (x *Extractor) handleRequestBodyComplete(ev httpstream.Event) []Record {
 		RequestBytes:  st.reqBytes,
 		RequestSentAt: st.requestSentAt,
 	}
-	return []Record{pending}
+	records := []Record{pending}
+	if st.respComplete {
+		records = append(records, x.finalize(ev.ExchangeID, st, st.respEndAt))
+		delete(x.states, ev.ExchangeID)
+	}
+	return records
+}
+
+func applyRequestJSON(st *exchangeState) {
+	var obj map[string]any
+	if len(st.reqBuf) == 0 || json.Unmarshal(st.reqBuf, &obj) != nil {
+		return
+	}
+	if s, ok := obj["model"].(string); ok {
+		st.model = s
+	}
+	if b, ok := obj["stream"].(bool); ok {
+		st.stream = st.stream || b
+	}
 }
 
 func (x *Extractor) handleResponseHeaders(ev httpstream.Event) []Record {
-	st := x.getState(ev.ExchangeID)
-	if st == nil || st.ignored || !st.recognized || ev.Response == nil {
+	if ev.Response == nil {
+		return nil
+	}
+	if ev.Response.Status >= 100 && ev.Response.Status < 200 && ev.Response.Status != 101 {
+		return nil
+	}
+	st := x.ensureState(ev)
+	if st.ignored {
 		return nil
 	}
 	st.status = ev.Response.Status
@@ -209,8 +240,8 @@ func (x *Extractor) handleResponseHeaders(ev httpstream.Event) []Record {
 }
 
 func (x *Extractor) handleResponseBodyChunk(ev httpstream.Event) []Record {
-	st := x.getState(ev.ExchangeID)
-	if st == nil || st.ignored || !st.recognized {
+	st := x.ensureState(ev)
+	if st.ignored {
 		return nil
 	}
 	st.respBytes += int64(len(ev.Data))
@@ -226,10 +257,14 @@ func (x *Extractor) handleResponseBodyChunk(ev httpstream.Event) []Record {
 }
 
 func (x *Extractor) handleSSE(ev httpstream.Event) []Record {
-	st := x.getState(ev.ExchangeID)
-	if st == nil || st.ignored || !st.recognized || ev.SSE == nil {
+	if ev.SSE == nil {
 		return nil
 	}
+	st := x.ensureState(ev)
+	if st.ignored {
+		return nil
+	}
+	st.stream = true
 	out := parseSSE(*ev.SSE)
 	if out.Model != "" {
 		st.model = out.Model
@@ -263,6 +298,11 @@ func (x *Extractor) handleSSE(ev httpstream.Event) []Record {
 		st.runes += out.Runes
 	}
 	if out.Done {
+		st.respComplete = true
+		st.respEndAt = ev.Time
+		if !st.recognized {
+			return nil
+		}
 		rec := x.finalize(ev.ExchangeID, st, ev.Time)
 		delete(x.states, ev.ExchangeID)
 		return []Record{rec}
@@ -271,12 +311,17 @@ func (x *Extractor) handleSSE(ev httpstream.Event) []Record {
 }
 
 func (x *Extractor) handleResponseBodyComplete(ev httpstream.Event) []Record {
-	st := x.getState(ev.ExchangeID)
-	if st == nil || st.ignored || !st.recognized {
+	st := x.ensureState(ev)
+	if st.ignored {
 		return nil
 	}
 	if !st.contentTypeSSE {
 		parseResponseJSON(st)
+	}
+	st.respComplete = true
+	st.respEndAt = ev.Time
+	if !st.recognized {
+		return nil
 	}
 	rec := x.finalize(ev.ExchangeID, st, ev.Time)
 	delete(x.states, ev.ExchangeID)
@@ -285,8 +330,24 @@ func (x *Extractor) handleResponseBodyComplete(ev httpstream.Event) []Record {
 
 func (x *Extractor) handleError(ev httpstream.Event) []Record {
 	st := x.getState(ev.ExchangeID)
-	if st == nil || st.ignored || !st.recognized {
+	if st == nil {
 		return nil
+	}
+	if st.ignored {
+		delete(x.states, ev.ExchangeID)
+		return nil
+	}
+	if !st.recognized {
+		applyRequestJSON(st)
+		detect := x.opt.DetectAnyModelJSON && strings.EqualFold(st.method, "POST") && st.model != ""
+		if !st.candidate && !detect {
+			delete(x.states, ev.ExchangeID)
+			return nil
+		}
+		if st.requestSentAt.IsZero() {
+			st.requestSentAt = st.startedAt
+		}
+		st.recognized = true
 	}
 	if st.transportErr == "" {
 		if ev.Err != nil {
@@ -295,7 +356,11 @@ func (x *Extractor) handleError(ev httpstream.Event) []Record {
 			st.transportErr = "error"
 		}
 	}
-	rec := x.finalize(ev.ExchangeID, st, ev.Time)
+	endAt := ev.Time
+	if endAt.IsZero() {
+		endAt = time.Now()
+	}
+	rec := x.finalize(ev.ExchangeID, st, endAt)
 	delete(x.states, ev.ExchangeID)
 	return []Record{rec}
 }

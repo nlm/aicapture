@@ -122,10 +122,18 @@ with a 2 second backoff.
 
 ## Deployment
 
-### Root systemd service
+### systemd service
 
-Running `aicapture watch` as root is the simplest deployment. A ready-to-adapt
-unit is in [`examples/aicapture.service`](examples/aicapture.service).
+The ready-to-adapt unit in [`examples/aicapture.service`](examples/aicapture.service)
+runs as the unprivileged `aicapture` user with ambient capabilities and explicit
+`--db /var/lib/aicapture/aicapture.db` paths. `StateDirectory=aicapture` and
+`ConfigurationDirectory=aicapture` create `/var/lib/aicapture` and
+`/etc/aicapture` before startup, and `aicapture` honors the resulting
+`STATE_DIRECTORY` and `CONFIGURATION_DIRECTORY` variables for non-root defaults.
+
+To run as root instead, remove `User=`, `Group=`, and `AmbientCapabilities=` from
+the unit and point `--config`/`--db` at the root defaults
+(`/etc/aicapture/config.toml`, `/var/lib/aicapture/aicapture.db`).
 
 ### Ambient capabilities (non-root)
 
@@ -143,10 +151,21 @@ because the spawned `ecapture` binary would not inherit them.
 ### Database path and permissions
 
 The store creates the database directory with mode `0750` and the database file
-with mode `0640`. SQLite runs in WAL mode so `watch` can write while `report`
-and `tui` read concurrently in read-only mode. With a dedicated user, make the
-database group readable (for example group `aicapture`) so unprivileged users
-can run `aicapture report` and `aicapture tui`.
+with mode `0640`. If a group named `aicapture` exists, the store also attempts
+to set group ownership on the directory, database, and `-wal`/`-shm` files so
+group members can read them. SQLite runs in WAL mode so `watch` can write while
+`report` and `tui` open the database read-only concurrently. With a dedicated
+user, keep the database group readable (for example group `aicapture`) so
+unprivileged users can run `aicapture report` and `aicapture tui`.
+
+SQLite still needs a writable directory to create `-shm` while a WAL is active.
+While `watch` is running, a read-only `report`/`tui` only needs read access to
+the DB, WAL, and SHM files. When `watch` is stopped and a clean checkpoint has
+removed the WAL, `OpenReadOnly` falls back to an immutable read-only open so
+reads work from a non-writable directory. If a non-empty `-wal` exists with no
+writer and the state directory is not group-writable, `report`/`tui` exit with
+an actionable error: run them as root, make the state directory group-writable
+(for example `0770`), or keep `watch` running.
 
 ## Commands
 

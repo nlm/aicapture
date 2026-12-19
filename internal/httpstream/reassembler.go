@@ -17,6 +17,10 @@ type connParser interface {
 	close(at time.Time)
 }
 
+type idleSweeper interface {
+	sweepIdle(now time.Time, idle time.Duration)
+}
+
 type pendingChunk struct {
 	data  []byte
 	at    time.Time
@@ -247,6 +251,10 @@ func (r *Reassembler) Sweep(now time.Time, idle time.Duration) {
 		if now.Sub(s.lastActivity) > idle {
 			r.closeConn(connID, s, now)
 			delete(r.conns, connID)
+			continue
+		}
+		if sw, ok := s.parser.(idleSweeper); ok {
+			sw.sweepIdle(now, idle)
 		}
 	}
 }

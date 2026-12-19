@@ -53,7 +53,7 @@ func Defaults() Config {
 
 func Load(path string) (Config, error) {
 	cfg := Defaults()
-	_, err := toml.DecodeFile(path, &cfg)
+	meta, err := toml.DecodeFile(path, &cfg)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			cfg.ApplyDefaults()
@@ -61,7 +61,12 @@ func Load(path string) (Config, error) {
 		}
 		return Config{}, fmt.Errorf("load config %s: %w", path, err)
 	}
+	explicitRetention := meta.IsDefined("retention_days")
+	retention := cfg.RetentionDays
 	cfg.ApplyDefaults()
+	if explicitRetention {
+		cfg.RetentionDays = retention
+	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -107,6 +112,19 @@ func ResolvePaths(flagConfig, flagDB string, getenv func(string) string, isRoot 
 			dbPath = "/var/lib/aicapture/aicapture.db"
 		}
 		return Paths{Config: configPath, DB: dbPath}
+	}
+	if configPath == "" {
+		if dir := getenv("CONFIGURATION_DIRECTORY"); dir != "" {
+			configPath = strings.TrimSuffix(dir, "/") + "/config.toml"
+		}
+	}
+	if dbPath == "" {
+		if dir := getenv("STATE_DIRECTORY"); dir != "" {
+			if idx := strings.IndexByte(dir, ':'); idx >= 0 {
+				dir = dir[:idx]
+			}
+			dbPath = strings.TrimSuffix(dir, "/") + "/aicapture.db"
+		}
 	}
 	cfgBase := getenv("XDG_CONFIG_HOME")
 	if cfgBase == "" {

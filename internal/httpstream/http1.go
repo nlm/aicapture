@@ -197,6 +197,7 @@ func (c *http1Conn) parseRequests(at time.Time) {
 				Headers:  map[string][]string(req.Header),
 			}
 			c.emit(ex, EventRequestHeaders, at, func(ev *Event) { ev.Request = meta })
+			c.maybeParseResponses(at)
 			mode, length, ferr := framing(req.Header, false, false, hasChunked(req.TransferEncoding))
 			if ferr != nil {
 				c.emit(ex, EventError, at, func(ev *Event) { ev.Err = ferr })
@@ -209,6 +210,7 @@ func (c *http1Conn) parseRequests(at time.Time) {
 			}
 			if mode == bodyNone || length == 0 {
 				c.emit(ex, EventRequestBodyComplete, at, nil)
+				c.maybeParseResponses(at)
 				continue
 			}
 			c.reqActive = ex
@@ -230,6 +232,7 @@ func (c *http1Conn) parseRequests(at time.Time) {
 			if ex.reqRemaining == 0 {
 				c.emit(ex, EventRequestBodyComplete, at, nil)
 				c.reqActive = nil
+				c.maybeParseResponses(at)
 				continue
 			}
 			return
@@ -253,6 +256,7 @@ func (c *http1Conn) parseRequests(at time.Time) {
 				c.reqBuf = ex.reqChunk.takeRest()
 				c.emit(ex, EventRequestBodyComplete, at, nil)
 				c.reqActive = nil
+				c.maybeParseResponses(at)
 				continue
 			}
 			return
@@ -394,11 +398,18 @@ func (c *http1Conn) popFirst() {
 	}
 }
 
+func (c *http1Conn) maybeParseResponses(at time.Time) {
+	if len(c.respBuf) > 0 && len(c.pending) > 0 {
+		c.parseResponses(at)
+	}
+}
+
 func (c *http1Conn) close(at time.Time) {
 	if c.closed {
 		return
 	}
 	c.closed = true
+	c.maybeParseResponses(at)
 	if c.reqActive != nil {
 		ex := c.reqActive
 		c.reqActive = nil

@@ -86,7 +86,11 @@ func (m Model) watchAge() string {
 }
 
 func (m Model) probeStatuses() string {
-	ops := append([]store.OpEvent(nil), m.ops...)
+	source := m.probeOps
+	if source == nil {
+		source = m.ops
+	}
+	ops := append([]store.OpEvent(nil), source...)
 	sort.SliceStable(ops, func(i, j int) bool { return ops[i].Time.After(ops[j].Time) })
 	states := make(map[string]string)
 	for _, op := range ops {

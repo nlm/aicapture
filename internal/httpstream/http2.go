@@ -31,14 +31,15 @@ type h2HeaderAccum struct {
 }
 
 type h2Stream struct {
-	id          uint32
-	reqHeaders  bool
-	reqEnded    bool
-	respHeaders bool
-	respEnded   bool
-	badEncoding bool
-	errored     bool
-	sse         *SSEParser
+	id           uint32
+	reqHeaders   bool
+	reqEnded     bool
+	respHeaders  bool
+	respEnded    bool
+	badEncoding  bool
+	errored      bool
+	lastActivity time.Time
+	sse          *SSEParser
 }
 
 type http2Conn struct {
@@ -217,6 +218,7 @@ func (c *http2Conn) handleFrame(direction string, typ, flags byte, streamID uint
 		}
 		data = data[:len(data)-padLen]
 		st := c.getStream(streamID)
+		st.lastActivity = at
 		if !st.errored {
 			if len(data) > 0 {
 				cp := append([]byte(nil), data...)
@@ -250,6 +252,7 @@ func (c *http2Conn) handleFrame(direction string, typ, flags byte, streamID uint
 		}
 		code := binary.BigEndian.Uint32(payload[:4])
 		st := c.getStream(streamID)
+		st.lastActivity = at
 		st.errored = true
 		st.reqEnded = true
 		st.respEnded = true
@@ -274,6 +277,7 @@ func (c *http2Conn) finishHeaders(direction string, streamID uint32, block []byt
 		return false
 	}
 	st := c.getStream(streamID)
+	st.lastActivity = at
 	if st.errored {
 		return true
 	}
@@ -314,20 +318,25 @@ func (c *http2Conn) finishHeaders(direction string, streamID uint32, block []byt
 		}
 		return true
 	}
+	status := 0
+	headers := map[string][]string{}
+	for _, f := range fields {
+		if f.Name == ":status" {
+			status, _ = strconv.Atoi(f.Value)
+			continue
+		}
+		if strings.HasPrefix(f.Name, ":") {
+			continue
+		}
+		headers[f.Name] = append(headers[f.Name], f.Value)
+	}
+	if status >= 100 && status < 200 && status != 101 {
+		meta := &ResponseMeta{Status: status, Headers: headers}
+		c.emitStream(streamID, EventResponseHeaders, at, func(ev *Event) { ev.Response = meta })
+		return true
+	}
 	if !st.respHeaders {
 		st.respHeaders = true
-		status := 0
-		headers := map[string][]string{}
-		for _, f := range fields {
-			if f.Name == ":status" {
-				status, _ = strconv.Atoi(f.Value)
-				continue
-			}
-			if strings.HasPrefix(f.Name, ":") {
-				continue
-			}
-			headers[f.Name] = append(headers[f.Name], f.Value)
-		}
 		meta := &ResponseMeta{Status: status, Headers: headers}
 		c.emitStream(streamID, EventResponseHeaders, at, func(ev *Event) { ev.Response = meta })
 		if ce := strings.TrimSpace(firstHeader(headers, "content-encoding")); ce != "" && !strings.EqualFold(ce, "identity") {
@@ -378,5 +387,19 @@ func (c *http2Conn) close(at time.Time) {
 		c.emitStream(id, EventError, at, func(ev *Event) {
 			ev.Err = fmt.Errorf("%w: stream %d", ErrIncomplete, id)
 		})
+	}
+}
+
+func (c *http2Conn) sweepIdle(now time.Time, idle time.Duration) {
+	for id, st := range c.streams {
+		if st == nil || st.errored || st.respEnded {
+			continue
+		}
+		if st.lastActivity.IsZero() || now.Sub(st.lastActivity) <= idle {
+			continue
+		}
+		st.errored = true
+		c.emitError(id, fmt.Errorf("%w: stream %d", ErrIncomplete, id), now)
+		delete(c.streams, id)
 	}
 }

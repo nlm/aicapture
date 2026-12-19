@@ -1,0 +1,51 @@
+package pipeline
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"aicapture/internal/store"
+)
+
+func TestPipelineResponseBeforeRequestHeadersComplete(t *testing.T) {
+	st := newTestStore(t)
+	p := NewPipeline(st, pipelineOptions())
+	t0 := time.Date(2026, 12, 20, 15, 0, 0, 0, time.UTC)
+	reqBody := `{"model":"gpt-4o-mini","stream":true}`
+	req := "POST /v1/chat/completions HTTP/1.1\r\nHost: api.openai.com\r\nContent-Type: application/json\r\nContent-Length: " + itoa(len(reqBody)) + "\r\n\r\n" + reqBody
+	respHead := "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+	sseData := "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"
+	body := httpChunk(sseData) + httpChunk("data: [DONE]\n\n") + "0\r\n\r\n"
+	split := 20
+	stream := rawRecord(t0, "c1", "request", 0, []byte(req[:split])) +
+		rawRecord(t0.Add(100*time.Millisecond), "c1", "response", 0, []byte(respHead)) +
+		rawRecord(t0.Add(110*time.Millisecond), "c1", "response", uint64(len(respHead)), []byte(body)) +
+		rawRecord(t0.Add(200*time.Millisecond), "c1", "request", uint64(split), []byte(req[split:]))
+	feedStream(t, p, stream)
+	p.Close()
+	rows, err := st.ListRequests(store.Query{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || !rows[0].Finished || rows[0].Status != 200 || rows[0].Chunks == nil {
+		t.Fatalf("cross-direction response lost: %+v", rows)
+	}
+	if rows[0].Error != "" || strings.Contains(rows[0].Error, "incomplete") {
+		t.Fatalf("unexpected error: %+v", rows[0])
+	}
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
+}

@@ -4,8 +4,10 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -161,12 +163,40 @@ ON CONFLICT(exchange_id) DO UPDATE SET
 	output_tps = excluded.output_tps,
 	stop_reason = excluded.stop_reason`
 
+func fixOwnership(path string, mode os.FileMode) {
+	if mode != 0 {
+		_ = os.Chmod(path, mode)
+	}
+	grp, err := user.LookupGroup("aicapture")
+	if err != nil {
+		return
+	}
+	gid, err := strconv.Atoi(grp.Gid)
+	if err != nil {
+		return
+	}
+	_ = os.Chown(path, -1, gid)
+}
+
+func fixDBFiles(path string) {
+	fixOwnership(path, 0o640)
+	fixOwnership(path+"-wal", 0o640)
+	fixOwnership(path+"-shm", 0o640)
+}
+
 func Open(path string) (*Store, error) {
 	if path != ":memory:" && !strings.HasPrefix(path, "file:") {
 		dir := filepath.Dir(path)
 		if dir != "" && dir != "." {
+			_, statErr := os.Stat(dir)
+			created := os.IsNotExist(statErr)
 			if err := os.MkdirAll(dir, 0o750); err != nil {
 				return nil, fmt.Errorf("create db dir: %w", err)
+			}
+			if created {
+				fixOwnership(dir, 0o750)
+			} else {
+				fixOwnership(dir, 0)
 			}
 		}
 	}
@@ -181,7 +211,7 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
 	if path != ":memory:" && !strings.HasPrefix(path, "file:") {
-		_ = os.Chmod(path, 0o640)
+		fixDBFiles(path)
 	}
 	return &Store{db: db}, nil
 }
@@ -189,15 +219,26 @@ func Open(path string) (*Store, error) {
 func OpenReadOnly(path string) (*Store, error) {
 	dsn := "file:" + path + "?mode=ro&_pragma=busy_timeout(5000)"
 	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, err
+	if err == nil {
+		db.SetMaxOpenConns(1)
+		if pingErr := db.Ping(); pingErr == nil {
+			return &Store{db: db}, nil
+		} else {
+			err = pingErr
+			_ = db.Close()
+		}
 	}
-	db.SetMaxOpenConns(1)
-	if err := db.Ping(); err != nil {
-		_ = db.Close()
-		return nil, err
+	if st, statErr := os.Stat(path + "-wal"); statErr != nil || st.Size() == 0 {
+		immDSN := "file:" + path + "?mode=ro&immutable=1&_pragma=busy_timeout(5000)"
+		if db2, err2 := sql.Open("sqlite", immDSN); err2 == nil {
+			db2.SetMaxOpenConns(1)
+			if pingErr := db2.Ping(); pingErr == nil {
+				return &Store{db: db2}, nil
+			}
+			_ = db2.Close()
+		}
 	}
-	return &Store{db: db}, nil
+	return nil, fmt.Errorf("open read-only db %s: %w (ensure the db and -wal/-shm files are group-readable and the state directory is writable, or keep the writer running)", path, err)
 }
 
 func (s *Store) Close() error {
@@ -435,6 +476,29 @@ func (s *Store) RecentOps(since time.Time, limit int) ([]OpEvent, error) {
 		args = append(args, limit)
 	}
 	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []OpEvent
+	for rows.Next() {
+		var ev OpEvent
+		var ns int64
+		if err := rows.Scan(&ns, &ev.Level, &ev.Probe, &ev.Code, &ev.Message, &ev.Count); err != nil {
+			return nil, err
+		}
+		ev.Time = decodeTime(ns)
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) LatestProbeOps() ([]OpEvent, error) {
+	query := `SELECT time, level, probe, code, message, count FROM ops_events
+		WHERE probe != '' AND probe != 'watch'
+		AND code IN ('probe_started', 'probe_skipped', 'probe_exited', 'binary_changed')
+		ORDER BY time DESC, id DESC LIMIT 200`
+	rows, err := s.db.Query(query)
 	if err != nil {
 		return nil, err
 	}

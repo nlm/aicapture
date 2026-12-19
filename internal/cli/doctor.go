@@ -138,6 +138,8 @@ func RunChecks(cfg config.Config, env DoctorEnv) []CheckResult {
 			results = append(results, CheckResult{Name: "db_dir", Required: true, OK: false, Detail: err.Error()})
 		} else if !fi.IsDir() {
 			results = append(results, CheckResult{Name: "db_dir", Required: true, OK: false, Detail: dir + " is not a directory"})
+		} else if err := checkDirRW(dir); err != nil {
+			results = append(results, CheckResult{Name: "db_dir", Required: true, OK: false, Detail: dir + ": " + err.Error()})
 		} else {
 			results = append(results, CheckResult{Name: "db_dir", Required: true, OK: true, Detail: dir + " readable and writable"})
 		}
@@ -169,6 +171,26 @@ func RunChecks(cfg config.Config, env DoctorEnv) []CheckResult {
 		}
 	}
 	return results
+}
+
+func checkDirRW(dir string) error {
+	f, err := os.CreateTemp(dir, ".aicapture-doctor-*")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	defer os.Remove(name)
+	if _, err := f.WriteString("ok"); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if _, err := os.ReadFile(name); err != nil {
+		return err
+	}
+	return nil
 }
 
 func FormatChecks(results []CheckResult, w io.Writer) {

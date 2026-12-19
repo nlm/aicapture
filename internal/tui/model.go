@@ -15,6 +15,10 @@ type DataSource interface {
 	RecentOps(time.Time, int) ([]store.OpEvent, error)
 }
 
+type probeOpsSource interface {
+	LatestProbeOps() ([]store.OpEvent, error)
+}
+
 type Options struct {
 	DBPath string
 	Since  time.Duration
@@ -27,6 +31,7 @@ type dataMsg struct {
 	requests   []metrics.Record
 	aggregates []store.AggregateRow
 	ops        []store.OpEvent
+	probeOps   []store.OpEvent
 	err        error
 }
 
@@ -47,6 +52,7 @@ type Model struct {
 	requests   []metrics.Record
 	aggregates []store.AggregateRow
 	ops        []store.OpEvent
+	probeOps   []store.OpEvent
 	err        error
 	now        time.Time
 }
@@ -96,13 +102,21 @@ func (m Model) loadCmd() tea.Cmd {
 		reqs, reqErr := ds.ListRequests(store.Query{Since: since, Filter: filter, Limit: 500})
 		aggs, aggErr := ds.Aggregates(store.Query{Since: since, Filter: filter})
 		ops, opsErr := ds.RecentOps(now.Add(-24*time.Hour), 200)
+		probeOps := ops
+		var probeErr error
+		if src, ok := ds.(probeOpsSource); ok {
+			probeOps, probeErr = src.LatestProbeOps()
+			if probeOps == nil {
+				probeOps = []store.OpEvent{}
+			}
+		}
 		var firstErr error
-		for _, e := range []error{reqErr, aggErr, opsErr} {
+		for _, e := range []error{reqErr, aggErr, opsErr, probeErr} {
 			if firstErr == nil && e != nil {
 				firstErr = e
 			}
 		}
-		return dataMsg{requests: reqs, aggregates: aggs, ops: ops, err: firstErr}
+		return dataMsg{requests: reqs, aggregates: aggs, ops: ops, probeOps: probeOps, err: firstErr}
 	}
 }
 
@@ -161,6 +175,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.requests = msg.requests
 		m.aggregates = msg.aggregates
 		m.ops = msg.ops
+		m.probeOps = msg.probeOps
 		m.err = msg.err
 		return m, nil
 	case tea.KeyMsg:

@@ -123,6 +123,7 @@ func runWatchCmd(args []string, stdout, stderr io.Writer) int {
 	defer stop()
 	if err := runWatch(ctx, cfg, st, sup, stdout); err != nil {
 		fmt.Fprintf(stderr, "aicapture watch: %v\n", err)
+		fmt.Fprintln(stderr, "run 'aicapture doctor' to diagnose capability and probe failures")
 		return 1
 	}
 	return 0
@@ -215,10 +216,11 @@ func runDoctorCmd(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "", "config file path")
+	dbFlag := fs.String("db", "", "SQLite database path")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	cfg, dbPath, err := resolveConfig(*configPath, "")
+	cfg, dbPath, err := resolveConfig(*configPath, *dbFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "aicapture doctor: %v\n", err)
 		return 1
