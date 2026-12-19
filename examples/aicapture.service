@@ -1,0 +1,31 @@
+[Unit]
+Description=aicapture HTTPS inference API observer
+Documentation=file:/usr/share/doc/aicapture/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Either run as root (User=root with no AmbientCapabilities), or as an
+# unprivileged user with the ambient capabilities below. Ambient capabilities
+# are inherited by the child ecapture probe processes; plain setcap on the
+# aicapture binary alone does not work.
+User=aicapture
+Group=aicapture
+
+# Required checks gate startup. Prefix with '-' (ExecStartPre=-...) if you want
+# doctor warnings to be non-fatal.
+ExecStartPre=/usr/local/bin/aicapture doctor --config /etc/aicapture/config.toml
+ExecStart=/usr/local/bin/aicapture watch --config /etc/aicapture/config.toml
+
+Restart=on-failure
+RestartSec=5
+
+AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_SYS_PTRACE CAP_NET_ADMIN
+StateDirectory=aicapture
+StateDirectoryMode=0750
+ConfigurationDirectory=aicapture
+ConfigurationDirectoryMode=0750
+
+[Install]
+WantedBy=multi-user.target
