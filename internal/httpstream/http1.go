@@ -1,0 +1,482 @@
+package httpstream
+
+import (
+	"bufio"
+	"bytes"
+	"fmt"
+	"mime"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type bodyMode int
+
+const (
+	bodyNone bodyMode = iota
+	bodyLength
+	bodyChunked
+	bodyClose
+)
+
+type chunkedDecoder struct {
+	buf       []byte
+	remaining int64
+	state     int
+	done      bool
+	err       error
+}
+
+func (d *chunkedDecoder) feed(data []byte) ([]byte, bool, error) {
+	if d.err != nil {
+		return nil, false, d.err
+	}
+	d.buf = append(d.buf, data...)
+	var out []byte
+	for {
+		switch d.state {
+		case 0:
+			idx := bytes.Index(d.buf, []byte("\r\n"))
+			if idx < 0 {
+				return out, false, nil
+			}
+			line := string(d.buf[:idx])
+			d.buf = d.buf[idx+2:]
+			if semi := strings.IndexByte(line, ';'); semi >= 0 {
+				line = line[:semi]
+			}
+			line = strings.TrimSpace(line)
+			n, err := strconv.ParseUint(line, 16, 64)
+			if err != nil {
+				d.err = fmt.Errorf("bad chunk size %q", line)
+				return out, false, d.err
+			}
+			if n == 0 {
+				d.state = 3
+				continue
+			}
+			d.remaining = int64(n)
+			d.state = 1
+		case 1:
+			if len(d.buf) == 0 {
+				return out, false, nil
+			}
+			take := d.remaining
+			if int64(len(d.buf)) < take {
+				take = int64(len(d.buf))
+			}
+			out = append(out, d.buf[:take]...)
+			d.buf = d.buf[take:]
+			d.remaining -= take
+			if d.remaining == 0 {
+				d.state = 2
+			}
+		case 2:
+			if len(d.buf) < 2 {
+				return out, false, nil
+			}
+			if d.buf[0] != '\r' || d.buf[1] != '\n' {
+				d.err = fmt.Errorf("bad chunk terminator")
+				return out, false, d.err
+			}
+			d.buf = d.buf[2:]
+			d.state = 0
+		case 3:
+			idx := bytes.Index(d.buf, []byte("\r\n"))
+			if idx < 0 {
+				return out, false, nil
+			}
+			if idx == 0 {
+				d.buf = d.buf[2:]
+				d.done = true
+				return out, true, nil
+			}
+			d.buf = d.buf[idx+2:]
+		default:
+			d.err = fmt.Errorf("bad chunk state")
+			return out, false, d.err
+		}
+	}
+}
+
+func (d *chunkedDecoder) takeRest() []byte {
+	rest := append([]byte(nil), d.buf...)
+	d.buf = nil
+	return rest
+}
+
+type h1Exchange struct {
+	id             string
+	method         string
+	reqMode        bodyMode
+	reqRemaining   int64
+	reqChunk       *chunkedDecoder
+	respStarted    bool
+	respHeaderDone bool
+	respDone       bool
+	respMode       bodyMode
+	respRemaining  int64
+	respChunk      *chunkedDecoder
+	sse            *SSEParser
+	badEncoding    bool
+}
+
+type http1Conn struct {
+	connID    string
+	sink      Sink
+	seq       int
+	reqBuf    []byte
+	respBuf   []byte
+	pending   []*h1Exchange
+	reqActive *h1Exchange
+	pid       int64
+	pname     string
+	closed    bool
+}
+
+func newHTTP1Conn(connID string, sink Sink) *http1Conn {
+	return &http1Conn{connID: connID, sink: sink}
+}
+
+func (c *http1Conn) emit(ex *h1Exchange, kind EventKind, at time.Time, mod func(*Event)) {
+	ev := Event{
+		Time:         at,
+		ExchangeID:   ex.id,
+		ConnectionID: c.connID,
+		StreamID:     "0",
+		PID:          c.pid,
+		PName:        c.pname,
+		Kind:         kind,
+	}
+	if mod != nil {
+		mod(&ev)
+	}
+	c.sink(ev)
+}
+
+func (c *http1Conn) feed(direction string, data []byte, at time.Time, pid int64, pname string) {
+	if c.closed {
+		return
+	}
+	c.pid = pid
+	c.pname = pname
+	switch direction {
+	case "request":
+		c.reqBuf = append(c.reqBuf, data...)
+		c.parseRequests(at)
+	case "response":
+		c.respBuf = append(c.respBuf, data...)
+		c.parseResponses(at)
+	}
+}
+
+func (c *http1Conn) parseRequests(at time.Time) {
+	for {
+		if c.reqActive == nil {
+			idx := bytes.Index(c.reqBuf, []byte("\r\n\r\n"))
+			if idx < 0 {
+				return
+			}
+			headerBytes := c.reqBuf[:idx+4]
+			c.reqBuf = c.reqBuf[idx+4:]
+			req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(headerBytes)))
+			if err != nil {
+				ev := Event{Time: at, ExchangeID: c.connID + "#0", ConnectionID: c.connID, StreamID: "0", PID: c.pid, PName: c.pname, Kind: EventError, Err: fmt.Errorf("bad request: %w", err)}
+				c.sink(ev)
+				return
+			}
+			c.seq++
+			ex := &h1Exchange{id: fmt.Sprintf("%s#%d", c.connID, c.seq), method: req.Method}
+			c.pending = append(c.pending, ex)
+			meta := &RequestMeta{
+				Protocol: "http/1.1",
+				Method:   req.Method,
+				Path:     requestPath(req),
+				Host:     req.Host,
+				Headers:  map[string][]string(req.Header),
+			}
+			c.emit(ex, EventRequestHeaders, at, func(ev *Event) { ev.Request = meta })
+			mode, length, ferr := framing(req.Header, false, false, hasChunked(req.TransferEncoding))
+			if ferr != nil {
+				c.emit(ex, EventError, at, func(ev *Event) { ev.Err = ferr })
+				mode, length = bodyNone, 0
+			}
+			ex.reqMode = mode
+			ex.reqRemaining = length
+			if mode == bodyChunked {
+				ex.reqChunk = &chunkedDecoder{}
+			}
+			if mode == bodyNone || length == 0 {
+				c.emit(ex, EventRequestBodyComplete, at, nil)
+				continue
+			}
+			c.reqActive = ex
+		}
+		ex := c.reqActive
+		switch ex.reqMode {
+		case bodyLength:
+			if len(c.reqBuf) == 0 {
+				return
+			}
+			take := int64(len(c.reqBuf))
+			if ex.reqRemaining < take {
+				take = ex.reqRemaining
+			}
+			data := append([]byte(nil), c.reqBuf[:take]...)
+			c.reqBuf = c.reqBuf[take:]
+			ex.reqRemaining -= take
+			c.emit(ex, EventRequestBodyChunk, at, func(ev *Event) { ev.Data = data })
+			if ex.reqRemaining == 0 {
+				c.emit(ex, EventRequestBodyComplete, at, nil)
+				c.reqActive = nil
+				continue
+			}
+			return
+		case bodyChunked:
+			if len(c.reqBuf) == 0 {
+				return
+			}
+			buf := c.reqBuf
+			c.reqBuf = nil
+			out, done, err := ex.reqChunk.feed(buf)
+			if err != nil {
+				c.emit(ex, EventError, at, func(ev *Event) { ev.Err = err })
+				c.reqActive = nil
+				return
+			}
+			if len(out) > 0 {
+				data := append([]byte(nil), out...)
+				c.emit(ex, EventRequestBodyChunk, at, func(ev *Event) { ev.Data = data })
+			}
+			if done {
+				c.reqBuf = ex.reqChunk.takeRest()
+				c.emit(ex, EventRequestBodyComplete, at, nil)
+				c.reqActive = nil
+				continue
+			}
+			return
+		default:
+			c.reqActive = nil
+		}
+	}
+}
+
+func (c *http1Conn) parseResponses(at time.Time) {
+	for {
+		if len(c.pending) == 0 {
+			return
+		}
+		ex := c.pending[0]
+		if !ex.respHeaderDone {
+			idx := bytes.Index(c.respBuf, []byte("\r\n\r\n"))
+			if idx < 0 {
+				return
+			}
+			headerBytes := c.respBuf[:idx+4]
+			c.respBuf = c.respBuf[idx+4:]
+			resp, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(headerBytes)), &http.Request{Method: ex.method})
+			if err != nil {
+				c.emit(ex, EventError, at, func(ev *Event) { ev.Err = fmt.Errorf("bad response: %w", err) })
+				ex.respDone = true
+				c.popFirst()
+				continue
+			}
+			if resp.StatusCode >= 100 && resp.StatusCode < 200 && resp.StatusCode != 101 {
+				meta := &ResponseMeta{Status: resp.StatusCode, Headers: map[string][]string(resp.Header)}
+				c.emit(ex, EventResponseHeaders, at, func(ev *Event) { ev.Response = meta })
+				continue
+			}
+			ex.respStarted = true
+			ex.respHeaderDone = true
+			meta := &ResponseMeta{Status: resp.StatusCode, Headers: map[string][]string(resp.Header)}
+			c.emit(ex, EventResponseHeaders, at, func(ev *Event) { ev.Response = meta })
+			if ce := strings.TrimSpace(resp.Header.Get("Content-Encoding")); ce != "" && !strings.EqualFold(ce, "identity") {
+				ex.badEncoding = true
+				c.emit(ex, EventError, at, func(ev *Event) { ev.Err = fmt.Errorf("unsupported content-encoding: %s", ce) })
+			}
+			noBody := resp.StatusCode == 204 || resp.StatusCode == 304 || ex.method == "HEAD"
+			mode, length, ferr := framing(resp.Header, true, noBody, hasChunked(resp.TransferEncoding))
+			if ferr != nil {
+				c.emit(ex, EventError, at, func(ev *Event) { ev.Err = ferr })
+				ex.respDone = true
+				c.popFirst()
+				continue
+			}
+			ex.respMode = mode
+			ex.respRemaining = length
+			if mode == bodyNone {
+				c.emit(ex, EventResponseBodyComplete, at, nil)
+				ex.respDone = true
+				c.popFirst()
+				continue
+			}
+			if mode == bodyChunked {
+				ex.respChunk = &chunkedDecoder{}
+			}
+			if mt, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type")); err == nil && mt == "text/event-stream" && !ex.badEncoding {
+				ex.sse = NewSSEParser()
+			}
+		}
+		switch ex.respMode {
+		case bodyLength:
+			if len(c.respBuf) == 0 {
+				return
+			}
+			take := int64(len(c.respBuf))
+			if ex.respRemaining < take {
+				take = ex.respRemaining
+			}
+			data := append([]byte(nil), c.respBuf[:take]...)
+			c.respBuf = c.respBuf[take:]
+			ex.respRemaining -= take
+			c.emitResponseChunk(ex, data, at)
+			if ex.respRemaining == 0 {
+				c.finishResponse(ex, at)
+				continue
+			}
+			return
+		case bodyChunked:
+			if len(c.respBuf) == 0 {
+				return
+			}
+			buf := c.respBuf
+			c.respBuf = nil
+			out, done, err := ex.respChunk.feed(buf)
+			if err != nil {
+				c.emit(ex, EventError, at, func(ev *Event) { ev.Err = fmt.Errorf("%w: %v", ErrIncomplete, err) })
+				ex.respDone = true
+				c.popFirst()
+				continue
+			}
+			if len(out) > 0 {
+				c.emitResponseChunk(ex, append([]byte(nil), out...), at)
+			}
+			if done {
+				c.respBuf = ex.respChunk.takeRest()
+				c.finishResponse(ex, at)
+				continue
+			}
+			return
+		case bodyClose:
+			if len(c.respBuf) > 0 {
+				data := append([]byte(nil), c.respBuf...)
+				c.respBuf = nil
+				c.emitResponseChunk(ex, data, at)
+			}
+			return
+		default:
+			return
+		}
+	}
+}
+
+func (c *http1Conn) emitResponseChunk(ex *h1Exchange, data []byte, at time.Time) {
+	c.emit(ex, EventResponseBodyChunk, at, func(ev *Event) { ev.Data = data })
+	if ex.sse == nil {
+		return
+	}
+	for _, s := range ex.sse.Feed(data) {
+		ev := s
+		c.emit(ex, EventSSE, at, func(e *Event) { e.SSE = &ev })
+	}
+}
+
+func (c *http1Conn) finishResponse(ex *h1Exchange, at time.Time) {
+	ex.respDone = true
+	c.emit(ex, EventResponseBodyComplete, at, nil)
+	c.popFirst()
+}
+
+func (c *http1Conn) popFirst() {
+	if len(c.pending) > 0 {
+		c.pending = c.pending[1:]
+	}
+}
+
+func (c *http1Conn) close(at time.Time) {
+	if c.closed {
+		return
+	}
+	c.closed = true
+	if c.reqActive != nil {
+		ex := c.reqActive
+		c.reqActive = nil
+		c.emit(ex, EventError, at, func(ev *Event) { ev.Err = fmt.Errorf("%w: request body", ErrIncomplete) })
+		ex.respDone = true
+		c.removeExchange(ex)
+	}
+	for len(c.pending) > 0 {
+		ex := c.pending[0]
+		c.pending = c.pending[1:]
+		if ex.respDone {
+			continue
+		}
+		if ex.respStarted && ex.respHeaderDone && ex.respMode == bodyClose {
+			ex.respDone = true
+			c.emit(ex, EventResponseBodyComplete, at, nil)
+			continue
+		}
+		ex.respDone = true
+		c.emit(ex, EventError, at, func(ev *Event) { ev.Err = ErrIncomplete })
+	}
+}
+
+func (c *http1Conn) removeExchange(target *h1Exchange) {
+	for i, ex := range c.pending {
+		if ex == target {
+			c.pending = append(c.pending[:i], c.pending[i+1:]...)
+			return
+		}
+	}
+}
+
+func requestPath(req *http.Request) string {
+	if req.URL != nil && req.URL.Path != "" {
+		return req.URL.Path
+	}
+	uri := req.RequestURI
+	if idx := strings.IndexByte(uri, '?'); idx >= 0 {
+		uri = uri[:idx]
+	}
+	return uri
+}
+
+func hasChunked(te []string) bool {
+	for _, t := range te {
+		if strings.EqualFold(t, "chunked") {
+			return true
+		}
+	}
+	return false
+}
+
+func framing(h http.Header, isResponse, noBody, chunked bool) (bodyMode, int64, error) {
+	if noBody {
+		return bodyNone, 0, nil
+	}
+	if chunked {
+		return bodyChunked, 0, nil
+	}
+	if te := strings.Join(h.Values("Transfer-Encoding"), ","); te != "" {
+		for _, part := range strings.Split(te, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), "chunked") {
+				return bodyChunked, 0, nil
+			}
+		}
+	}
+	if cl := strings.TrimSpace(h.Get("Content-Length")); cl != "" {
+		n, err := strconv.ParseInt(cl, 10, 64)
+		if err != nil || n < 0 {
+			return bodyNone, 0, fmt.Errorf("bad Content-Length %q", cl)
+		}
+		if n == 0 {
+			return bodyNone, 0, nil
+		}
+		return bodyLength, n, nil
+	}
+	if isResponse {
+		return bodyClose, 0, nil
+	}
+	return bodyNone, 0, nil
+}
