@@ -53,10 +53,10 @@ func TestDefaultsAndLoad(t *testing.T) {
 		t.Fatal("detect_any_model_json must default false")
 	}
 	path := writeTemp(t, `filter = "tcp port 8443"
+retention_days = 7
 [probes]
 gotls = ["/usr/bin/crush"]
 tls = false
-retention_days = 7
 `)
 	c, err := Load(path)
 	if err != nil {
