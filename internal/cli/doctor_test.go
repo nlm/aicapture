@@ -31,6 +31,9 @@ func TestParseCapEff(t *testing.T) {
 
 func TestCheckEcapture(t *testing.T) {
 	okRun := func(name string, args ...string) ([]byte, error) {
+		if name != "ecapture" || len(args) != 2 || args[0] != "tls" || args[1] != "--help" {
+			t.Fatalf("CheckEcapture ran %q %v, want ecapture tls --help", name, args)
+		}
 		return []byte("--text-raw --text-source pcapng"), nil
 	}
 	res := CheckEcapture("ecapture", okRun)
@@ -113,7 +116,7 @@ func TestRunChecksAndFormat(t *testing.T) {
 }
 
 func TestDoctorCommandWithFakeEcapture(t *testing.T) {
-	bin := writeFakeEcapture(t, "ecapture", "if [ \"$1\" = \"--help\" ]; then echo '--text-raw --text-source pcapng'; exit 0; fi\nexit 0\n")
+	bin := writeFakeEcapture(t, "ecapture", "case \"$*\" in *--help*) echo '--text-raw --text-source pcapng'; exit 0;; esac\nexit 0\n")
 	cfgPath := writeCLIConfig(t, "ecapture_bin = \""+bin+"\"\n")
 	dbPath := filepath.Join(t.TempDir(), "doctor.db")
 	var stdout, stderr bytes.Buffer

@@ -180,7 +180,7 @@ aicapture watch --db /var/lib/aicapture/aicapture.db --foreground
 prints a compact line for each completed request. It writes a heartbeat ops
 event every 10 seconds, unparsed-transport rollups every 60 seconds, sweeps idle
 connections every 30 seconds, and prunes old rows hourly. Startup checks
-`ecapture --help` for `--text-raw` and `--text-source`; a failed check emits a
+`ecapture tls --help` for `--text-raw` and `--text-source`; a failed check emits a
 warning and an `ecapture_check` ops event but the supervisor is still attempted.
 
 ### `aicapture tui`
@@ -231,7 +231,7 @@ output tokens. Missing values render as `-`. `--ops` adds recent ops rows;
 aicapture doctor --config /etc/aicapture/config.toml
 ```
 
-Checks configuration validity, capabilities (root is OK), `ecapture --help` for
+Checks configuration validity, capabilities (root is OK), `ecapture tls --help` for
 `--text-raw`/`--text-source`, database directory availability, configured
 `gotls` binary paths, and the configured capture interface. It exits non-zero
 when a required check fails. Missing `gotls` paths are reported as optional
@@ -299,7 +299,7 @@ events. Each request is stored once by its exchange id.
   seconds instead of being stored as request rows. View them with
   `aicapture report --ops` or the TUI Ops tab.
 - **`ecapture_check` warning / doctor eCapture failure**: verify that
-  `ecapture --help` advertises `--text-source` and `--text-raw` and that the
+  `ecapture tls --help` advertises `--text-source` and `--text-raw` and that the
   binary is the v2-compatible build. `watch` still attempts to run if the check
   fails, but capture will not work without these flags.
 - **Permission errors**: run `watch` as root or with the four ambient

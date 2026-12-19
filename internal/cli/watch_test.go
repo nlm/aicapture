@@ -103,7 +103,7 @@ func TestRunWatchWritesRows(t *testing.T) {
 }
 
 func TestWatchCommandFailsWithDoctorHint(t *testing.T) {
-	bin := writeFakeEcapture(t, "ecapture", "if [ \"$1\" = \"--help\" ]; then echo '--text-raw --text-source pcapng'; exit 0; fi\nexit 1\n")
+	bin := writeFakeEcapture(t, "ecapture", "case \"$*\" in *--help*) echo '--text-raw --text-source pcapng'; exit 0;; esac\nexit 1\n")
 	cfgPath := writeCLIConfig(t, "ecapture_bin = \""+bin+"\"\n")
 	dbPath := filepath.Join(t.TempDir(), "watch.db")
 	var stdout, stderr bytes.Buffer

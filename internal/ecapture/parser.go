@@ -154,7 +154,7 @@ func parseHeader(line string) (*Record, bool) {
 		return nil, false
 	}
 	rec.Proto = fields[0]
-	rec.Direction = fields[1]
+	rec.Direction = normalizeDirection(fields[1])
 	srcIP, srcPort, err := splitHostPort(fields[2])
 	if err != nil {
 		return nil, false
@@ -279,6 +279,17 @@ func tokenize(s string) []string {
 	}
 	flush()
 	return out
+}
+
+func normalizeDirection(dir string) string {
+	switch dir {
+	case "client_to_server", "request":
+		return "request"
+	case "server_to_client", "response":
+		return "response"
+	default:
+		return dir
+	}
 }
 
 func splitHostPort(s string) (string, uint32, error) {

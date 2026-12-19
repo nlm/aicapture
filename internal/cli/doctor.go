@@ -76,7 +76,7 @@ func CheckEcapture(bin string, run func(name string, args ...string) ([]byte, er
 		res.Detail = "no command runner configured"
 		return res
 	}
-	out, err := run(bin, "--help")
+	out, err := run(bin, "tls", "--help")
 	if err != nil {
 		res.Detail = err.Error()
 		return res

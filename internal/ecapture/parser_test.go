@@ -132,3 +132,27 @@ func TestStripConsolePrefixAndSplitHostPort(t *testing.T) {
 		t.Fatal("splitHostPort missing port should fail")
 	}
 }
+
+func TestParserNormalizesCaptureDirections(t *testing.T) {
+	cases := map[string]string{
+		"client_to_server": "request",
+		"server_to_client": "response",
+		"request":          "request",
+		"response":         "response",
+		"other":            "other",
+	}
+	for in, want := range cases {
+		if got := normalizeDirection(in); got != want {
+			t.Fatalf("normalizeDirection(%q) = %q, want %q", in, got, want)
+		}
+	}
+	line := `[log_type=event capture_format=text module=tls] [2026-12-19T13:47:54.902921565Z] tls client_to_server 10.0.0.2:34338 -> 51.159.86.116:443 pid=3566663 pname="python3" connection="c1" kind=stream_chunk offset=0 end=false length=5 encoding=hex metadata={"tls":{"server_name":"api.scaleway.ai"}}` + "\n68656c6c6f\n\n"
+	p := NewParser(strings.NewReader(line))
+	rec, err := p.Next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Direction != "request" || rec.Proto != "tls" || string(rec.Data) != "hello" || rec.Metadata["tls"] == nil {
+		t.Fatalf("record = %+v", rec)
+	}
+}
