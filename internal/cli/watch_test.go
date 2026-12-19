@@ -101,3 +101,19 @@ func TestRunWatchWritesRows(t *testing.T) {
 		t.Fatalf("expected propagated error, got %v", err)
 	}
 }
+
+func TestWatchCommandFailsWithDoctorHint(t *testing.T) {
+	bin := writeFakeEcapture(t, "ecapture", "if [ \"$1\" = \"--help\" ]; then echo '--text-raw --text-source pcapng'; exit 0; fi\nexit 1\n")
+	cfgPath := writeCLIConfig(t, "ecapture_bin = \""+bin+"\"\n")
+	dbPath := filepath.Join(t.TempDir(), "watch.db")
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"watch", "--config", cfgPath, "--db", dbPath}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("watch exit=%d stderr=%q", code, stderr.String())
+	}
+	for _, want := range []string{"exited during startup", "aicapture doctor"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Fatalf("watch stderr missing %q: %q", want, stderr.String())
+		}
+	}
+}

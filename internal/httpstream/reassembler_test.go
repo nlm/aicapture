@@ -179,3 +179,28 @@ func TestReassemblerStreamEndClosesConnection(t *testing.T) {
 		t.Fatalf("want incomplete error for c2#1: %+v", *events)
 	}
 }
+
+func TestReassemblerCloseFlushesOpenConnections(t *testing.T) {
+	events, sink := collectEvents()
+	r := NewReassembler(sink)
+	t0 := time.Unix(17000, 0)
+	req := "POST /v1/chat/completions HTTP/1.1\r\nHost: api.openai.com\r\nContent-Length: 5\r\n\r\nhe"
+	r.Feed(rec("c1", "request", 0, t0, req))
+	r.Feed(rec("c2", "request", 0, t0, "P"))
+	r.Close()
+
+	var c1Err, c2Err bool
+	for _, ev := range *events {
+		if ev.Kind == EventError && errors.Is(ev.Err, ErrIncomplete) {
+			if ev.ExchangeID == "c1#1" {
+				c1Err = true
+			}
+			if ev.ExchangeID == "c2#0" {
+				c2Err = true
+			}
+		}
+	}
+	if !c1Err || !c2Err {
+		t.Fatalf("Close did not flush open connections: c1=%v c2=%v events=%+v", c1Err, c2Err, *events)
+	}
+}

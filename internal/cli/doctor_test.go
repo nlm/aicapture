@@ -111,3 +111,81 @@ func TestRunChecksAndFormat(t *testing.T) {
 		t.Fatalf("expected interface failure: %+v", results)
 	}
 }
+
+func TestDoctorCommandWithFakeEcapture(t *testing.T) {
+	bin := writeFakeEcapture(t, "ecapture", "if [ \"$1\" = \"--help\" ]; then echo '--text-raw --text-source pcapng'; exit 0; fi\nexit 0\n")
+	cfgPath := writeCLIConfig(t, "ecapture_bin = \""+bin+"\"\n")
+	dbPath := filepath.Join(t.TempDir(), "doctor.db")
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"doctor", "--config", cfgPath, "--db", dbPath}, &stdout, &stderr)
+	out := stdout.String()
+	for _, want := range []string{"OK config:", "OK ecapture:", "OK db_dir:"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("doctor output missing %q:\n%s\nstderr=%s", want, out, stderr.String())
+		}
+	}
+	if os.Geteuid() == 0 {
+		if code != 0 {
+			t.Fatalf("root doctor exit=%d\n%s\n%s", code, out, stderr.String())
+		}
+	} else if code != 1 {
+		t.Fatalf("non-root doctor without caps exit=%d, want 1", code)
+	}
+}
+
+func TestParseCapEffExtraAndChecks(t *testing.T) {
+	if ParseCapEff("CapEff:\tnot-hex\n") != 0 {
+		t.Fatal("bad CapEff should be 0")
+	}
+	if ParseCapEff("0000000000000001") != 1 {
+		t.Fatal("raw hex fallback failed")
+	}
+	if res := CheckEcapture("ecapture", nil); res.OK {
+		t.Fatalf("nil runner should fail: %+v", res)
+	}
+	res := CheckEcapture("ecapture", func(string, ...string) ([]byte, error) {
+		return []byte("--help"), nil
+	})
+	if res.OK || !strings.Contains(res.Detail, "--text-raw") || !strings.Contains(res.Detail, "--text-source") {
+		t.Fatalf("missing flags result: %+v", res)
+	}
+	if err := checkDirRW(filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Fatal("checkDirRW on missing dir should fail")
+	}
+}
+
+func TestResolvePathsDefaultsForDoctorEnv(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.DBPath = ""
+	results := RunChecks(cfg, DoctorEnv{
+		UID:    0,
+		CapEff: ^uint64(0),
+		Stat:   os.Stat,
+		CheckEcap: func() CheckResult {
+			return CheckResult{Name: "ecapture", OK: true, Required: true}
+		},
+	})
+	for _, r := range results {
+		if r.Name == "db_dir" && (!r.OK || r.Required) {
+			t.Fatalf("unconfigured db path check = %+v", r)
+		}
+	}
+}
+
+func writeFakeEcapture(t *testing.T, name, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func writeCLIConfig(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
