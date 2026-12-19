@@ -21,7 +21,10 @@ func TestResolvePathsPrecedence(t *testing.T) {
 	if p := ResolvePaths("/flag/c.toml", "/flag/d.db", env, true); p.Config != "/flag/c.toml" || p.DB != "/flag/d.db" {
 		t.Fatalf("flags override env: %+v", p)
 	}
-	if p := ResolvePaths("", "", env, false); p.Config != "/xdg/cfg/aicapture/config.toml" || p.DB != "/xdg/state/aicapture/aicapture.db" {
+	xdgEnv := func(k string) string {
+		return map[string]string{"XDG_CONFIG_HOME": "/xdg/cfg", "XDG_STATE_HOME": "/xdg/state", "HOME": "/home/u"}[k]
+	}
+	if p := ResolvePaths("", "", xdgEnv, false); p.Config != "/xdg/cfg/aicapture/config.toml" || p.DB != "/xdg/state/aicapture/aicapture.db" {
 		t.Fatalf("xdg defaults: %+v", p)
 	}
 	homeOnly := func(k string) string {
