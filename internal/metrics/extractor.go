@@ -1,0 +1,519 @@
+package metrics
+
+import (
+	"encoding/json"
+	"fmt"
+	"mime"
+	"net"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"aicapture/internal/httpstream"
+)
+
+const (
+	maxRequestBody  = 1 << 20
+	maxResponseBody = 8 << 20
+)
+
+type Options struct {
+	Providers          map[string]string
+	EndpointPatterns   []string
+	DetectAnyModelJSON bool
+}
+
+type Extractor struct {
+	opt    Options
+	states map[string]*exchangeState
+}
+
+type exchangeState struct {
+	connID   string
+	streamID string
+	protocol string
+
+	startedAt time.Time
+	host      string
+	path      string
+	method    string
+	pid       int64
+	pname     string
+
+	candidate  bool
+	ignored    bool
+	recognized bool
+
+	reqBuf   []byte
+	reqBytes int64
+
+	requestSentAt time.Time
+	model         string
+	stream        bool
+	provider      string
+	endpoint      string
+
+	status         int
+	respHeadersAt  time.Time
+	contentTypeSSE bool
+	respBytes      int64
+	respBuf        []byte
+
+	firstTokenAt time.Time
+	lastTokenAt  time.Time
+	gaps         []float64
+	chunks       int
+	runes        int
+	hasReasoning bool
+
+	inputTokens  *int64
+	outputTokens *int64
+	stopReason   string
+
+	sseError     string
+	transportErr string
+	bodyErrMsg   string
+}
+
+func NewExtractor(opt Options) *Extractor {
+	return &Extractor{opt: opt, states: make(map[string]*exchangeState)}
+}
+
+func (x *Extractor) Handle(ev httpstream.Event) []Record {
+	switch ev.Kind {
+	case httpstream.EventRequestHeaders:
+		return x.handleRequestHeaders(ev)
+	case httpstream.EventRequestBodyChunk:
+		return x.handleRequestBodyChunk(ev)
+	case httpstream.EventRequestBodyComplete:
+		return x.handleRequestBodyComplete(ev)
+	case httpstream.EventResponseHeaders:
+		return x.handleResponseHeaders(ev)
+	case httpstream.EventResponseBodyChunk:
+		return x.handleResponseBodyChunk(ev)
+	case httpstream.EventSSE:
+		return x.handleSSE(ev)
+	case httpstream.EventResponseBodyComplete:
+		return x.handleResponseBodyComplete(ev)
+	case httpstream.EventError:
+		return x.handleError(ev)
+	default:
+		return nil
+	}
+}
+
+func (x *Extractor) getState(exchangeID string) *exchangeState {
+	return x.states[exchangeID]
+}
+
+func (x *Extractor) handleRequestHeaders(ev httpstream.Event) []Record {
+	if ev.Request == nil {
+		return nil
+	}
+	st := &exchangeState{
+		connID:    ev.ConnectionID,
+		streamID:  ev.StreamID,
+		protocol:  ev.Request.Protocol,
+		startedAt: ev.Time,
+		host:      ev.Request.Host,
+		path:      ev.Request.Path,
+		method:    ev.Request.Method,
+		pid:       ev.PID,
+		pname:     ev.PName,
+		candidate: endpointMatches(ev.Request.Path, x.opt.EndpointPatterns),
+		provider:  providerFor(ev.Request.Host, x.opt.Providers),
+		endpoint:  stripQuery(ev.Request.Path),
+	}
+	x.states[ev.ExchangeID] = st
+	return nil
+}
+
+func (x *Extractor) handleRequestBodyChunk(ev httpstream.Event) []Record {
+	st := x.getState(ev.ExchangeID)
+	if st == nil || st.ignored || st.recognized {
+		return nil
+	}
+	st.reqBytes += int64(len(ev.Data))
+	if len(st.reqBuf) < maxRequestBody {
+		room := maxRequestBody - len(st.reqBuf)
+		data := ev.Data
+		if len(data) > room {
+			data = data[:room]
+		}
+		st.reqBuf = append(st.reqBuf, data...)
+	}
+	return nil
+}
+
+func (x *Extractor) handleRequestBodyComplete(ev httpstream.Event) []Record {
+	st := x.getState(ev.ExchangeID)
+	if st == nil || st.ignored {
+		return nil
+	}
+	if st.recognized {
+		return nil
+	}
+	st.requestSentAt = ev.Time
+	var obj map[string]any
+	if len(st.reqBuf) > 0 && json.Unmarshal(st.reqBuf, &obj) == nil {
+		if s, ok := obj["model"].(string); ok {
+			st.model = s
+		}
+		if b, ok := obj["stream"].(bool); ok {
+			st.stream = b
+		}
+	}
+	detect := x.opt.DetectAnyModelJSON && strings.EqualFold(st.method, "POST") && st.model != ""
+	if !st.candidate && !detect {
+		st.ignored = true
+		delete(x.states, ev.ExchangeID)
+		return nil
+	}
+	st.recognized = true
+	pending := Record{
+		ExchangeID:    ev.ExchangeID,
+		ConnectionID:  st.connID,
+		StreamID:      st.streamID,
+		Protocol:      st.protocol,
+		StartedAt:     st.startedAt,
+		Finished:      false,
+		Provider:      st.provider,
+		Host:          st.host,
+		Endpoint:      st.endpoint,
+		Method:        st.method,
+		Model:         st.model,
+		PID:           st.pid,
+		PName:         st.pname,
+		Stream:        st.stream,
+		RequestBytes:  st.reqBytes,
+		RequestSentAt: st.requestSentAt,
+	}
+	return []Record{pending}
+}
+
+func (x *Extractor) handleResponseHeaders(ev httpstream.Event) []Record {
+	st := x.getState(ev.ExchangeID)
+	if st == nil || st.ignored || !st.recognized || ev.Response == nil {
+		return nil
+	}
+	st.status = ev.Response.Status
+	st.respHeadersAt = ev.Time
+	ct := headerValue(ev.Response.Headers, "Content-Type")
+	if mt, _, err := mime.ParseMediaType(ct); err == nil && mt == "text/event-stream" {
+		st.contentTypeSSE = true
+	}
+	st.stream = st.stream || st.contentTypeSSE
+	return nil
+}
+
+func (x *Extractor) handleResponseBodyChunk(ev httpstream.Event) []Record {
+	st := x.getState(ev.ExchangeID)
+	if st == nil || st.ignored || !st.recognized {
+		return nil
+	}
+	st.respBytes += int64(len(ev.Data))
+	if len(st.respBuf) < maxResponseBody {
+		room := maxResponseBody - len(st.respBuf)
+		data := ev.Data
+		if len(data) > room {
+			data = data[:room]
+		}
+		st.respBuf = append(st.respBuf, data...)
+	}
+	return nil
+}
+
+func (x *Extractor) handleSSE(ev httpstream.Event) []Record {
+	st := x.getState(ev.ExchangeID)
+	if st == nil || st.ignored || !st.recognized || ev.SSE == nil {
+		return nil
+	}
+	out := parseSSE(*ev.SSE)
+	if out.Model != "" {
+		st.model = out.Model
+	}
+	if out.InputTokens != nil {
+		v := *out.InputTokens
+		st.inputTokens = &v
+	}
+	if out.OutputTokens != nil {
+		v := *out.OutputTokens
+		st.outputTokens = &v
+	}
+	if out.StopReason != "" {
+		st.stopReason = out.StopReason
+	}
+	if out.Error != "" {
+		st.sseError = out.Error
+	}
+	if out.Reasoning {
+		st.hasReasoning = true
+	}
+	if out.Content {
+		if st.firstTokenAt.IsZero() {
+			st.firstTokenAt = ev.Time
+		} else {
+			gap := ev.Time.Sub(st.lastTokenAt).Seconds() * 1000
+			st.gaps = append(st.gaps, gap)
+		}
+		st.lastTokenAt = ev.Time
+		st.chunks++
+		st.runes += out.Runes
+	}
+	if out.Done {
+		rec := x.finalize(ev.ExchangeID, st, ev.Time)
+		delete(x.states, ev.ExchangeID)
+		return []Record{rec}
+	}
+	return nil
+}
+
+func (x *Extractor) handleResponseBodyComplete(ev httpstream.Event) []Record {
+	st := x.getState(ev.ExchangeID)
+	if st == nil || st.ignored || !st.recognized {
+		return nil
+	}
+	if !st.contentTypeSSE {
+		parseResponseJSON(st)
+	}
+	rec := x.finalize(ev.ExchangeID, st, ev.Time)
+	delete(x.states, ev.ExchangeID)
+	return []Record{rec}
+}
+
+func (x *Extractor) handleError(ev httpstream.Event) []Record {
+	st := x.getState(ev.ExchangeID)
+	if st == nil || st.ignored || !st.recognized {
+		return nil
+	}
+	if st.transportErr == "" {
+		if ev.Err != nil {
+			st.transportErr = ev.Err.Error()
+		} else {
+			st.transportErr = "error"
+		}
+	}
+	rec := x.finalize(ev.ExchangeID, st, ev.Time)
+	delete(x.states, ev.ExchangeID)
+	return []Record{rec}
+}
+
+func (x *Extractor) finalize(exchangeID string, st *exchangeState, endAt time.Time) Record {
+	rec := Record{
+		ExchangeID:        exchangeID,
+		ConnectionID:      st.connID,
+		StreamID:          st.streamID,
+		Protocol:          st.protocol,
+		StartedAt:         st.startedAt,
+		Finished:          true,
+		Provider:          st.provider,
+		Host:              st.host,
+		Endpoint:          st.endpoint,
+		Method:            st.method,
+		Model:             st.model,
+		PID:               st.pid,
+		PName:             st.pname,
+		Stream:            st.stream,
+		HasReasoning:      st.hasReasoning,
+		Status:            st.status,
+		RequestBytes:      st.reqBytes,
+		ResponseBytes:     st.respBytes,
+		RequestSentAt:     st.requestSentAt,
+		ResponseHeadersAt: st.respHeadersAt,
+		FirstTokenAt:      st.firstTokenAt,
+		LastTokenAt:       st.lastTokenAt,
+		EndAt:             endAt,
+		StopReason:        st.stopReason,
+	}
+	baseStart := st.requestSentAt
+	if baseStart.IsZero() {
+		baseStart = st.startedAt
+	}
+	if !st.respHeadersAt.IsZero() && !baseStart.IsZero() {
+		v := st.respHeadersAt.Sub(baseStart).Seconds() * 1000
+		rec.HeadersMS = &v
+	}
+	if !st.requestSentAt.IsZero() && !endAt.IsZero() {
+		v := endAt.Sub(st.requestSentAt).Seconds() * 1000
+		rec.TotalMS = &v
+	}
+	if st.stream {
+		if !st.firstTokenAt.IsZero() && !st.requestSentAt.IsZero() {
+			v := st.firstTokenAt.Sub(st.requestSentAt).Seconds() * 1000
+			rec.TTFTMS = &v
+		}
+		if !st.firstTokenAt.IsZero() && !st.lastTokenAt.IsZero() {
+			v := st.lastTokenAt.Sub(st.firstTokenAt).Seconds() * 1000
+			rec.GenerationMS = &v
+		}
+		chunks := st.chunks
+		rec.Chunks = &chunks
+		if len(st.gaps) > 0 {
+			gaps := append([]float64(nil), st.gaps...)
+			sort.Float64s(gaps)
+			p50 := Percentile(gaps, 50)
+			p95 := Percentile(gaps, 95)
+			gapMax := gaps[len(gaps)-1]
+			rec.GapP50MS = &p50
+			rec.GapP95MS = &p95
+			rec.GapMaxMS = &gapMax
+		}
+	}
+	if st.inputTokens != nil {
+		v := *st.inputTokens
+		rec.InputTokens = &v
+	}
+	if st.outputTokens != nil {
+		v := *st.outputTokens
+		rec.OutputTokens = &v
+	} else {
+		est := int64(st.runes / 4)
+		rec.OutputTokensEstimated = &est
+	}
+	if st.stream && rec.GenerationMS != nil && *rec.GenerationMS > 0 {
+		var tokens int64
+		if rec.OutputTokens != nil {
+			tokens = *rec.OutputTokens
+		} else if rec.OutputTokensEstimated != nil {
+			tokens = *rec.OutputTokensEstimated
+		}
+		v := float64(tokens) / (*rec.GenerationMS / 1000.0)
+		rec.OutputTPS = &v
+	}
+	rec.Error = computeError(st)
+	return rec
+}
+
+func computeError(st *exchangeState) string {
+	if st.transportErr != "" {
+		return st.transportErr
+	}
+	if st.sseError != "" {
+		return st.sseError
+	}
+	if st.status >= 400 {
+		if st.bodyErrMsg != "" {
+			return fmt.Sprintf("http %d: %s", st.status, st.bodyErrMsg)
+		}
+		return fmt.Sprintf("http %d", st.status)
+	}
+	if st.bodyErrMsg != "" {
+		return st.bodyErrMsg
+	}
+	return ""
+}
+
+func parseResponseJSON(st *exchangeState) {
+	if len(st.respBuf) == 0 {
+		return
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(st.respBuf, &obj); err != nil {
+		return
+	}
+	if st.model == "" {
+		if s, ok := obj["model"].(string); ok {
+			st.model = s
+		}
+	}
+	if usage, ok := obj["usage"].(map[string]any); ok {
+		if st.inputTokens == nil {
+			if n, ok := int64Val(usage["prompt_tokens"]); ok {
+				st.inputTokens = &n
+			} else if n, ok := int64Val(usage["input_tokens"]); ok {
+				st.inputTokens = &n
+			}
+		}
+		if st.outputTokens == nil {
+			if n, ok := int64Val(usage["completion_tokens"]); ok {
+				st.outputTokens = &n
+			} else if n, ok := int64Val(usage["output_tokens"]); ok {
+				st.outputTokens = &n
+			}
+		}
+	}
+	if e, ok := obj["error"]; ok {
+		switch v := e.(type) {
+		case map[string]any:
+			if s, ok := v["message"].(string); ok {
+				st.bodyErrMsg = s
+			}
+		case string:
+			st.bodyErrMsg = v
+		}
+	}
+	if choices, ok := obj["choices"].([]any); ok && len(choices) > 0 {
+		if cm, ok := choices[0].(map[string]any); ok {
+			if msg, ok := cm["message"].(map[string]any); ok {
+				if s, ok := msg["content"].(string); ok {
+					st.runes += utf8.RuneCountInString(s)
+				}
+			}
+		}
+	}
+	if content, ok := obj["content"].([]any); ok {
+		for _, block := range content {
+			bm, ok := block.(map[string]any)
+			if !ok {
+				continue
+			}
+			if typ, _ := bm["type"].(string); typ == "text" {
+				if s, ok := bm["text"].(string); ok {
+					st.runes += utf8.RuneCountInString(s)
+				}
+			}
+		}
+	}
+}
+
+func headerValue(h map[string][]string, name string) string {
+	for k, vals := range h {
+		if strings.EqualFold(k, name) && len(vals) > 0 {
+			return vals[0]
+		}
+	}
+	return ""
+}
+
+func stripQuery(path string) string {
+	if idx := strings.IndexByte(path, '?'); idx >= 0 {
+		return path[:idx]
+	}
+	return path
+}
+
+func endpointMatches(path string, patterns []string) bool {
+	p := stripQuery(path)
+	for _, pat := range patterns {
+		if pat != "" && strings.HasSuffix(p, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+func providerFor(host string, providers map[string]string) string {
+	hostname := host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		hostname = h
+	} else if strings.Count(host, ":") == 1 {
+		if idx := strings.LastIndexByte(host, ':'); idx > 0 {
+			if _, err := strconv.Atoi(host[idx+1:]); err == nil {
+				hostname = host[:idx]
+			}
+		}
+	}
+	if providers != nil {
+		if p, ok := providers[hostname]; ok {
+			return p
+		}
+		for k, v := range providers {
+			if strings.EqualFold(k, hostname) {
+				return v
+			}
+		}
+	}
+	return hostname
+}

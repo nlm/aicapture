@@ -1,0 +1,289 @@
+package metrics
+
+import (
+	"math"
+	"testing"
+	"time"
+
+	"aicapture/internal/httpstream"
+)
+
+func baseOptions() Options {
+	return Options{EndpointPatterns: []string{"/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages"}}
+}
+
+func makeEvent(kind httpstream.EventKind, exchangeID string, at time.Time) httpstream.Event {
+	return httpstream.Event{
+		Time:         at,
+		ExchangeID:   exchangeID,
+		ConnectionID: "c1",
+		StreamID:     "1",
+		PID:          42,
+		PName:        "crush",
+		Kind:         kind,
+	}
+}
+
+func reqHeaders(at time.Time, method, path, host string) httpstream.Event {
+	e := makeEvent(httpstream.EventRequestHeaders, "e1", at)
+	e.Request = &httpstream.RequestMeta{Protocol: "http/1.1", Method: method, Path: path, Host: host, Headers: map[string][]string{}}
+	return e
+}
+
+func respHeaders(at time.Time, status int, contentType string) httpstream.Event {
+	e := makeEvent(httpstream.EventResponseHeaders, "e1", at)
+	e.Response = &httpstream.ResponseMeta{Status: status, Headers: map[string][]string{"Content-Type": {contentType}}}
+	return e
+}
+
+func reqBody(at time.Time, data string) httpstream.Event {
+	e := makeEvent(httpstream.EventRequestBodyChunk, "e1", at)
+	e.Data = []byte(data)
+	return e
+}
+
+func reqBodyComplete(at time.Time) httpstream.Event {
+	return makeEvent(httpstream.EventRequestBodyComplete, "e1", at)
+}
+
+func respBody(at time.Time, data string) httpstream.Event {
+	e := makeEvent(httpstream.EventResponseBodyChunk, "e1", at)
+	e.Data = []byte(data)
+	return e
+}
+
+func respBodyComplete(at time.Time) httpstream.Event {
+	return makeEvent(httpstream.EventResponseBodyComplete, "e1", at)
+}
+
+func sse(at time.Time, data string) httpstream.Event {
+	e := makeEvent(httpstream.EventSSE, "e1", at)
+	e.SSE = &httpstream.SSEEvent{Event: "message", Data: []byte(data)}
+	return e
+}
+
+func handleAll(x *Extractor, evs ...httpstream.Event) []Record {
+	var out []Record
+	for _, ev := range evs {
+		out = append(out, x.Handle(ev)...)
+	}
+	return out
+}
+
+func wantF(t *testing.T, name string, got *float64, want float64) {
+	t.Helper()
+	if got == nil {
+		t.Fatalf("%s: nil, want %v", name, want)
+	}
+	if math.Abs(*got-want) > 1e-6 {
+		t.Fatalf("%s = %v, want %v", name, *got, want)
+	}
+}
+
+func wantI(t *testing.T, name string, got *int, want int) {
+	t.Helper()
+	if got == nil || *got != want {
+		t.Fatalf("%s = %v, want %d", name, got, want)
+	}
+}
+
+func wantI64(t *testing.T, name string, got *int64, want int64) {
+	t.Helper()
+	if got == nil || *got != want {
+		t.Fatalf("%s = %v, want %d", name, got, want)
+	}
+}
+
+func TestOpenAIStreamingMetrics(t *testing.T) {
+	x := NewExtractor(baseOptions())
+	t0 := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	evs := []httpstream.Event{
+		reqHeaders(t0, "POST", "/v1/chat/completions", "api.openai.com"),
+		reqBody(t0, `{"model":"gpt-4o-mini","stream":true}`),
+		reqBodyComplete(t0),
+		respHeaders(t0.Add(100*time.Millisecond), 200, "text/event-stream"),
+		sse(t0.Add(400*time.Millisecond), `{"choices":[{"delta":{"content":"Hel"}}]}`),
+		sse(t0.Add(420*time.Millisecond), `{"choices":[{"delta":{"content":"lo"}}]}`),
+		sse(t0.Add(500*time.Millisecond), `{"choices":[{"delta":{"content":"!"}}]}`),
+		sse(t0.Add(510*time.Millisecond), `{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3}}`),
+		sse(t0.Add(511*time.Millisecond), `[DONE]`),
+	}
+	records := handleAll(x, evs...)
+	if len(records) != 2 {
+		t.Fatalf("want pending+final records, got %d: %+v", len(records), records)
+	}
+	if records[0].Finished || !records[0].RequestSentAt.Equal(t0) || records[0].Model != "gpt-4o-mini" {
+		t.Fatalf("pending record: %+v", records[0])
+	}
+	rec := records[1]
+	if !rec.Finished {
+		t.Fatal("final record not finished")
+	}
+	if rec.Provider != "api.openai.com" || rec.Model != "gpt-4o-mini" || rec.Endpoint != "/v1/chat/completions" || !rec.Stream || rec.Status != 200 {
+		t.Fatalf("meta: %+v", rec)
+	}
+	wantF(t, "HeadersMS", rec.HeadersMS, 100)
+	wantF(t, "TTFTMS", rec.TTFTMS, 400)
+	wantF(t, "GenerationMS", rec.GenerationMS, 100)
+	wantF(t, "TotalMS", rec.TotalMS, 511)
+	wantI(t, "Chunks", rec.Chunks, 3)
+	wantI64(t, "InputTokens", rec.InputTokens, 10)
+	wantI64(t, "OutputTokens", rec.OutputTokens, 3)
+	wantF(t, "OutputTPS", rec.OutputTPS, 30)
+	wantF(t, "GapP50MS", rec.GapP50MS, 20)
+	wantF(t, "GapP95MS", rec.GapP95MS, 80)
+	wantF(t, "GapMaxMS", rec.GapMaxMS, 80)
+	if rec.PID != 42 || rec.PName != "crush" {
+		t.Fatalf("process: %d %q", rec.PID, rec.PName)
+	}
+}
+
+func TestOpenAIReasoningAndUsageOnlyNotContent(t *testing.T) {
+	x := NewExtractor(baseOptions())
+	t0 := time.Date(2026, 12, 19, 11, 0, 0, 0, time.UTC)
+	evs := []httpstream.Event{
+		reqHeaders(t0, "POST", "/v1/chat/completions", "api.openai.com"),
+		reqBody(t0, `{"model":"o1","stream":true}`),
+		reqBodyComplete(t0),
+		respHeaders(t0.Add(10*time.Millisecond), 200, "text/event-stream"),
+		sse(t0.Add(20*time.Millisecond), `{"choices":[{"delta":{"role":"assistant"}}]}`),
+		sse(t0.Add(30*time.Millisecond), `{"choices":[{"delta":{"reasoning_content":"think"}}]}`),
+		sse(t0.Add(40*time.Millisecond), `{"choices":[{"delta":{"content":"hi"}}]}`),
+		sse(t0.Add(50*time.Millisecond), `[DONE]`),
+	}
+	records := handleAll(x, evs...)
+	rec := records[len(records)-1]
+	if !rec.HasReasoning || rec.Chunks == nil || *rec.Chunks != 2 {
+		t.Fatalf("reasoning record: %+v", rec)
+	}
+}
+
+func TestAnthropicStreamingMetrics(t *testing.T) {
+	x := NewExtractor(baseOptions())
+	t0 := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	evs := []httpstream.Event{
+		reqHeaders(t0, "POST", "/v1/messages", "api.anthropic.com"),
+		reqBody(t0, `{"stream":true}`),
+		reqBodyComplete(t0),
+		respHeaders(t0.Add(10*time.Millisecond), 200, "text/event-stream"),
+		sse(t0.Add(100*time.Millisecond), `{"type":"message_start","message":{"model":"claude-sonnet","usage":{"input_tokens":12}}}`),
+		sse(t0.Add(200*time.Millisecond), `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}`),
+		sse(t0.Add(300*time.Millisecond), `{"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":"hmm"}}`),
+		sse(t0.Add(400*time.Millisecond), `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}`),
+		sse(t0.Add(500*time.Millisecond), `{"type":"message_stop"}`),
+	}
+	records := handleAll(x, evs...)
+	rec := records[len(records)-1]
+	if !rec.Finished || rec.Model != "claude-sonnet" || !rec.HasReasoning {
+		t.Fatalf("anthropic record: %+v", rec)
+	}
+	wantI(t, "Chunks", rec.Chunks, 2)
+	wantI64(t, "InputTokens", rec.InputTokens, 12)
+	wantI64(t, "OutputTokens", rec.OutputTokens, 7)
+	if rec.StopReason != "end_turn" {
+		t.Fatalf("stop reason = %q", rec.StopReason)
+	}
+	if !rec.EndAt.Equal(t0.Add(500 * time.Millisecond)) {
+		t.Fatalf("end at = %v", rec.EndAt)
+	}
+}
+
+func TestNonStreamingMetrics(t *testing.T) {
+	x := NewExtractor(baseOptions())
+	t0 := time.Date(2026, 12, 19, 13, 0, 0, 0, time.UTC)
+	evs := []httpstream.Event{
+		reqHeaders(t0, "POST", "/v1/chat/completions", "api.openai.com"),
+		reqBody(t0, `{"model":"gpt-4o-mini","stream":false}`),
+		reqBodyComplete(t0),
+		respHeaders(t0.Add(100*time.Millisecond), 200, "application/json"),
+		respBody(t0.Add(150*time.Millisecond), `{"id":"x","choices":[{"message":{"content":"hello world"}}],"usage":{"prompt_tokens":4,"completion_tokens":2}}`),
+		respBodyComplete(t0.Add(200 * time.Millisecond)),
+	}
+	records := handleAll(x, evs...)
+	rec := records[len(records)-1]
+	if rec.Stream || !rec.Finished {
+		t.Fatalf("non-stream record: %+v", rec)
+	}
+	if rec.TTFTMS != nil || rec.Chunks != nil || rec.GapP50MS != nil || rec.OutputTPS != nil {
+		t.Fatalf("streaming fields must be nil: %+v", rec)
+	}
+	wantF(t, "TotalMS", rec.TotalMS, 200)
+	wantI64(t, "InputTokens", rec.InputTokens, 4)
+	wantI64(t, "OutputTokens", rec.OutputTokens, 2)
+}
+
+func TestErrorRow(t *testing.T) {
+	x := NewExtractor(baseOptions())
+	t0 := time.Date(2026, 12, 19, 14, 0, 0, 0, time.UTC)
+	evs := []httpstream.Event{
+		reqHeaders(t0, "POST", "/v1/chat/completions", "api.openai.com"),
+		reqBody(t0, `{"model":"m","stream":false}`),
+		reqBodyComplete(t0),
+		respHeaders(t0.Add(10*time.Millisecond), 429, "application/json"),
+		respBody(t0.Add(20*time.Millisecond), `{"error":{"message":"rate limit"}}`),
+		respBodyComplete(t0.Add(30 * time.Millisecond)),
+	}
+	records := handleAll(x, evs...)
+	rec := records[len(records)-1]
+	if !rec.Finished || rec.Error != "http 429: rate limit" {
+		t.Fatalf("429 record: %+v", rec)
+	}
+
+	x2 := NewExtractor(baseOptions())
+	errEv := makeEvent(httpstream.EventError, "e1", t0.Add(500*time.Millisecond))
+	errEv.Err = httpstream.ErrIncomplete
+	recs := handleAll(x2,
+		reqHeaders(t0, "POST", "/v1/chat/completions", "api.openai.com"),
+		reqBody(t0, `{"model":"m","stream":true}`),
+		reqBodyComplete(t0),
+		respHeaders(t0.Add(100*time.Millisecond), 200, "text/event-stream"),
+		sse(t0.Add(200*time.Millisecond), `{"choices":[{"delta":{"content":"hi"}}]}`),
+		errEv,
+	)
+	if len(recs) != 2 || !recs[1].Finished || recs[1].Error != "incomplete" {
+		t.Fatalf("incomplete record: %+v", recs)
+	}
+	if late := x2.Handle(respBodyComplete(t0.Add(time.Second))); len(late) != 0 {
+		t.Fatalf("late event produced %+v", late)
+	}
+}
+
+func TestEndpointMatchingAndDetection(t *testing.T) {
+	patterns := []string{"/v1/chat/completions", "/v1/messages"}
+	if endpointMatches("/v1/embeddings", patterns) {
+		t.Fatal("embeddings must not match")
+	}
+	if !endpointMatches("/v1/chat/completions?foo=1", patterns) {
+		t.Fatal("query should be stripped before matching")
+	}
+	if providerFor("api.openai.com:443", map[string]string{"api.openai.com": "openai"}) != "openai" {
+		t.Fatal("provider mapping failed")
+	}
+	if providerFor("unknown.example:443", nil) != "unknown.example" {
+		t.Fatal("unknown host should strip port")
+	}
+
+	t0 := time.Date(2026, 12, 19, 15, 0, 0, 0, time.UTC)
+	noDetect := NewExtractor(Options{EndpointPatterns: patterns})
+	recs := handleAll(noDetect,
+		reqHeaders(t0, "POST", "/custom", "host"),
+		reqBody(t0, `{"model":"m"}`),
+		reqBodyComplete(t0),
+	)
+	if len(recs) != 0 {
+		t.Fatalf("non-matching path should be ignored: %+v", recs)
+	}
+
+	detect := NewExtractor(Options{EndpointPatterns: patterns, DetectAnyModelJSON: true})
+	recs = handleAll(detect,
+		reqHeaders(t0, "POST", "/custom", "host"),
+		reqBody(t0, `{"model":"m"}`),
+		reqBodyComplete(t0),
+		respHeaders(t0.Add(time.Millisecond), 200, "application/json"),
+		respBody(t0.Add(2*time.Millisecond), `{"choices":[]}`),
+		respBodyComplete(t0.Add(3*time.Millisecond)),
+	)
+	if len(recs) < 1 || recs[len(recs)-1].Model != "m" || recs[len(recs)-1].Endpoint != "/custom" {
+		t.Fatalf("detect any model records: %+v", recs)
+	}
+}
