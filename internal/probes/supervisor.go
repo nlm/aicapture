@@ -90,14 +90,19 @@ type execProcess struct {
 func (p *execProcess) Stdout() io.ReadCloser { return p.stdout }
 func (p *execProcess) Stderr() io.ReadCloser { return p.stderr }
 func (p *execProcess) PID() int {
-	if p.cmd.Process == nil {
+	if p.cmd == nil || p.cmd.Process == nil {
 		return 0
 	}
 	return p.cmd.Process.Pid
 }
-func (p *execProcess) Wait() error { return p.cmd.Wait() }
+func (p *execProcess) Wait() error {
+	if p.cmd == nil {
+		return nil
+	}
+	return p.cmd.Wait()
+}
 func (p *execProcess) Kill() error {
-	if p.cmd.Process == nil {
+	if p.cmd == nil || p.cmd.Process == nil {
 		return nil
 	}
 	return p.cmd.Process.Kill()

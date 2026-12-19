@@ -208,7 +208,7 @@ func (c *http1Conn) parseRequests(at time.Time) {
 			if mode == bodyChunked {
 				ex.reqChunk = &chunkedDecoder{}
 			}
-			if mode == bodyNone || length == 0 {
+			if mode == bodyNone {
 				c.emit(ex, EventRequestBodyComplete, at, nil)
 				c.maybeParseResponses(at)
 				continue
