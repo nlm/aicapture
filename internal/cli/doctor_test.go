@@ -175,6 +175,28 @@ func TestResolvePathsDefaultsForDoctorEnv(t *testing.T) {
 	}
 }
 
+func TestDoctorMissingDBDirWithWritableParent(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.DBPath = filepath.Join(t.TempDir(), "missing-dir", "aicapture.db")
+	results := RunChecks(cfg, DoctorEnv{
+		UID:    0,
+		CapEff: ^uint64(0),
+		Stat:   os.Stat,
+		CheckEcap: func() CheckResult {
+			return CheckResult{Name: "ecapture", OK: true, Required: true}
+		},
+	})
+	for _, r := range results {
+		if r.Name == "db_dir" {
+			if !r.OK || !r.Required {
+				t.Fatalf("missing dir under writable parent should pass: %+v", r)
+			}
+			return
+		}
+	}
+	t.Fatalf("db_dir check missing: %+v", results)
+}
+
 func writeFakeEcapture(t *testing.T, name, body string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), name)
@@ -191,4 +213,77 @@ func writeCLIConfig(t *testing.T, body string) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func TestDoctorSinkChecks(t *testing.T) {
+	ecap := func() CheckResult {
+		return CheckResult{Name: "ecapture", OK: true, Required: true}
+	}
+	envMap := func(vals map[string]string) func(string) string {
+		return func(k string) string { return vals[k] }
+	}
+	find := func(results []CheckResult, name string) *CheckResult {
+		for i := range results {
+			if results[i].Name == name {
+				return &results[i]
+			}
+		}
+		return nil
+	}
+	baseCfg := func(sink string) config.Config {
+		cfg := config.Defaults()
+		cfg.Sink = sink
+		cfg.DBPath = filepath.Join(t.TempDir(), "aicapture.db")
+		return cfg
+	}
+
+	jsonResults := RunChecks(baseCfg(config.SinkJSON), DoctorEnv{
+		UID: 0, CapEff: ^uint64(0), Stat: os.Stat, CheckEcap: ecap, Getenv: envMap(nil),
+	})
+	if find(jsonResults, "db_dir") != nil {
+		t.Fatalf("json sink must not run db_dir check: %+v", jsonResults)
+	}
+	if r := find(jsonResults, "sink"); r == nil || !r.OK || !r.Required {
+		t.Fatalf("json sink check = %+v", jsonResults)
+	}
+
+	lfEnv := envMap(map[string]string{
+		"LANGFUSE_HOST":       "https://langfuse.example",
+		"LANGFUSE_PUBLIC_KEY": "pk-secret",
+		"LANGFUSE_SECRET_KEY": "sk-secret",
+	})
+	lfResults := RunChecks(baseCfg(config.SinkLangfuse), DoctorEnv{
+		UID: 0, CapEff: ^uint64(0), Stat: os.Stat, CheckEcap: ecap, Getenv: lfEnv,
+	})
+	if find(lfResults, "db_dir") != nil {
+		t.Fatalf("langfuse sink must not run db_dir check: %+v", lfResults)
+	}
+	lf := find(lfResults, "langfuse")
+	if lf == nil || !lf.OK || !lf.Required {
+		t.Fatalf("langfuse check = %+v", lfResults)
+	}
+	if !strings.Contains(lf.Detail, "https://langfuse.example") {
+		t.Fatalf("langfuse detail missing host: %+v", lf)
+	}
+	for _, secret := range []string{"pk-secret", "sk-secret"} {
+		if strings.Contains(lf.Detail, secret) {
+			t.Fatalf("langfuse detail leaked key: %+v", lf)
+		}
+	}
+
+	missingResults := RunChecks(baseCfg(config.SinkLangfuse), DoctorEnv{
+		UID: 0, CapEff: ^uint64(0), Stat: os.Stat, CheckEcap: ecap,
+		Getenv: envMap(map[string]string{"LANGFUSE_HOST": "https://langfuse.example"}),
+	})
+	missingLF := find(missingResults, "langfuse")
+	if missingLF == nil || missingLF.OK || !missingLF.Required || !strings.Contains(missingLF.Detail, "LANGFUSE_PUBLIC_KEY") {
+		t.Fatalf("missing langfuse creds check = %+v", missingResults)
+	}
+
+	sqliteResults := RunChecks(baseCfg(config.SinkSQLite), DoctorEnv{
+		UID: 0, CapEff: ^uint64(0), Stat: os.Stat, CheckEcap: ecap, Getenv: envMap(nil),
+	})
+	if find(sqliteResults, "db_dir") == nil {
+		t.Fatalf("sqlite sink missing db_dir check: %+v", sqliteResults)
+	}
 }

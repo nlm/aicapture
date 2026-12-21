@@ -19,11 +19,13 @@ type CheckResult struct {
 }
 
 type DoctorEnv struct {
-	UID        int
-	CapEff     uint64
-	Stat       func(string) (os.FileInfo, error)
-	CheckEcap  func() CheckResult
-	Interfaces []string
+	UID          int
+	CapEff       uint64
+	Stat         func(string) (os.FileInfo, error)
+	CheckEcap    func() CheckResult
+	Interfaces   []string
+	Getenv       func(string) string
+	LangfuseHost string
 }
 
 func ParseCapEff(status string) uint64 {
@@ -102,6 +104,10 @@ func RunChecks(cfg config.Config, env DoctorEnv) []CheckResult {
 	if stat == nil {
 		stat = os.Stat
 	}
+	getenv := env.Getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
 	var results []CheckResult
 
 	if err := cfg.Validate(); err != nil {
@@ -131,20 +137,52 @@ func RunChecks(cfg config.Config, env DoctorEnv) []CheckResult {
 		results = append(results, CheckResult{Name: "ecapture", Required: true, OK: true, Detail: "check not configured"})
 	}
 
-	if cfg.DBPath != "" {
-		dir := filepath.Dir(cfg.DBPath)
-		fi, err := stat(dir)
-		if err != nil {
-			results = append(results, CheckResult{Name: "db_dir", Required: true, OK: false, Detail: err.Error()})
-		} else if !fi.IsDir() {
-			results = append(results, CheckResult{Name: "db_dir", Required: true, OK: false, Detail: dir + " is not a directory"})
-		} else if err := checkDirRW(dir); err != nil {
-			results = append(results, CheckResult{Name: "db_dir", Required: true, OK: false, Detail: dir + ": " + err.Error()})
+	sink := cfg.Sink
+	if sink == "" {
+		sink = config.SinkSQLite
+	}
+	switch sink {
+	case config.SinkSQLite:
+		if cfg.DBPath != "" {
+			dir := filepath.Dir(cfg.DBPath)
+			fi, err := stat(dir)
+			if err != nil && os.IsNotExist(err) {
+				parent := dir
+				for parent != "." && parent != string(filepath.Separator) {
+					parent = filepath.Dir(parent)
+					if parent == "." || parent == string(filepath.Separator) {
+						break
+					}
+					if _, perr := stat(parent); perr == nil {
+						break
+					}
+				}
+				if werr := checkDirRW(parent); werr != nil {
+					results = append(results, CheckResult{Name: "db_dir", Required: true, OK: false, Detail: dir + ": " + err.Error()})
+				} else {
+					results = append(results, CheckResult{Name: "db_dir", Required: true, OK: true, Detail: dir + " will be created under " + parent})
+				}
+			} else if err != nil {
+				results = append(results, CheckResult{Name: "db_dir", Required: true, OK: false, Detail: err.Error()})
+			} else if !fi.IsDir() {
+				results = append(results, CheckResult{Name: "db_dir", Required: true, OK: false, Detail: dir + " is not a directory"})
+			} else if err := checkDirRW(dir); err != nil {
+				results = append(results, CheckResult{Name: "db_dir", Required: true, OK: false, Detail: dir + ": " + err.Error()})
+			} else {
+				results = append(results, CheckResult{Name: "db_dir", Required: true, OK: true, Detail: dir + " readable and writable"})
+			}
 		} else {
-			results = append(results, CheckResult{Name: "db_dir", Required: true, OK: true, Detail: dir + " readable and writable"})
+			results = append(results, CheckResult{Name: "db_dir", Required: false, OK: true, Detail: "db path not configured"})
 		}
-	} else {
-		results = append(results, CheckResult{Name: "db_dir", Required: false, OK: true, Detail: "db path not configured"})
+	case config.SinkLangfuse:
+		settings, err := config.ResolveLangfuse(env.LangfuseHost, cfg, getenv)
+		if err != nil {
+			results = append(results, CheckResult{Name: "langfuse", Required: true, OK: false, Detail: err.Error()})
+		} else {
+			results = append(results, CheckResult{Name: "langfuse", Required: true, OK: true, Detail: settings.Host + " credentials configured"})
+		}
+	case config.SinkJSON:
+		results = append(results, CheckResult{Name: "sink", Required: true, OK: true, Detail: "json output to stdout (no storage)"})
 	}
 
 	for _, p := range cfg.Probes.GoTLS {

@@ -137,3 +137,79 @@ func TestResolvePathsSystemdListAndOverrides(t *testing.T) {
 		t.Fatalf("systemd list first entry = %+v", p)
 	}
 }
+
+func TestSinkConfigAndValidation(t *testing.T) {
+	if Defaults().Sink != SinkSQLite {
+		t.Fatalf("default sink = %q", Defaults().Sink)
+	}
+	c, err := Load(writeTemp(t, "sink = \"json\"\n[langfuse]\nhost = \"https://langfuse.example\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Sink != SinkJSON || c.Langfuse.Host != "https://langfuse.example" {
+		t.Fatalf("loaded = %+v", c)
+	}
+	if _, err := Load(writeTemp(t, "sink = \"bogus\"\n")); err == nil || !strings.Contains(err.Error(), "sink") {
+		t.Fatalf("unknown sink error = %v", err)
+	}
+	c = Config{}
+	c.ApplyDefaults()
+	if c.Sink != SinkSQLite {
+		t.Fatalf("ApplyDefaults sink = %q", c.Sink)
+	}
+}
+
+func TestResolveLangfuse(t *testing.T) {
+	cfg := Config{Langfuse: Langfuse{Host: "https://from-config"}}
+	env := func(k string) string {
+		return map[string]string{
+			"LANGFUSE_HOST":       "https://from-env/",
+			"LANGFUSE_PUBLIC_KEY": "pk",
+			"LANGFUSE_SECRET_KEY": "sk",
+		}[k]
+	}
+	s, err := ResolveLangfuse("https://from-flag", cfg, env)
+	if err != nil || s.Host != "https://from-flag" || s.PublicKey != "pk" || s.SecretKey != "sk" {
+		t.Fatalf("settings = %+v err=%v", s, err)
+	}
+	s, err = ResolveLangfuse("", cfg, env)
+	if err != nil || s.Host != "https://from-env" {
+		t.Fatalf("env precedence = %+v err=%v", s, err)
+	}
+	noKeys := func(k string) string {
+		if k == "LANGFUSE_HOST" {
+			return "https://x"
+		}
+		return ""
+	}
+	if _, err := ResolveLangfuse("", Config{}, noKeys); err == nil || !strings.Contains(err.Error(), "LANGFUSE_PUBLIC_KEY") {
+		t.Fatalf("missing key error = %v", err)
+	}
+	noSecret := func(k string) string {
+		switch k {
+		case "LANGFUSE_HOST":
+			return "https://x"
+		case "LANGFUSE_PUBLIC_KEY":
+			return "pk"
+		}
+		return ""
+	}
+	if _, err := ResolveLangfuse("", Config{}, noSecret); err == nil || !strings.Contains(err.Error(), "LANGFUSE_SECRET_KEY") {
+		t.Fatalf("missing secret error = %v", err)
+	}
+	if _, err := ResolveLangfuse("ftp://bad", cfg, env); err == nil {
+		t.Fatal("non-http host must fail")
+	}
+	noHost := func(k string) string {
+		switch k {
+		case "LANGFUSE_PUBLIC_KEY":
+			return "pk"
+		case "LANGFUSE_SECRET_KEY":
+			return "sk"
+		}
+		return ""
+	}
+	if _, err := ResolveLangfuse("", Config{}, noHost); err == nil || !strings.Contains(err.Error(), "langfuse host") {
+		t.Fatalf("missing host error = %v", err)
+	}
+}
