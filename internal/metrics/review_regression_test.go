@@ -97,3 +97,66 @@ func TestIncompleteRequestBodyFinalizesCandidateAndCleansState(t *testing.T) {
 		t.Fatalf("non-candidate state leaked: %d", len(x.states))
 	}
 }
+
+func TestIgnoredExchangeResponseEventsDoNotRecreateState(t *testing.T) {
+	x := NewExtractor(baseOptions())
+	t0 := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	records := handleAll(x,
+		reqHeaders(t0, "POST", "/v1/embeddings", "api.openai.com"),
+		reqBody(t0, `{}`),
+		reqBodyComplete(t0),
+		respHeaders(t0.Add(10*time.Millisecond), 200, "application/json"),
+		respBody(t0.Add(20*time.Millisecond), `{"data":[]}`),
+		respBodyComplete(t0.Add(30*time.Millisecond)),
+	)
+	if len(records) != 0 {
+		t.Fatalf("ignored exchange produced records: %+v", records)
+	}
+	if len(x.states) != 0 {
+		t.Fatalf("ignored exchange state leaked: %d", len(x.states))
+	}
+	if !x.Retired("e1") {
+		t.Fatal("ignored exchange should be retired after completion")
+	}
+}
+
+func TestErrorThenContinueResponseEventsDoNotRecreateState(t *testing.T) {
+	x := NewExtractor(baseOptions())
+	t0 := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	errEv := makeEvent(httpstream.EventError, "e1", t0.Add(100*time.Millisecond))
+	errEv.Err = fmt.Errorf("unsupported content-encoding: gzip")
+	recs := handleAll(x,
+		reqHeaders(t0, "POST", "/v1/chat/completions", "api.openai.com"),
+		reqBody(t0, `{"model":"m","stream":false}`),
+		reqBodyComplete(t0),
+		respHeaders(t0.Add(50*time.Millisecond), 200, "application/json"),
+		errEv,
+		respBody(t0.Add(150*time.Millisecond), `{"choices":[]}`),
+		respBodyComplete(t0.Add(200*time.Millisecond)),
+	)
+	if len(recs) != 2 || !recs[1].Finished || !strings.Contains(recs[1].Error, "unsupported content-encoding") {
+		t.Fatalf("error record = %+v", recs)
+	}
+	if len(x.states) != 0 {
+		t.Fatalf("error-then-continue state leaked: %d", len(x.states))
+	}
+
+	// An error before response headers must also not allow later response
+	// events to recreate state.
+	x2 := NewExtractor(baseOptions())
+	errBeforeHeaders := makeEvent(httpstream.EventError, "e1", t0.Add(10*time.Millisecond))
+	errBeforeHeaders.Err = fmt.Errorf("%w: request body", httpstream.ErrIncomplete)
+	recs = handleAll(x2,
+		reqHeaders(t0, "POST", "/v1/chat/completions", "api.openai.com"),
+		errBeforeHeaders,
+		respHeaders(t0.Add(20*time.Millisecond), 200, "application/json"),
+		respBody(t0.Add(30*time.Millisecond), `{"choices":[]}`),
+		respBodyComplete(t0.Add(40*time.Millisecond)),
+	)
+	if len(recs) != 1 || !recs[0].Finished {
+		t.Fatalf("early error record = %+v", recs)
+	}
+	if len(x2.states) != 0 {
+		t.Fatalf("early error state leaked: %d", len(x2.states))
+	}
+}

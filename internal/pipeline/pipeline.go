@@ -57,6 +57,14 @@ func (p *Pipeline) handleEvent(ev httpstream.Event) {
 		p.unparsed[ev.Err.Error()]++
 		return
 	}
+	if ev.Kind == httpstream.EventRequestHeaders {
+		for _, x := range p.extractors {
+			x.ClearRetired(ev.ExchangeID)
+		}
+	} else if p.exchangeRetired(ev.ExchangeID) {
+		delete(p.exchangeAgent, ev.ExchangeID)
+		return
+	}
 	agent, ok := p.exchangeAgent[ev.ExchangeID]
 	if !ok {
 		if p.opts.Attribute != nil {
@@ -81,6 +89,15 @@ func (p *Pipeline) handleEvent(ev httpstream.Event) {
 	if finished || ev.Kind == httpstream.EventError || !extractor.Tracks(ev.ExchangeID) {
 		delete(p.exchangeAgent, ev.ExchangeID)
 	}
+}
+
+func (p *Pipeline) exchangeRetired(exchangeID string) bool {
+	for _, x := range p.extractors {
+		if x.Retired(exchangeID) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *Pipeline) extractorFor(agent string) *metrics.Extractor {

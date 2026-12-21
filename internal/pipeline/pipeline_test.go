@@ -328,9 +328,89 @@ func TestPipelineReleasesExchangeAgentCache(t *testing.T) {
 
 	pi := NewPipeline(opts)
 	ignoredReq := fmt.Sprintf("POST /v1/not-observed HTTP/1.1\r\nHost: api.openai.com\r\nContent-Length: 2\r\n\r\n{}")
-	feedStream(t, pi, rawRecord(t0, "i1", "request", 0, []byte(ignoredReq)))
+	ignoredRespBody := `{"ok":true}`
+	ignoredRespHead := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", len(ignoredRespBody))
+	feedStream(t, pi, rawRecord(t0, "i1", "request", 0, []byte(ignoredReq))+
+		rawRecord(t0.Add(time.Millisecond), "i1", "response", 0, []byte(ignoredRespHead))+
+		rawRecord(t0.Add(2*time.Millisecond), "i1", "response", uint64(len(ignoredRespHead)), []byte(ignoredRespBody)))
 	if len(pi.exchangeAgent) != 0 {
 		t.Fatalf("agent cache leaked after ignored exchange: %+v", pi.exchangeAgent)
+	}
+	if x := pi.extractors["claude"]; x != nil && x.Tracks("i1#1") {
+		t.Fatal("extractor state leaked after ignored exchange")
+	}
+}
+
+func TestPipelineIgnoredExchangeWithResponseDoesNotLeakOrReattribute(t *testing.T) {
+	attrCalls := 0
+	var updates, finished []metrics.Record
+	opts := Options{
+		Metrics: metrics.Options{EndpointPatterns: []string{"/v1/chat/completions"}},
+		Attribute: func(pid int64, pname string) string {
+			attrCalls++
+			return "claude"
+		},
+		OnUpdate: func(r metrics.Record) { updates = append(updates, r) },
+		OnRecord: func(r metrics.Record) { finished = append(finished, r) },
+	}
+	p := NewPipeline(opts)
+	t0 := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	req := fmt.Sprintf("POST /v1/embeddings HTTP/1.1\r\nHost: api.openai.com\r\nContent-Length: 2\r\n\r\n{}")
+	respBody := `{"data":[]}`
+	respHead := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", len(respBody))
+	stream := rawRecord(t0, "i1", "request", 0, []byte(req)) +
+		rawRecord(t0.Add(time.Millisecond), "i1", "response", 0, []byte(respHead)) +
+		rawRecord(t0.Add(2*time.Millisecond), "i1", "response", uint64(len(respHead)), []byte(respBody)) +
+		streamEndRecord(t0.Add(3*time.Millisecond), "i1", 42, "claude")
+	feedStream(t, p, stream)
+	if len(updates) != 0 || len(finished) != 0 {
+		t.Fatalf("ignored exchange emitted records: updates=%+v finished=%+v", updates, finished)
+	}
+	if len(p.exchangeAgent) != 0 {
+		t.Fatalf("agent cache leaked: %+v", p.exchangeAgent)
+	}
+	if x := p.extractors["claude"]; x == nil || x.Tracks("i1#1") {
+		t.Fatalf("extractor state missing or leaked: %+v", x)
+	}
+	if attrCalls != 1 {
+		t.Fatalf("Attribute calls = %d, want 1 across all events", attrCalls)
+	}
+}
+
+func TestPipelineErrorThenContinueDoesNotLeak(t *testing.T) {
+	attrCalls := 0
+	var finished []metrics.Record
+	opts := Options{
+		Metrics: metrics.Options{EndpointPatterns: []string{"/v1/chat/completions"}},
+		Attribute: func(pid int64, pname string) string {
+			attrCalls++
+			return "claude"
+		},
+		OnRecord: func(r metrics.Record) { finished = append(finished, r) },
+	}
+	p := NewPipeline(opts)
+	t0 := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	reqBody := `{"model":"m","stream":false}`
+	reqHead := fmt.Sprintf("POST /v1/chat/completions HTTP/1.1\r\nHost: api.openai.com\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", len(reqBody))
+	respBody := `{"choices":[]}`
+	respHead := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: %d\r\n\r\n", len(respBody))
+	stream := rawRecord(t0, "e1", "request", 0, []byte(reqHead)) +
+		rawRecord(t0.Add(time.Millisecond), "e1", "request", uint64(len(reqHead)), []byte(reqBody)) +
+		rawRecord(t0.Add(2*time.Millisecond), "e1", "response", 0, []byte(respHead)) +
+		rawRecord(t0.Add(3*time.Millisecond), "e1", "response", uint64(len(respHead)), []byte(respBody)) +
+		streamEndRecord(t0.Add(4*time.Millisecond), "e1", 42, "claude")
+	feedStream(t, p, stream)
+	if len(finished) != 1 || !strings.Contains(finished[0].Error, "unsupported content-encoding") {
+		t.Fatalf("finished = %+v", finished)
+	}
+	if len(p.exchangeAgent) != 0 {
+		t.Fatalf("agent cache leaked after error-then-continue: %+v", p.exchangeAgent)
+	}
+	if x := p.extractors["claude"]; x == nil || x.Tracks("e1#1") || x.Retired("e1#1") == false {
+		t.Fatalf("extractor state/retired mismatch: %+v", x)
+	}
+	if attrCalls != 1 {
+		t.Fatalf("Attribute calls = %d, want 1", attrCalls)
 	}
 }
 

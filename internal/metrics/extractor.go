@@ -25,9 +25,14 @@ type Options struct {
 	DetectAnyModelJSON bool
 }
 
+const maxRetiredExchanges = 4096
+
 type Extractor struct {
-	opt    Options
-	states map[string]*exchangeState
+	opt         Options
+	states      map[string]*exchangeState
+	retired     map[string]struct{}
+	retiredRing []string
+	retiredNext int
 }
 
 type exchangeState struct {
@@ -80,7 +85,11 @@ type exchangeState struct {
 }
 
 func NewExtractor(opt Options) *Extractor {
-	return &Extractor{opt: opt, states: make(map[string]*exchangeState)}
+	return &Extractor{
+		opt:     opt,
+		states:  make(map[string]*exchangeState),
+		retired: make(map[string]struct{}),
+	}
 }
 
 func (x *Extractor) Handle(ev httpstream.Event) []Record {
@@ -116,9 +125,55 @@ func (x *Extractor) Tracks(exchangeID string) bool {
 	return x.states[exchangeID] != nil
 }
 
+// Retired reports whether an exchange has ended and late events for it should
+// be ignored. The retired set is bounded so it does not grow without limit.
+func (x *Extractor) Retired(exchangeID string) bool {
+	_, ok := x.retired[exchangeID]
+	return ok
+}
+
+// ClearRetired forgets a retired exchange ID so a reused connection/stream ID
+// can start a fresh exchange.
+func (x *Extractor) ClearRetired(exchangeID string) {
+	if _, ok := x.retired[exchangeID]; !ok {
+		return
+	}
+	delete(x.retired, exchangeID)
+	for i, id := range x.retiredRing {
+		if id == exchangeID {
+			x.retiredRing[i] = ""
+		}
+	}
+}
+
+func (x *Extractor) retire(exchangeID string) {
+	if _, ok := x.retired[exchangeID]; ok {
+		return
+	}
+	if len(x.retiredRing) < maxRetiredExchanges {
+		x.retiredRing = append(x.retiredRing, exchangeID)
+	} else {
+		old := x.retiredRing[x.retiredNext]
+		if old != "" {
+			delete(x.retired, old)
+		}
+		x.retiredRing[x.retiredNext] = exchangeID
+		x.retiredNext = (x.retiredNext + 1) % maxRetiredExchanges
+	}
+	x.retired[exchangeID] = struct{}{}
+}
+
+func (x *Extractor) deleteState(exchangeID string) {
+	delete(x.states, exchangeID)
+	x.retire(exchangeID)
+}
+
 func (x *Extractor) ensureState(ev httpstream.Event) *exchangeState {
 	if st := x.states[ev.ExchangeID]; st != nil {
 		return st
+	}
+	if x.Retired(ev.ExchangeID) {
+		return nil
 	}
 	st := &exchangeState{
 		connID:    ev.ConnectionID,
@@ -135,7 +190,11 @@ func (x *Extractor) handleRequestHeaders(ev httpstream.Event) []Record {
 	if ev.Request == nil {
 		return nil
 	}
+	x.ClearRetired(ev.ExchangeID)
 	st := x.ensureState(ev)
+	if st == nil {
+		return nil
+	}
 	st.connID = ev.ConnectionID
 	st.streamID = ev.StreamID
 	st.protocol = ev.Request.Protocol
@@ -181,7 +240,7 @@ func (x *Extractor) handleRequestBodyComplete(ev httpstream.Event) []Record {
 	detect := x.opt.DetectAnyModelJSON && strings.EqualFold(st.method, "POST") && st.model != ""
 	if !st.candidate && !detect {
 		st.ignored = true
-		delete(x.states, ev.ExchangeID)
+		x.deleteState(ev.ExchangeID)
 		return nil
 	}
 	st.recognized = true
@@ -206,7 +265,7 @@ func (x *Extractor) handleRequestBodyComplete(ev httpstream.Event) []Record {
 	records := []Record{pending}
 	if st.respComplete {
 		records = append(records, x.finalize(ev.ExchangeID, st, st.respEndAt))
-		delete(x.states, ev.ExchangeID)
+		x.deleteState(ev.ExchangeID)
 	}
 	return records
 }
@@ -232,7 +291,7 @@ func (x *Extractor) handleResponseHeaders(ev httpstream.Event) []Record {
 		return nil
 	}
 	st := x.ensureState(ev)
-	if st.ignored {
+	if st == nil || st.ignored {
 		return nil
 	}
 	st.status = ev.Response.Status
@@ -246,8 +305,8 @@ func (x *Extractor) handleResponseHeaders(ev httpstream.Event) []Record {
 }
 
 func (x *Extractor) handleResponseBodyChunk(ev httpstream.Event) []Record {
-	st := x.ensureState(ev)
-	if st.ignored {
+	st := x.getState(ev.ExchangeID)
+	if st == nil || st.ignored {
 		return nil
 	}
 	st.respBytes += int64(len(ev.Data))
@@ -266,8 +325,14 @@ func (x *Extractor) handleSSE(ev httpstream.Event) []Record {
 	if ev.SSE == nil {
 		return nil
 	}
-	st := x.ensureState(ev)
+	st := x.getState(ev.ExchangeID)
+	if st == nil {
+		return nil
+	}
 	if st.ignored {
+		if parseSSE(*ev.SSE).Done {
+			x.deleteState(ev.ExchangeID)
+		}
 		return nil
 	}
 	st.stream = true
@@ -310,15 +375,19 @@ func (x *Extractor) handleSSE(ev httpstream.Event) []Record {
 			return nil
 		}
 		rec := x.finalize(ev.ExchangeID, st, ev.Time)
-		delete(x.states, ev.ExchangeID)
+		x.deleteState(ev.ExchangeID)
 		return []Record{rec}
 	}
 	return nil
 }
 
 func (x *Extractor) handleResponseBodyComplete(ev httpstream.Event) []Record {
-	st := x.ensureState(ev)
+	st := x.getState(ev.ExchangeID)
+	if st == nil {
+		return nil
+	}
 	if st.ignored {
+		x.deleteState(ev.ExchangeID)
 		return nil
 	}
 	if !st.contentTypeSSE {
@@ -330,24 +399,25 @@ func (x *Extractor) handleResponseBodyComplete(ev httpstream.Event) []Record {
 		return nil
 	}
 	rec := x.finalize(ev.ExchangeID, st, ev.Time)
-	delete(x.states, ev.ExchangeID)
+	x.deleteState(ev.ExchangeID)
 	return []Record{rec}
 }
 
 func (x *Extractor) handleError(ev httpstream.Event) []Record {
 	st := x.getState(ev.ExchangeID)
 	if st == nil {
+		x.retire(ev.ExchangeID)
 		return nil
 	}
 	if st.ignored {
-		delete(x.states, ev.ExchangeID)
+		x.deleteState(ev.ExchangeID)
 		return nil
 	}
 	if !st.recognized {
 		applyRequestJSON(st)
 		detect := x.opt.DetectAnyModelJSON && strings.EqualFold(st.method, "POST") && st.model != ""
 		if !st.candidate && !detect {
-			delete(x.states, ev.ExchangeID)
+			x.deleteState(ev.ExchangeID)
 			return nil
 		}
 		if st.requestSentAt.IsZero() {
@@ -367,7 +437,7 @@ func (x *Extractor) handleError(ev httpstream.Event) []Record {
 		endAt = time.Now()
 	}
 	rec := x.finalize(ev.ExchangeID, st, endAt)
-	delete(x.states, ev.ExchangeID)
+	x.deleteState(ev.ExchangeID)
 	return []Record{rec}
 }
 
