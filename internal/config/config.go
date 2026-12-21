@@ -5,33 +5,30 @@ import (
 	"fmt"
 	"io/fs"
 	"net/url"
+	"sort"
 	"strings"
 
 	"github.com/BurntSushi/toml"
 )
 
 const (
-	SinkSQLite   = "sqlite"
-	SinkLangfuse = "langfuse"
 	SinkJSON     = "json"
+	SinkLangfuse = "langfuse"
 )
 
 type Config struct {
-	Interface          string            `toml:"interface"`
-	Filter             string            `toml:"filter"`
-	Probes             Probes            `toml:"probes"`
-	Providers          map[string]string `toml:"providers"`
-	EndpointPatterns   []string          `toml:"endpoint_patterns"`
-	DetectAnyModelJSON bool              `toml:"detect_any_model_json"`
-	PID                uint32            `toml:"pid"`
-	CgroupPath         string            `toml:"cgroup_path"`
-	DBPath             string            `toml:"db_path"`
-	RetentionDays      int               `toml:"retention_days"`
-	EcapBin            string            `toml:"ecapture_bin"`
-	Verbose            bool              `toml:"verbose"`
-	ResetConnections   bool              `toml:"reset_connections"`
-	Sink               string            `toml:"sink"`
-	Langfuse           Langfuse          `toml:"langfuse"`
+	Interface          string             `toml:"interface"`
+	Filter             string             `toml:"filter"`
+	Probes             Probes             `toml:"probes"`
+	Providers          map[string]string  `toml:"providers"`
+	EndpointPatterns   []string           `toml:"endpoint_patterns"`
+	DetectAnyModelJSON bool               `toml:"detect_any_model_json"`
+	Profiles           map[string]Profile `toml:"profiles"`
+	EcapBin            string             `toml:"ecapture_bin"`
+	Verbose            bool               `toml:"verbose"`
+	ResetConnections   bool               `toml:"reset_connections"`
+	Sink               string             `toml:"sink"`
+	Langfuse           Langfuse           `toml:"langfuse"`
 }
 
 type Langfuse struct {
@@ -45,14 +42,25 @@ type LangfuseSettings struct {
 }
 
 type Probes struct {
-	TLS    bool     `toml:"tls"`
-	GoTLS  []string `toml:"gotls"`
-	GnuTLS bool     `toml:"gnutls"`
+	TLS    bool `toml:"tls"`
+	GnuTLS bool `toml:"gnutls"`
+}
+
+type Profile struct {
+	Enabled     *bool             `toml:"enabled"`
+	Executables []string          `toml:"executables"`
+	GoTLS       []string          `toml:"gotls"`
+	Cgroup      string            `toml:"cgroup"`
+	Endpoints   []string          `toml:"endpoints"`
+	Providers   map[string]string `toml:"providers"`
+}
+
+func (p Profile) IsEnabled() bool {
+	return p.Enabled == nil || *p.Enabled
 }
 
 type Paths struct {
 	Config string
-	DB     string
 }
 
 var defaultEndpointPatterns = []string{
@@ -62,33 +70,105 @@ var defaultEndpointPatterns = []string{
 	"/v1/messages",
 }
 
+func defaultProfiles() map[string]Profile {
+	return map[string]Profile{
+		"crush":    {Executables: []string{"crush"}, GoTLS: []string{"crush"}},
+		"claude":   {Executables: []string{"claude"}},
+		"opencode": {Executables: []string{"opencode"}},
+		"codex":    {Executables: []string{"codex"}},
+		"aider":    {Executables: []string{"aider"}},
+		"gemini":   {Executables: []string{"gemini"}},
+	}
+}
+
+func cloneStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	return append([]string(nil), in...)
+}
+
+func cloneProfile(p Profile) Profile {
+	out := p
+	if p.Enabled != nil {
+		enabled := *p.Enabled
+		out.Enabled = &enabled
+	}
+	out.Executables = cloneStrings(p.Executables)
+	out.GoTLS = cloneStrings(p.GoTLS)
+	out.Endpoints = cloneStrings(p.Endpoints)
+	if len(p.Providers) > 0 {
+		out.Providers = make(map[string]string, len(p.Providers))
+		for k, v := range p.Providers {
+			out.Providers[k] = v
+		}
+	}
+	return out
+}
+
+func mergeProfile(builtin, user Profile) Profile {
+	out := cloneProfile(user)
+	if out.Enabled == nil {
+		out.Enabled = builtin.Enabled
+	}
+	if len(out.Executables) == 0 {
+		out.Executables = cloneStrings(builtin.Executables)
+	}
+	if len(out.GoTLS) == 0 {
+		out.GoTLS = cloneStrings(builtin.GoTLS)
+	}
+	if out.Cgroup == "" {
+		out.Cgroup = builtin.Cgroup
+	}
+	if len(out.Endpoints) == 0 {
+		out.Endpoints = cloneStrings(builtin.Endpoints)
+	}
+	if len(out.Providers) == 0 && len(builtin.Providers) > 0 {
+		out.Providers = make(map[string]string, len(builtin.Providers))
+		for k, v := range builtin.Providers {
+			out.Providers[k] = v
+		}
+	}
+	return out
+}
+
+func mergeBuiltinProfiles(profiles map[string]Profile) map[string]Profile {
+	builtins := defaultProfiles()
+	merged := make(map[string]Profile, len(builtins)+len(profiles))
+	for name, p := range profiles {
+		merged[name] = cloneProfile(p)
+	}
+	for name, builtin := range builtins {
+		if user, ok := merged[name]; ok {
+			merged[name] = mergeProfile(builtin, user)
+		} else {
+			merged[name] = builtin
+		}
+	}
+	return merged
+}
+
 func Defaults() Config {
 	return Config{
 		Filter:           "tcp port 443",
 		Probes:           Probes{TLS: true},
 		EndpointPatterns: append([]string(nil), defaultEndpointPatterns...),
-		RetentionDays:    30,
+		Profiles:         defaultProfiles(),
 		EcapBin:          "ecapture",
-		Sink:             SinkSQLite,
+		Sink:             SinkJSON,
 	}
 }
 
 func Load(path string) (Config, error) {
 	cfg := Defaults()
-	meta, err := toml.DecodeFile(path, &cfg)
-	if err != nil {
+	if _, err := toml.DecodeFile(path, &cfg); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			cfg.ApplyDefaults()
 			return cfg, nil
 		}
 		return Config{}, fmt.Errorf("load config %s: %w", path, err)
 	}
-	explicitRetention := meta.IsDefined("retention_days")
-	retention := cfg.RetentionDays
 	cfg.ApplyDefaults()
-	if explicitRetention {
-		cfg.RetentionDays = retention
-	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -96,9 +176,6 @@ func Load(path string) (Config, error) {
 }
 
 func (c *Config) ApplyDefaults() {
-	if c.RetentionDays == 0 {
-		c.RetentionDays = 30
-	}
 	if c.EcapBin == "" {
 		c.EcapBin = "ecapture"
 	}
@@ -106,19 +183,28 @@ func (c *Config) ApplyDefaults() {
 		c.EndpointPatterns = append([]string(nil), defaultEndpointPatterns...)
 	}
 	if strings.TrimSpace(c.Sink) == "" {
-		c.Sink = SinkSQLite
+		c.Sink = SinkJSON
 	}
+	c.Profiles = mergeBuiltinProfiles(c.Profiles)
 }
 
 func (c Config) Validate() error {
-	if c.RetentionDays < 0 {
-		return fmt.Errorf("retention_days must be >= 0, got %d", c.RetentionDays)
-	}
 	if strings.TrimSpace(c.EcapBin) == "" {
 		return fmt.Errorf("ecapture_bin must not be empty")
 	}
-	if c.Sink != "" && c.Sink != SinkSQLite && c.Sink != SinkLangfuse && c.Sink != SinkJSON {
-		return fmt.Errorf("invalid sink %q: must be sqlite, langfuse, or json", c.Sink)
+	if c.Sink != SinkJSON && c.Sink != SinkLangfuse {
+		return fmt.Errorf("invalid sink %q: must be json or langfuse", c.Sink)
+	}
+	names := make([]string, 0, len(c.Profiles))
+	for name := range c.Profiles {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		p := c.Profiles[name]
+		if len(p.Executables) == 0 && p.Cgroup == "" {
+			return fmt.Errorf("profile %q must define executables or cgroup", name)
+		}
 	}
 	return nil
 }
@@ -150,50 +236,28 @@ func ResolveLangfuse(flagHost string, cfg Config, getenv func(string) string) (L
 	return LangfuseSettings{Host: host, PublicKey: publicKey, SecretKey: secretKey}, nil
 }
 
-func ResolvePaths(flagConfig, flagDB string, getenv func(string) string, isRoot bool) Paths {
+func ResolvePaths(flagConfig string, getenv func(string) string, isRoot bool) Paths {
 	configPath := flagConfig
 	if configPath == "" {
 		configPath = getenv("AICAPTURE_CONFIG")
-	}
-	dbPath := flagDB
-	if dbPath == "" {
-		dbPath = getenv("AICAPTURE_DB")
 	}
 	if isRoot {
 		if configPath == "" {
 			configPath = "/etc/aicapture/config.toml"
 		}
-		if dbPath == "" {
-			dbPath = "/var/lib/aicapture/aicapture.db"
-		}
-		return Paths{Config: configPath, DB: dbPath}
+		return Paths{Config: configPath}
 	}
 	if configPath == "" {
 		if dir := getenv("CONFIGURATION_DIRECTORY"); dir != "" {
 			configPath = strings.TrimSuffix(dir, "/") + "/config.toml"
 		}
 	}
-	if dbPath == "" {
-		if dir := getenv("STATE_DIRECTORY"); dir != "" {
-			if idx := strings.IndexByte(dir, ':'); idx >= 0 {
-				dir = dir[:idx]
-			}
-			dbPath = strings.TrimSuffix(dir, "/") + "/aicapture.db"
-		}
-	}
-	cfgBase := getenv("XDG_CONFIG_HOME")
-	if cfgBase == "" {
-		cfgBase = strings.TrimSuffix(getenv("HOME"), "/") + "/.config"
-	}
-	stateBase := getenv("XDG_STATE_HOME")
-	if stateBase == "" {
-		stateBase = strings.TrimSuffix(getenv("HOME"), "/") + "/.local/state"
-	}
 	if configPath == "" {
-		configPath = cfgBase + "/aicapture/config.toml"
+		cfgBase := getenv("XDG_CONFIG_HOME")
+		if cfgBase == "" {
+			cfgBase = strings.TrimSuffix(getenv("HOME"), "/") + "/.config"
+		}
+		configPath = strings.TrimSuffix(cfgBase, "/") + "/aicapture/config.toml"
 	}
-	if dbPath == "" {
-		dbPath = stateBase + "/aicapture/aicapture.db"
-	}
-	return Paths{Config: configPath, DB: dbPath}
+	return Paths{Config: configPath}
 }

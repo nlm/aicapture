@@ -9,23 +9,23 @@ import (
 
 func TestResolvePathsPrecedence(t *testing.T) {
 	empty := func(string) string { return "" }
-	if p := ResolvePaths("", "", empty, true); p.Config != "/etc/aicapture/config.toml" || p.DB != "/var/lib/aicapture/aicapture.db" {
+	if p := ResolvePaths("", empty, true); p.Config != "/etc/aicapture/config.toml" {
 		t.Fatalf("root defaults: %+v", p)
 	}
 	env := func(k string) string {
-		return map[string]string{"AICAPTURE_CONFIG": "/env/c.toml", "AICAPTURE_DB": "/env/d.db",
-			"XDG_CONFIG_HOME": "/xdg/cfg", "XDG_STATE_HOME": "/xdg/state", "HOME": "/home/u"}[k]
+		return map[string]string{"AICAPTURE_CONFIG": "/env/c.toml",
+			"XDG_CONFIG_HOME": "/xdg/cfg", "HOME": "/home/u"}[k]
 	}
-	if p := ResolvePaths("", "", env, true); p.Config != "/env/c.toml" || p.DB != "/env/d.db" {
+	if p := ResolvePaths("", env, true); p.Config != "/env/c.toml" {
 		t.Fatalf("env overrides root: %+v", p)
 	}
-	if p := ResolvePaths("/flag/c.toml", "/flag/d.db", env, true); p.Config != "/flag/c.toml" || p.DB != "/flag/d.db" {
+	if p := ResolvePaths("/flag/c.toml", env, true); p.Config != "/flag/c.toml" {
 		t.Fatalf("flags override env: %+v", p)
 	}
 	xdgEnv := func(k string) string {
-		return map[string]string{"XDG_CONFIG_HOME": "/xdg/cfg", "XDG_STATE_HOME": "/xdg/state", "HOME": "/home/u"}[k]
+		return map[string]string{"XDG_CONFIG_HOME": "/xdg/cfg", "HOME": "/home/u"}[k]
 	}
-	if p := ResolvePaths("", "", xdgEnv, false); p.Config != "/xdg/cfg/aicapture/config.toml" || p.DB != "/xdg/state/aicapture/aicapture.db" {
+	if p := ResolvePaths("", xdgEnv, false); p.Config != "/xdg/cfg/aicapture/config.toml" {
 		t.Fatalf("xdg defaults: %+v", p)
 	}
 	homeOnly := func(k string) string {
@@ -34,8 +34,48 @@ func TestResolvePathsPrecedence(t *testing.T) {
 		}
 		return ""
 	}
-	if p := ResolvePaths("", "", homeOnly, false); p.Config != "/home/u/.config/aicapture/config.toml" || p.DB != "/home/u/.local/state/aicapture/aicapture.db" {
+	if p := ResolvePaths("", homeOnly, false); p.Config != "/home/u/.config/aicapture/config.toml" {
 		t.Fatalf("home fallback: %+v", p)
+	}
+}
+
+func TestProfileMergeAndSinks(t *testing.T) {
+	path := writeTemp(t, "sink = \"\"\n[profiles.crush]\nenabled = false\n[profiles.myagent]\nexecutables = [\"myagent\"]\ngotls = []\n")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Sink != SinkJSON {
+		t.Fatalf("default sink = %q, want json", cfg.Sink)
+	}
+	crush := cfg.Profiles["crush"]
+	if crush.IsEnabled() {
+		t.Fatal("crush should be disabled by user override")
+	}
+	if len(crush.Executables) != 1 || crush.Executables[0] != "crush" || len(crush.GoTLS) != 1 {
+		t.Fatalf("builtin crush fields lost in merge: %+v", crush)
+	}
+	if len(cfg.Profiles["myagent"].Executables) != 1 || cfg.Profiles["myagent"].Executables[0] != "myagent" {
+		t.Fatalf("custom profile missing: %+v", cfg.Profiles["myagent"])
+	}
+	if len(cfg.Profiles["claude"].Executables) != 1 || cfg.Profiles["claude"].Executables[0] != "claude" {
+		t.Fatalf("builtin claude missing: %+v", cfg.Profiles["claude"])
+	}
+}
+
+func TestConfigRejectsSQLiteSink(t *testing.T) {
+	cfg := Defaults()
+	cfg.Sink = "sqlite"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("sqlite sink must be rejected")
+	}
+}
+
+func TestResolvePathsNoStateDir(t *testing.T) {
+	env := map[string]string{"HOME": "/home/u", "STATE_DIRECTORY": "/var/lib/aicapture"}
+	paths := ResolvePaths("", func(k string) string { return env[k] }, false)
+	if paths.Config != "/home/u/.config/aicapture/config.toml" {
+		t.Fatalf("config = %q", paths.Config)
 	}
 }
 
@@ -50,41 +90,40 @@ func writeTemp(t *testing.T, body string) string {
 
 func TestDefaultsAndLoad(t *testing.T) {
 	d := Defaults()
-	if !d.Probes.TLS || d.Filter != "tcp port 443" || d.RetentionDays != 30 || d.EcapBin != "ecapture" || len(d.EndpointPatterns) != 4 {
+	if !d.Probes.TLS || d.Filter != "tcp port 443" || d.Sink != SinkJSON || d.EcapBin != "ecapture" || len(d.EndpointPatterns) != 4 {
 		t.Fatalf("bad defaults: %+v", d)
 	}
 	if d.DetectAnyModelJSON {
 		t.Fatal("detect_any_model_json must default false")
 	}
 	path := writeTemp(t, `filter = "tcp port 8443"
-retention_days = 7
 [probes]
-gotls = ["/usr/bin/crush"]
 tls = false
+[profiles.crush]
+gotls = ["/usr/bin/crush"]
 `)
 	c, err := Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Filter != "tcp port 8443" || c.Probes.TLS || len(c.Probes.GoTLS) != 1 || c.RetentionDays != 7 {
+	crush := c.Profiles["crush"]
+	if c.Filter != "tcp port 8443" || c.Probes.TLS || len(crush.GoTLS) != 1 || crush.GoTLS[0] != "/usr/bin/crush" {
 		t.Fatalf("%+v", c)
+	}
+	if len(crush.Executables) != 1 || crush.Executables[0] != "crush" {
+		t.Fatalf("builtin crush executables lost in merge: %+v", crush)
 	}
 	if len(c.EndpointPatterns) != 4 {
 		t.Fatalf("patterns must survive config omission: %v", c.EndpointPatterns)
 	}
 	missing, err := Load("/nonexistent/config.toml")
-	if err != nil || !missing.Probes.TLS {
+	if err != nil || !missing.Probes.TLS || missing.Sink != SinkJSON {
 		t.Fatalf("missing file should yield defaults: %+v %v", missing, err)
 	}
 }
 
 func TestValidate(t *testing.T) {
 	c := Defaults()
-	c.RetentionDays = -1
-	if c.Validate() == nil {
-		t.Fatal("negative retention must fail")
-	}
-	c = Defaults()
 	c.Filter = ""
 	if err := c.Validate(); err != nil {
 		t.Fatal("empty filter allowed (means no pcap filter)")
@@ -94,24 +133,38 @@ func TestValidate(t *testing.T) {
 	if c.Validate() == nil {
 		t.Fatal("empty ecapture_bin must fail")
 	}
+	c = Defaults()
+	c.Profiles["empty"] = Profile{}
+	if c.Validate() == nil {
+		t.Fatal("profile without executables or cgroup must fail")
+	}
+	c = Defaults()
+	c.Profiles["cgrouponly"] = Profile{Cgroup: "/user.slice/agent.scope"}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("profile with cgroup only should validate: %v", err)
+	}
 }
 
 func TestApplyDefaultsDirect(t *testing.T) {
 	c := Config{}
 	c.ApplyDefaults()
-	if c.RetentionDays != 30 || c.EcapBin != "ecapture" || len(c.EndpointPatterns) != 4 {
+	if c.Sink != SinkJSON || c.EcapBin != "ecapture" || len(c.EndpointPatterns) != 4 || len(c.Profiles) != 6 {
 		t.Fatalf("zero defaults = %+v", c)
 	}
-	c2 := Config{RetentionDays: 5, EcapBin: "custom", EndpointPatterns: []string{"/x"}}
+	disabled := false
+	c2 := Config{Sink: SinkLangfuse, EcapBin: "custom", EndpointPatterns: []string{"/x"}, Profiles: map[string]Profile{"crush": {Enabled: &disabled}}}
 	c2.ApplyDefaults()
-	if c2.RetentionDays != 5 || c2.EcapBin != "custom" || len(c2.EndpointPatterns) != 1 {
+	if c2.Sink != SinkLangfuse || c2.EcapBin != "custom" || len(c2.EndpointPatterns) != 1 {
 		t.Fatalf("explicit values overwritten: %+v", c2)
+	}
+	if c2.Profiles["crush"].IsEnabled() || len(c2.Profiles["crush"].Executables) != 1 || len(c2.Profiles["crush"].GoTLS) != 1 {
+		t.Fatalf("profile merge lost user or builtin fields: %+v", c2.Profiles["crush"])
 	}
 }
 
 func TestLoadErrors(t *testing.T) {
-	if _, err := Load(writeTemp(t, "retention_days = -1\n")); err == nil || !strings.Contains(err.Error(), "retention_days") {
-		t.Fatalf("negative retention Load error = %v", err)
+	if _, err := Load(writeTemp(t, "[profiles.bad]\nenabled = true\n")); err == nil || !strings.Contains(err.Error(), "profile") {
+		t.Fatalf("empty profile Load error = %v", err)
 	}
 	if _, err := Load(writeTemp(t, "not = [valid\n")); err == nil || !strings.Contains(err.Error(), "load config") {
 		t.Fatalf("malformed TOML Load error = %v", err)
@@ -128,18 +181,18 @@ func TestResolvePathsSystemdListAndOverrides(t *testing.T) {
 		}
 		return ""
 	}
-	p := ResolvePaths("/flag/config.toml", "/flag/db.db", env, false)
-	if p.Config != "/flag/config.toml" || p.DB != "/flag/db.db" {
+	p := ResolvePaths("/flag/config.toml", env, false)
+	if p.Config != "/flag/config.toml" {
 		t.Fatalf("flags should override systemd dirs: %+v", p)
 	}
-	p = ResolvePaths("", "", env, false)
-	if p.Config != "/etc/aicapture/config.toml" || p.DB != "/var/lib/aicapture/aicapture.db" {
+	p = ResolvePaths("", env, false)
+	if p.Config != "/etc/aicapture/config.toml" {
 		t.Fatalf("systemd list first entry = %+v", p)
 	}
 }
 
 func TestSinkConfigAndValidation(t *testing.T) {
-	if Defaults().Sink != SinkSQLite {
+	if Defaults().Sink != SinkJSON {
 		t.Fatalf("default sink = %q", Defaults().Sink)
 	}
 	c, err := Load(writeTemp(t, "sink = \"json\"\n[langfuse]\nhost = \"https://langfuse.example\"\n"))
@@ -154,7 +207,7 @@ func TestSinkConfigAndValidation(t *testing.T) {
 	}
 	c = Config{}
 	c.ApplyDefaults()
-	if c.Sink != SinkSQLite {
+	if c.Sink != SinkJSON {
 		t.Fatalf("ApplyDefaults sink = %q", c.Sink)
 	}
 }
