@@ -12,8 +12,8 @@ import (
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/ultraviolet/screen"
 
+	"aicapture/internal/live"
 	"aicapture/internal/metrics"
-	"aicapture/internal/store"
 )
 
 var (
@@ -294,7 +294,7 @@ func (m Model) externalSummary() externalSummaryStat {
 	endpoints := make(map[string]bool)
 	byTarget := make(map[string]int64)
 	for _, f := range m.flows {
-		if !f.Closed {
+		if !f.LastSeen.IsZero() && m.now.Sub(f.LastSeen) <= time.Minute {
 			s.active++
 		}
 		if flowHasIssue(f) {
@@ -514,7 +514,7 @@ func (m Model) probeHealthEntries() []probeHealthEntry {
 	if source == nil {
 		source = m.ops
 	}
-	ops := append([]store.OpEvent(nil), source...)
+	ops := append([]live.OpEvent(nil), source...)
 	sort.SliceStable(ops, func(i, j int) bool { return ops[i].Time.After(ops[j].Time) })
 	states := make(map[string]string)
 	last := make(map[string]time.Time)

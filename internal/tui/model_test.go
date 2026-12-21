@@ -3,7 +3,6 @@ package tui
 import (
 	"errors"
 	"math"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -11,54 +10,55 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"aicapture/internal/live"
 	"aicapture/internal/metrics"
-	"aicapture/internal/store"
 )
 
-type fakeDS struct {
+type fakeSource struct {
 	mu         sync.Mutex
 	requests   []metrics.Record
-	aggregates []store.AggregateRow
-	ops        []store.OpEvent
-	flows      []store.ExternalFlow
-	lastQuery  store.Query
+	aggregates []live.AggregateRow
+	ops        []live.OpEvent
+	flows      []live.Flow
+	lastQuery  live.Query
 	listCalls  int
 }
 
-func (f *fakeDS) ListRequests(q store.Query) ([]metrics.Record, error) {
+func (f *fakeSource) ListRequests(q live.Query) []metrics.Record {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.lastQuery = q
 	f.listCalls++
-	return append([]metrics.Record(nil), f.requests...), nil
+	return append([]metrics.Record(nil), f.requests...)
 }
 
-func (f *fakeDS) Aggregates(q store.Query) ([]store.AggregateRow, error) {
+func (f *fakeSource) Aggregates(q live.Query) []live.AggregateRow {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.lastQuery = q
-	return append([]store.AggregateRow(nil), f.aggregates...), nil
+	return append([]live.AggregateRow(nil), f.aggregates...)
 }
 
-func (f *fakeDS) RecentOps(since time.Time, limit int) ([]store.OpEvent, error) {
+func (f *fakeSource) RecentOps(since time.Time, limit int) []live.OpEvent {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]store.OpEvent(nil), f.ops...), nil
+	return append([]live.OpEvent(nil), f.ops...)
 }
 
-func (f *fakeDS) ListExternalFlows(since time.Time, limit int) ([]store.ExternalFlow, error) {
+func (f *fakeSource) ListFlows(q live.Query) []live.Flow {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]store.ExternalFlow(nil), f.flows...), nil
+	f.lastQuery = q
+	return append([]live.Flow(nil), f.flows...)
 }
 
-func (f *fakeDS) calls() int {
+func (f *fakeSource) calls() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.listCalls
 }
 
-func (f *fakeDS) query() store.Query {
+func (f *fakeSource) query() live.Query {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.lastQuery
@@ -89,7 +89,7 @@ func keyMsg(s string) tea.KeyMsg {
 	}
 }
 
-func loaded(t *testing.T, ds *fakeDS, now time.Time) Model {
+func loaded(t *testing.T, ds *fakeSource, now time.Time) Model {
 	t.Helper()
 	m := NewModel(ds, Options{Since: 24 * time.Hour, Now: func() time.Time { return now }})
 	m = applyLoad(t, m, m.loadCmd())
@@ -112,7 +112,7 @@ func applyLoad(t *testing.T, m Model, cmd tea.Cmd) Model {
 
 func TestTabsAndQuit(t *testing.T) {
 	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
-	ds := &fakeDS{}
+	ds := &fakeSource{}
 	m := loaded(t, ds, now)
 	if m.tab != 0 {
 		t.Fatalf("start tab = %d", m.tab)
@@ -134,15 +134,15 @@ func TestTabsAndQuit(t *testing.T) {
 
 func TestWindowCycle(t *testing.T) {
 	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
-	ds := &fakeDS{}
+	ds := &fakeSource{}
 	m := loaded(t, ds, now)
 	steps := []struct {
 		label string
 		dur   time.Duration
 	}{
-		{"7d", 7 * 24 * time.Hour},
 		{"15m", 15 * time.Minute},
 		{"1h", time.Hour},
+		{"24h", 24 * time.Hour},
 	}
 	for _, step := range steps {
 		mm, cmd := m.Update(keyMsg("w"))
@@ -158,9 +158,30 @@ func TestWindowCycle(t *testing.T) {
 	}
 }
 
+func TestWindowPresetsAndDefault(t *testing.T) {
+	m := NewModel(nil, Options{})
+	if m.window != 15*time.Minute {
+		t.Fatalf("default window = %v, want 15m", m.window)
+	}
+	if nextWindow(24*time.Hour) != 15*time.Minute {
+		t.Fatalf("cycle must wrap 24h -> 15m")
+	}
+}
+
+func TestSelectionRemainsValidAfterListShrinks(t *testing.T) {
+	src := &fakeSource{requests: []metrics.Record{{ExchangeID: "a"}, {ExchangeID: "b"}}}
+	m := NewModel(src, Options{Since: 15 * time.Minute})
+	m.selected = 1
+	m.requests = []metrics.Record{{ExchangeID: "a"}}
+	m = m.clampSelection()
+	if m.selected != 0 {
+		t.Fatalf("selected = %d, want 0", m.selected)
+	}
+}
+
 func TestFilterMode(t *testing.T) {
 	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
-	ds := &fakeDS{}
+	ds := &fakeSource{}
 	m := loaded(t, ds, now)
 	mm, _ := m.Update(keyMsg("/"))
 	m = mm.(Model)
@@ -196,7 +217,7 @@ func TestFilterMode(t *testing.T) {
 
 func TestPauseStopsReload(t *testing.T) {
 	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
-	ds := &fakeDS{}
+	ds := &fakeSource{}
 	m := loaded(t, ds, now)
 	mm, _ := m.Update(keyMsg("p"))
 	m = mm.(Model)
@@ -228,7 +249,7 @@ func TestDetailToggleAndView(t *testing.T) {
 	total := 511.0
 	tps := 30.0
 	chunks := 4
-	ds := &fakeDS{requests: []metrics.Record{
+	ds := &fakeSource{requests: []metrics.Record{
 		{
 			StartedAt: now.Add(-3 * time.Minute), Provider: "openai", Model: "gpt-4o-pending",
 			Stream: true, Finished: false, PName: "crush", PID: 1,
@@ -268,7 +289,7 @@ func TestDetailToggleAndView(t *testing.T) {
 
 func TestSortCycle(t *testing.T) {
 	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
-	ds := &fakeDS{aggregates: []store.AggregateRow{
+	ds := &fakeSource{aggregates: []live.AggregateRow{
 		{Provider: "openai", Model: "model-a", Stream: true, Count: 1, TTFTP50: ptrF(100), TTFTP95: ptrF(100), TotalP50: ptrF(900), TotalP95: ptrF(900)},
 		{Provider: "anthropic", Model: "model-b", Stream: true, Count: 1, TTFTP50: ptrF(500), TTFTP95: ptrF(500), TotalP50: ptrF(100), TotalP95: ptrF(100)},
 	}}
@@ -295,7 +316,7 @@ func TestSortCycle(t *testing.T) {
 
 func TestProbeStatusAndHeartbeat(t *testing.T) {
 	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
-	ds := &fakeDS{ops: []store.OpEvent{
+	ds := &fakeSource{ops: []live.OpEvent{
 		{Time: now.Add(-3 * time.Second), Level: "info", Probe: "watch", Code: "heartbeat"},
 		{Time: now.Add(-10 * time.Second), Level: "info", Probe: "tls", Code: "probe_started"},
 	}}
@@ -310,10 +331,10 @@ func TestProbeStatusAndHeartbeat(t *testing.T) {
 
 func TestOpsTabItemCountAndInit(t *testing.T) {
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
-	ds := &fakeDS{
+	ds := &fakeSource{
 		requests:   []metrics.Record{{ExchangeID: "r1"}},
-		aggregates: []store.AggregateRow{{Provider: "p", Model: "m", Count: 1}},
-		ops: []store.OpEvent{
+		aggregates: []live.AggregateRow{{Provider: "p", Model: "m", Count: 1}},
+		ops: []live.OpEvent{
 			{Time: now.Add(-time.Second), Level: "info", Probe: "tls", Code: "probe_started"},
 			{Time: now.Add(-2 * time.Second), Level: "warn", Probe: "pipeline", Code: "unparsed", Message: "x"},
 		},
@@ -350,12 +371,12 @@ func TestOpsTabItemCountAndInit(t *testing.T) {
 
 func TestNavigationAndMiscKeys(t *testing.T) {
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
-	ds := &fakeDS{
+	ds := &fakeSource{
 		requests: []metrics.Record{
 			{StartedAt: now.Add(-2 * time.Minute), Provider: "p", Model: "old"},
 			{StartedAt: now.Add(-time.Minute), Provider: "p", Model: "new"},
 		},
-		aggregates: []store.AggregateRow{{Provider: "p", Model: "m", Count: 1}},
+		aggregates: []live.AggregateRow{{Provider: "p", Model: "m", Count: 1}},
 	}
 	m := loaded(t, ds, now)
 	if !strings.Contains(m.View(), "new") {
@@ -416,7 +437,7 @@ func TestNavigationAndMiscKeys(t *testing.T) {
 
 func TestFilterEditingEdgeCases(t *testing.T) {
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
-	m := loaded(t, &fakeDS{}, now)
+	m := loaded(t, &fakeSource{}, now)
 	mm, _ := m.Update(keyMsg("/"))
 	m = mm.(Model)
 	mm, _ = m.Update(tea.KeyMsg{Type: tea.KeySpace})
@@ -471,8 +492,7 @@ func TestWindowHelpers(t *testing.T) {
 	}{
 		{15 * time.Minute, time.Hour},
 		{time.Hour, 24 * time.Hour},
-		{24 * time.Hour, 7 * 24 * time.Hour},
-		{7 * 24 * time.Hour, 15 * time.Minute},
+		{24 * time.Hour, 15 * time.Minute},
 		{5 * time.Minute, 15 * time.Minute},
 		{30 * 24 * time.Hour, 15 * time.Minute},
 	}
@@ -482,11 +502,10 @@ func TestWindowHelpers(t *testing.T) {
 		}
 	}
 	labels := map[time.Duration]string{
-		15 * time.Minute:   "15m",
-		time.Hour:          "1h",
-		24 * time.Hour:     "24h",
-		7 * 24 * time.Hour: "7d",
-		2 * time.Hour:      "2h0m0s",
+		15 * time.Minute: "15m",
+		time.Hour:        "1h",
+		24 * time.Hour:   "24h",
+		2 * time.Hour:    "2h0m0s",
 	}
 	for d, want := range labels {
 		if got := windowLabel(d); got != want {
@@ -497,7 +516,7 @@ func TestWindowHelpers(t *testing.T) {
 
 func TestAggregateSortAndHelpers(t *testing.T) {
 	small, large := 1.0, 2.0
-	agg := store.AggregateRow{Provider: "p", Model: "m", Stream: true, Count: 3, Errors: 2, TPSP50: &large, TotalP50: &small}
+	agg := live.AggregateRow{Provider: "p", Model: "m", Stream: true, Count: 3, Errors: 2, TPSP50: &large, TotalP50: &small}
 	if got := aggSortValue(agg, "ttft_p95"); !math.IsInf(got, -1) {
 		t.Fatalf("nil ttft sort = %v", got)
 	}
@@ -505,8 +524,8 @@ func TestAggregateSortAndHelpers(t *testing.T) {
 		t.Fatal("aggSortValue mismatch")
 	}
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
-	m := loaded(t, &fakeDS{}, now)
-	m.aggregates = []store.AggregateRow{
+	m := loaded(t, &fakeSource{}, now)
+	m.aggregates = []live.AggregateRow{
 		{Provider: "b", Model: "m", Stream: true, Count: 1, Errors: 0, TotalP50: &small, TPSP50: &large, TTFTP95: &small},
 		{Provider: "a", Model: "m", Stream: true, Count: 1, Errors: 0, TotalP50: &small, TPSP50: &large, TTFTP95: &small},
 		{Provider: "a", Model: "m", Stream: false, Count: 1, Errors: 0, TotalP50: &small, TPSP50: &large, TTFTP95: &small},
@@ -540,7 +559,7 @@ func TestAggregateSortAndHelpers(t *testing.T) {
 
 func TestWatchAgeFallbackAndProbeStates(t *testing.T) {
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
-	m := NewModel(&fakeDS{}, Options{Since: 24 * time.Hour, Now: func() time.Time { return now }})
+	m := NewModel(&fakeSource{}, Options{Since: 24 * time.Hour, Now: func() time.Time { return now }})
 	if got := m.watchAge(); got != "-" {
 		t.Fatalf("no data watchAge = %q", got)
 	}
@@ -552,7 +571,7 @@ func TestWatchAgeFallbackAndProbeStates(t *testing.T) {
 	if got := m.watchAge(); got != "0s ago" {
 		t.Fatalf("future watchAge = %q", got)
 	}
-	m.ops = []store.OpEvent{
+	m.ops = []live.OpEvent{
 		{Time: now.Add(-2 * time.Second), Probe: "watch", Code: "heartbeat"},
 		{Time: now.Add(-3 * time.Second), Probe: "tls", Code: "binary_changed"},
 		{Time: now.Add(-4 * time.Second), Probe: "gotls:/x", Code: "probe_exited"},
@@ -564,38 +583,38 @@ func TestWatchAgeFallbackAndProbeStates(t *testing.T) {
 	}
 }
 
-func TestStoreSourceDelegates(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "source.db")
-	st, err := store.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
+func TestLiveSourceDelegates(t *testing.T) {
 	t0 := time.Now().Add(-time.Minute)
 	total := 123.0
-	if err := st.Save(metrics.Record{
+	st := live.New(live.Options{})
+	st.Save(metrics.Record{
 		ExchangeID: "src1", StartedAt: t0, Finished: true, Provider: "openai", Model: "m", Stream: true, TotalMS: &total,
-	}); err != nil {
-		t.Fatal(err)
+	})
+	st.AddOp(live.OpEvent{Time: t0, Level: "info", Probe: "tls", Code: "probe_started"})
+	st.UpsertFlow(live.Flow{
+		FlowID: "f1", Host: "api.example.com", RemoteAddr: "203.0.113.9:443",
+		Protocol: "tcp", Agent: "crush", Classification: "other",
+		FirstSeen: t0, LastSeen: t0,
+	})
+	src := NewLiveSource(st)
+	rows := src.ListRequests(live.Query{})
+	if len(rows) != 1 {
+		t.Fatalf("ListRequests = %+v", rows)
 	}
-	if err := st.AddOp(store.OpEvent{Time: t0, Level: "info", Probe: "tls", Code: "probe_started"}); err != nil {
-		t.Fatal(err)
+	aggs := src.Aggregates(live.Query{})
+	if len(aggs) != 1 {
+		t.Fatalf("Aggregates = %+v", aggs)
 	}
-	src := NewStoreSource(st)
-	rows, err := src.ListRequests(store.Query{})
-	if err != nil || len(rows) != 1 {
-		t.Fatalf("ListRequests = %+v, %v", rows, err)
+	ops := src.RecentOps(time.Time{}, 10)
+	if len(ops) != 1 {
+		t.Fatalf("RecentOps = %+v", ops)
 	}
-	aggs, err := src.Aggregates(store.Query{})
-	if err != nil || len(aggs) != 1 {
-		t.Fatalf("Aggregates = %+v, %v", aggs, err)
+	latest := src.(probeOpsSource).LatestProbeOps()
+	if len(latest) != 1 || latest[0].Probe != "tls" {
+		t.Fatalf("LatestProbeOps = %+v", latest)
 	}
-	ops, err := src.RecentOps(time.Time{}, 10)
-	if err != nil || len(ops) != 1 {
-		t.Fatalf("RecentOps = %+v, %v", ops, err)
-	}
-	latest, err := src.(probeOpsSource).LatestProbeOps()
-	if err != nil || len(latest) != 1 || latest[0].Probe != "tls" {
-		t.Fatalf("LatestProbeOps = %+v, %v", latest, err)
+	flows := src.(flowSource).ListFlows(live.Query{})
+	if len(flows) != 1 || flows[0].Host != "api.example.com" {
+		t.Fatalf("ListFlows = %+v", flows)
 	}
 }

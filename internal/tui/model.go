@@ -5,39 +5,37 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"aicapture/internal/live"
 	"aicapture/internal/metrics"
-	"aicapture/internal/store"
 )
 
 type DataSource interface {
-	ListRequests(store.Query) ([]metrics.Record, error)
-	Aggregates(store.Query) ([]store.AggregateRow, error)
-	RecentOps(time.Time, int) ([]store.OpEvent, error)
+	ListRequests(live.Query) []metrics.Record
+	Aggregates(live.Query) []live.AggregateRow
+	RecentOps(time.Time, int) []live.OpEvent
 }
 
 type probeOpsSource interface {
-	LatestProbeOps() ([]store.OpEvent, error)
+	LatestProbeOps() []live.OpEvent
 }
 
 type flowSource interface {
-	ListExternalFlows(time.Time, int) ([]store.ExternalFlow, error)
+	ListFlows(live.Query) []live.Flow
 }
 
 type Options struct {
-	DBPath string
-	Since  time.Duration
-	Now    func() time.Time
+	Since time.Duration
+	Now   func() time.Time
 }
 
 type tickMsg time.Time
 
 type dataMsg struct {
 	requests   []metrics.Record
-	aggregates []store.AggregateRow
-	ops        []store.OpEvent
-	probeOps   []store.OpEvent
-	flows      []store.ExternalFlow
-	err        error
+	aggregates []live.AggregateRow
+	ops        []live.OpEvent
+	probeOps   []live.OpEvent
+	flows      []live.Flow
 }
 
 type Model struct {
@@ -58,10 +56,10 @@ type Model struct {
 	sortField   int
 
 	requests   []metrics.Record
-	aggregates []store.AggregateRow
-	ops        []store.OpEvent
-	probeOps   []store.OpEvent
-	flows      []store.ExternalFlow
+	aggregates []live.AggregateRow
+	ops        []live.OpEvent
+	probeOps   []live.OpEvent
+	flows      []live.Flow
 	err        error
 	now        time.Time
 }
@@ -70,7 +68,6 @@ var windowPresets = []time.Duration{
 	15 * time.Minute,
 	time.Hour,
 	24 * time.Hour,
-	7 * 24 * time.Hour,
 }
 
 var sortFields = []string{"ttft_p95", "total_p50", "tps_p50", "errors", "count"}
@@ -78,7 +75,7 @@ var sortFields = []string{"ttft_p95", "total_p50", "tps_p50", "errors", "count"}
 func NewModel(ds DataSource, opts Options) Model {
 	m := Model{ds: ds, opts: opts, window: opts.Since}
 	if m.window <= 0 {
-		m.window = 24 * time.Hour
+		m.window = 15 * time.Minute
 	}
 	m.now = m.currentNow()
 	return m
@@ -108,30 +105,29 @@ func (m Model) loadCmd() tea.Cmd {
 		if ds == nil {
 			return dataMsg{}
 		}
-		reqs, reqErr := ds.ListRequests(store.Query{Since: since, Filter: filter, Limit: 500})
-		aggs, aggErr := ds.Aggregates(store.Query{Since: since, Filter: filter})
-		ops, opsErr := ds.RecentOps(now.Add(-24*time.Hour), 200)
+		reqs := ds.ListRequests(live.Query{Since: since, Filter: filter, Limit: 500})
+		aggs := ds.Aggregates(live.Query{Since: since, Filter: filter, OnlyFinished: true})
+		ops := ds.RecentOps(now.Add(-24*time.Hour), 200)
 		probeOps := ops
-		var probeErr error
 		if src, ok := ds.(probeOpsSource); ok {
-			probeOps, probeErr = src.LatestProbeOps()
+			probeOps = src.LatestProbeOps()
 			if probeOps == nil {
-				probeOps = []store.OpEvent{}
+				probeOps = []live.OpEvent{}
 			}
 		}
-		var flows []store.ExternalFlow
-		var flowErr error
+		var flows []live.Flow
 		if src, ok := ds.(flowSource); ok {
-			flows, flowErr = src.ListExternalFlows(since, 500)
+			flows = src.ListFlows(live.Query{Since: since, Filter: filter, Limit: 500})
 		}
-		var firstErr error
-		for _, e := range []error{reqErr, aggErr, opsErr, probeErr, flowErr} {
-			if firstErr == nil && e != nil {
-				firstErr = e
-			}
-		}
-		return dataMsg{requests: reqs, aggregates: aggs, ops: ops, probeOps: probeOps, flows: flows, err: firstErr}
+		return dataMsg{requests: reqs, aggregates: aggs, ops: ops, probeOps: probeOps, flows: flows}
 	}
+}
+
+func (m Model) clampSelection() Model {
+	if m.selected < 0 || m.selected >= m.itemCount() {
+		m.selected = 0
+	}
+	return m
 }
 
 func (m Model) itemCount() int {
@@ -170,8 +166,6 @@ func windowLabel(d time.Duration) string {
 		return "1h"
 	case 24 * time.Hour:
 		return "24h"
-	case 7 * 24 * time.Hour:
-		return "7d"
 	}
 	return d.String()
 }
@@ -197,7 +191,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.ops = msg.ops
 		m.probeOps = msg.probeOps
 		m.flows = msg.flows
-		m.err = msg.err
+		m.err = nil
+		m = m.clampSelection()
 		return m, nil
 	case tea.KeyMsg:
 		if m.filtering {
@@ -258,6 +253,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.window = nextWindow(m.window)
 			m.selected = 0
 			m.now = m.currentNow()
+			m = m.clampSelection()
 			return m, m.loadCmd()
 		case "s", "f3":
 			m.sortField = (m.sortField + 1) % len(sortFields)

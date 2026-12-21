@@ -64,10 +64,20 @@ func TestTUICommandEarlyErrors(t *testing.T) {
 	if code := Run([]string{"tui", "--since", "bad"}, &stdout, &stderr); code != 2 {
 		t.Fatalf("bad since exit=%d", code)
 	}
+	for _, args := range [][]string{
+		{"tui", "--db", filepath.Join(t.TempDir(), "x.db")},
+		{"tui", "--attach", "1234"},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := Run(args, &stdout, &stderr); code != 2 {
+			t.Fatalf("%v exit=%d, want 2 (stderr=%q)", args, code, stderr.String())
+		}
+	}
 	stdout.Reset()
 	stderr.Reset()
-	if code := Run([]string{"tui", "--db", filepath.Join(t.TempDir(), "x.db")}, &stdout, &stderr); code != 2 {
-		t.Fatalf("tui --db exit=%d, want 2 (stderr=%q)", code, stderr.String())
+	if code := Run([]string{"tui", "--profile", "bogus", "--config", writeEmptyConfig(t)}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "unknown profile") {
+		t.Fatalf("tui --profile bogus exit=%d stderr=%q", code, stderr.String())
 	}
 }
 

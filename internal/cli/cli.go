@@ -17,9 +17,7 @@ import (
 
 	"aicapture/internal/config"
 	"aicapture/internal/live"
-	"aicapture/internal/metrics"
 	"aicapture/internal/profiles"
-	"aicapture/internal/store"
 	"aicapture/internal/tui"
 )
 
@@ -171,7 +169,9 @@ func runTUICmd(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("tui", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "", "config file path")
-	sinceStr := fs.String("since", "24h", "initial time window")
+	var profileFlag multiFlag
+	fs.Var(&profileFlag, "profile", "profile to enable (repeatable or comma-separated)")
+	sinceStr := fs.String("since", "15m", "initial time window")
 	resetConnections := fs.Bool("reset-connections", false, "reset existing TLS connections of gotls binaries after probe startup")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -193,46 +193,30 @@ func runTUICmd(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "aicapture tui: %v\n", err)
 		return 1
 	}
-	set, err := profiles.Resolve(cfg, nil, profiles.DefaultLookup)
+	set, err := profiles.Resolve(cfg, profileFlag, profiles.DefaultLookup)
 	if err != nil {
 		fmt.Fprintf(stderr, "aicapture tui: %v\n", err)
 		return 1
 	}
 	matcher := profiles.NewMatcher(set, procFS{})
-	// Task 7 replaces this temporary store adapter with the live in-memory store.
-	st, err := store.Open(":memory:")
-	if err != nil {
-		fmt.Fprintf(stderr, "aicapture tui: %v\n", err)
-		return 1
-	}
-	defer st.Close()
+	liveStore := live.New(live.Options{MaxAge: 24 * time.Hour})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	_ = st.AddOp(store.OpEvent{Time: time.Now(), Level: "info", Probe: "watch", Code: "heartbeat"})
 	hooks := captureHooks{
-		OnUpdate: func(r metrics.Record) { _ = st.Save(r) },
-		OnOps: func(ev live.OpEvent) {
-			_ = st.AddOp(store.OpEvent{
-				Time:    ev.Time,
-				Level:   ev.Level,
-				Probe:   ev.Probe,
-				Code:    ev.Code,
-				Message: ev.Message,
-				Count:   ev.Count,
-			})
-		},
+		OnUpdate: liveStore.Save,
+		OnOps:    func(ev live.OpEvent) { liveStore.AddOp(ev) },
 	}
 	go func() {
 		defer close(done)
 		if err := runCapture(ctx, cfg, set, matcher, discardSink{}, hooks, io.Discard); err != nil {
-			_ = st.AddOp(store.OpEvent{Time: time.Now(), Level: "error", Probe: "watch", Code: "capture_error", Message: err.Error()})
+			liveStore.AddOp(live.OpEvent{Time: time.Now(), Level: "error", Probe: "watch", Code: "capture_error", Message: err.Error()})
 		}
 	}()
 	defer func() {
 		cancel()
 		<-done
 	}()
-	model := tui.NewModel(tui.NewStoreSource(st), tui.Options{DBPath: ":memory:", Since: since})
+	model := tui.NewModel(tui.NewLiveSource(liveStore), tui.Options{Since: since})
 	if _, err := tea.NewProgram(model, tea.WithAltScreen()).Run(); err != nil {
 		fmt.Fprintf(stderr, "aicapture tui: %v\n", err)
 		return 1

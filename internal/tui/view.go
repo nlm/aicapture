@@ -10,8 +10,8 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 
+	"aicapture/internal/live"
 	"aicapture/internal/metrics"
-	"aicapture/internal/store"
 )
 
 var (
@@ -177,7 +177,7 @@ func (m Model) probeStatuses() string {
 	if source == nil {
 		source = m.ops
 	}
-	ops := append([]store.OpEvent(nil), source...)
+	ops := append([]live.OpEvent(nil), source...)
 	sort.SliceStable(ops, func(i, j int) bool { return ops[i].Time.After(ops[j].Time) })
 	states := make(map[string]string)
 	for _, op := range ops {
@@ -624,7 +624,7 @@ func (m Model) viewLive() string {
 	return b.String()
 }
 
-func aggSortValue(r store.AggregateRow, field string) float64 {
+func aggSortValue(r live.AggregateRow, field string) float64 {
 	get := func(p *float64) float64 {
 		if p == nil {
 			return math.Inf(-1)
@@ -646,8 +646,8 @@ func aggSortValue(r store.AggregateRow, field string) float64 {
 	return 0
 }
 
-func (m Model) sortedAggregates() []store.AggregateRow {
-	rows := append([]store.AggregateRow(nil), m.aggregates...)
+func (m Model) sortedAggregates() []live.AggregateRow {
+	rows := append([]live.AggregateRow(nil), m.aggregates...)
 	field := sortFields[m.sortField]
 	sort.SliceStable(rows, func(i, j int) bool {
 		a, b := rows[i], rows[j]
@@ -736,7 +736,7 @@ func (m Model) viewOps() string {
 		b.WriteString("no ops events\n")
 		return b.String()
 	}
-	ops := append([]store.OpEvent(nil), m.ops...)
+	ops := append([]live.OpEvent(nil), m.ops...)
 	sort.SliceStable(ops, func(i, j int) bool { return ops[i].Time.After(ops[j].Time) })
 	start, end := m.visibleRange(len(ops))
 	if start > 0 || end < len(ops) {
@@ -784,15 +784,18 @@ func compactBytes(v int64) string {
 	}
 }
 
-func (m Model) filteredFlows() []store.ExternalFlow {
-	flows := append([]store.ExternalFlow(nil), m.flows...)
+func (m Model) filteredFlows() []live.Flow {
+	flows := append([]live.Flow(nil), m.flows...)
 	if m.filter != "" {
 		needle := strings.ToLower(m.filter)
 		out := flows[:0]
 		for _, f := range flows {
-			hay := strings.ToLower(strings.Join([]string{
-				f.Host, f.RemoteAddr, f.LocalAddr, f.PName, f.Probe, f.ConnectionID,
-			}, " "))
+			parts := []string{
+				f.Host, f.RemoteAddr, f.LocalAddr, f.Agent, f.Comm,
+				f.Protocol, f.HostSource, f.Classification,
+			}
+			parts = append(parts, f.DNSNames...)
+			hay := strings.ToLower(strings.Join(parts, " "))
 			if strings.Contains(hay, needle) {
 				out = append(out, f)
 			}
@@ -808,34 +811,41 @@ func (m Model) filteredFlows() []store.ExternalFlow {
 	return flows
 }
 
-func flowFlags(f store.ExternalFlow) string {
+func flowFlags(f live.Flow) string {
 	var flags []string
-	if f.Closed {
-		flags = append(flags, "closed")
+	if f.Classification != "" {
+		flags = append(flags, f.Classification)
 	} else {
-		flags = append(flags, "open")
+		flags = append(flags, "unclassified")
 	}
-	if f.Unparsed {
-		flags = append(flags, "unparsed")
+	if f.InferenceDecoded {
+		flags = append(flags, "decoded")
 	}
-	if f.Errors > 0 {
-		flags = append(flags, fmt.Sprintf("err=%d", f.Errors))
+	if len(f.DNSNames) > 0 {
+		flags = append(flags, "dns")
 	}
 	return strings.Join(flags, ",")
 }
 
-func flowHasIssue(f store.ExternalFlow) bool {
-	return f.Unparsed || f.Errors > 0
+func flowHasIssue(f live.Flow) bool {
+	return f.Classification == ""
 }
 
-func flowDetailView(f store.ExternalFlow) string {
+func flowDetailView(f live.Flow) string {
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("Flow: %s Probe: %s Protocol: %s\n", f.ConnectionID, f.Probe, f.Protocol))
-	b.WriteString(fmt.Sprintf("Local: %s Remote: %s Host: %s\n", f.LocalAddr, f.RemoteAddr, f.Host))
-	b.WriteString(fmt.Sprintf("Process: %s[%d]\n", f.PName, f.PID))
+	b.WriteString(fmt.Sprintf("Flow: %s Agent: %s Protocol: %s\n", f.FlowID, f.Agent, f.Protocol))
+	b.WriteString(fmt.Sprintf("Local: %s Remote: %s Host: %s (%s)\n", f.LocalAddr, f.RemoteAddr, f.Host, f.HostSource))
+	if len(f.DNSNames) > 0 {
+		b.WriteString("DNS: " + strings.Join(f.DNSNames, ", ") + "\n")
+	}
+	name := f.Comm
+	if name == "" {
+		name = f.Agent
+	}
+	b.WriteString(fmt.Sprintf("Process: %s[%d]\n", name, f.PID))
 	b.WriteString(fmt.Sprintf("first seen=%s last seen=%s\n", fmtTime(f.FirstSeen), fmtTime(f.LastSeen)))
-	b.WriteString(fmt.Sprintf("bytes out=%s in=%s requests=%d errors=%d unparsed=%v closed=%v\n",
-		compactBytes(f.BytesOut), compactBytes(f.BytesIn), f.Requests, f.Errors, f.Unparsed, f.Closed))
+	b.WriteString(fmt.Sprintf("bytes out=%s in=%s classification=%s inference_decoded=%v\n",
+		compactBytes(f.BytesOut), compactBytes(f.BytesIn), f.Classification, f.InferenceDecoded))
 	return b.String()
 }
 
@@ -851,16 +861,25 @@ func (m Model) viewAudit() string {
 	if start > 0 || end < len(flows) {
 		b.WriteString(dimStyle.Render(fmt.Sprintf("rows %d-%d of %d", start+1, end, len(flows))) + "\n")
 	}
-	b.WriteString(headerStyle.Render("Last Process[PID] Remote Host Probe Out In Reqs Flags") + "\n")
+	b.WriteString(headerStyle.Render("Last Agent/Comm[PID] Remote Host Proto Out In Flags") + "\n")
 	for i := start; i < end; i++ {
 		f := flows[i]
 		process := "-"
-		if f.PName != "" {
-			process = fmt.Sprintf("%s[%d]", f.PName, f.PID)
+		name := f.Agent
+		if name == "" {
+			name = f.Comm
+		}
+		if name != "" && f.PID != 0 {
+			process = fmt.Sprintf("%s[%d]", name, f.PID)
+		} else if name != "" {
+			process = name
 		} else if f.PID != 0 {
 			process = fmt.Sprintf("-[%d]", f.PID)
 		}
 		host := f.Host
+		if host == "" && len(f.DNSNames) > 0 {
+			host = f.DNSNames[0]
+		}
 		if host == "" {
 			host = "-"
 		}
@@ -868,13 +887,13 @@ func (m Model) viewAudit() string {
 		if remote == "" {
 			remote = "-"
 		}
-		probe := f.Probe
-		if probe == "" {
-			probe = "-"
+		proto := f.Protocol
+		if proto == "" {
+			proto = "-"
 		}
-		line := fmt.Sprintf("%s %s %s %s %s %s %s %d %s",
-			fmtTime(f.LastSeen), process, remote, host, probe,
-			compactBytes(f.BytesOut), compactBytes(f.BytesIn), f.Requests, flowFlags(f))
+		line := fmt.Sprintf("%s %s %s %s %s %s %s %s",
+			fmtTime(f.LastSeen), process, remote, host, proto,
+			compactBytes(f.BytesOut), compactBytes(f.BytesIn), flowFlags(f))
 		if i == m.selected {
 			line = selectedStyle.Render("> ") + line
 		} else {

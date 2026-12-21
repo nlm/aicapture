@@ -5,28 +5,28 @@ import (
 	"testing"
 	"time"
 
-	"aicapture/internal/store"
+	"aicapture/internal/live"
 )
 
 type probeDS struct {
-	*fakeDS
-	latest []store.OpEvent
+	*fakeSource
+	latest []live.OpEvent
 	calls  int
 }
 
-func (p *probeDS) LatestProbeOps() ([]store.OpEvent, error) {
+func (p *probeDS) LatestProbeOps() []live.OpEvent {
 	p.calls++
-	return p.latest, nil
+	return p.latest
 }
 
 func TestProbeStatusFromLatestProbeOps(t *testing.T) {
 	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
-	base := &fakeDS{ops: []store.OpEvent{
+	base := &fakeSource{ops: []live.OpEvent{
 		{Time: now.Add(-2 * time.Second), Level: "info", Probe: "watch", Code: "heartbeat"},
 	}}
 	ds := &probeDS{
-		fakeDS: base,
-		latest: []store.OpEvent{
+		fakeSource: base,
+		latest: []live.OpEvent{
 			{Time: now.Add(-48 * time.Hour), Level: "info", Probe: "tls", Code: "probe_started"},
 		},
 	}
