@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -60,6 +61,53 @@ func feedExchange(t *testing.T, p *Pipeline, host, path string, pid int64, pname
 		rawRecordProc(t0.Add(3*time.Millisecond), conn, "response", uint64(len(respHead)), []byte(respBody), pid, pname) +
 		streamEndRecord(t0.Add(4*time.Millisecond), conn, pid, pname)
 	feedStream(t, p, stream)
+}
+
+func rawRecordTuple(at time.Time, conn, dir, src, dst string, offset uint64, payload []byte, pid int64, pname string) string {
+	return fmt.Sprintf("[log_type=event capture_format=text module=tls] [%s] http/1.1 %s %s -> %s pid=%d pname=%q connection=%q kind=stream_chunk offset=%d length=%d encoding=hex metadata={}\n%s\n\n",
+		at.UTC().Format(time.RFC3339Nano), dir, src, dst, pid, pname, conn, offset, len(payload), hex.EncodeToString(payload))
+}
+
+func streamEndRecordTuple(at time.Time, conn, src, dst string, pid int64, pname string) string {
+	return fmt.Sprintf("[log_type=event capture_format=text module=tls] [%s] http/1.1 response %s -> %s pid=%d pname=%q connection=%q kind=stream_end offset=0 end=true length=0 encoding=hex metadata={}\n\n",
+		at.UTC().Format(time.RFC3339Nano), src, dst, pid, pname, conn)
+}
+
+func feedExchangeWithTuple(t *testing.T, p *Pipeline, host, path string, pid int64, pname, local, remote string) {
+	t.Helper()
+	t0 := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	reqBody := `{"model":"claude-sonnet-4","stream":false}`
+	reqHead := fmt.Sprintf("POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", path, host, len(reqBody))
+	respBody := `{"id":"x","choices":[{"message":{"content":"hello"}}],"usage":{"prompt_tokens":4,"completion_tokens":2}}`
+	respHead := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", len(respBody))
+	conn := "ex1"
+	stream := rawRecordTuple(t0, conn, "request", local, remote, 0, []byte(reqHead), pid, pname) +
+		rawRecordTuple(t0.Add(time.Millisecond), conn, "request", local, remote, uint64(len(reqHead)), []byte(reqBody), pid, pname) +
+		rawRecordTuple(t0.Add(2*time.Millisecond), conn, "response", remote, local, 0, []byte(respHead), pid, pname) +
+		rawRecordTuple(t0.Add(3*time.Millisecond), conn, "response", remote, local, uint64(len(respHead)), []byte(respBody), pid, pname) +
+		streamEndRecordTuple(t0.Add(4*time.Millisecond), conn, remote, local, pid, pname)
+	feedStream(t, p, stream)
+}
+
+func TestPipelineEmitsInferenceCorrelationOnce(t *testing.T) {
+	type call struct {
+		pid    int64
+		remote string
+		agent  string
+	}
+	var calls []call
+	opts := Options{
+		Metrics:   metrics.Options{EndpointPatterns: []string{"/v1/messages"}},
+		Attribute: func(int64, string) string { return "claude" },
+		OnInference: func(pid int64, remote netip.AddrPort, agent string) {
+			calls = append(calls, call{pid, remote.String(), agent})
+		},
+	}
+	p := NewPipeline(opts)
+	feedExchangeWithTuple(t, p, "api.anthropic.com", "/v1/messages", 42, "claude", "10.0.0.2:50000", "1.2.3.4:443")
+	if len(calls) != 1 || calls[0].pid != 42 || calls[0].remote != "1.2.3.4:443" || calls[0].agent != "claude" {
+		t.Fatalf("correlation calls = %+v", calls)
+	}
 }
 
 func pipelineOptions() Options {

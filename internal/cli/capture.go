@@ -388,7 +388,8 @@ func runCaptureLoop(ctx context.Context, cfg config.Config, set *profiles.Set, m
 				hooks.OnUpdate(r)
 			}
 		},
-		OnOps: emitOps,
+		OnInference: hooks.OnInference,
+		OnOps:       emitOps,
 		Logf: func(format string, args ...any) {
 			fmt.Fprintf(stderr, format+"\n", args...)
 		},

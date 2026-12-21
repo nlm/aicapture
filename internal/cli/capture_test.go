@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"strings"
 	"sync"
@@ -67,10 +68,12 @@ func exchangeRecords(t0 time.Time) (ecapture.Record, ecapture.Record) {
 	resp := "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n" + chunk(sseData) + chunk(done) + "0\r\n\r\n"
 	reqRec := ecapture.Record{
 		Time: t0, ConnectionID: "c1", Direction: "request", Kind: "stream_chunk",
+		SrcIP: "10.0.0.2", SrcPort: 55555, DstIP: "1.2.3.4", DstPort: 443,
 		Offset: 0, Length: uint32(len(req)), Data: []byte(req), PID: 42, PName: "crush",
 	}
 	respRec := ecapture.Record{
 		Time: t0.Add(500 * time.Millisecond), ConnectionID: "c1", Direction: "response", Kind: "stream_chunk",
+		SrcIP: "1.2.3.4", SrcPort: 443, DstIP: "10.0.0.2", DstPort: 55555,
 		Offset: 0, Length: uint32(len(resp)), Data: []byte(resp), PID: 42, PName: "crush",
 	}
 	return reqRec, respRec
@@ -111,6 +114,35 @@ func TestRunCaptureLoopWritesRows(t *testing.T) {
 	err := runCaptureLoop(context.Background(), cfg, set, matcher, fatal, &recordSink{}, captureHooks{}, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "boom") {
 		t.Fatalf("expected propagated error, got %v", err)
+	}
+}
+
+func TestRunCaptureLoopEmitsInferenceCorrelation(t *testing.T) {
+	cfg, set, matcher := testCaptureConfig(t)
+	t0 := time.Now().Add(-time.Second)
+	reqRec, respRec := exchangeRecords(t0)
+	ctx, cancel := context.WithCancel(context.Background())
+	fake := supervisorFn(func(runCtx context.Context, records chan<- ecapture.Record) error {
+		records <- reqRec
+		records <- respRec
+		cancel()
+		<-runCtx.Done()
+		return nil
+	})
+	type call struct {
+		pid    int64
+		remote string
+		agent  string
+	}
+	var calls []call
+	hooks := captureHooks{OnInference: func(pid int64, remote netip.AddrPort, agent string) {
+		calls = append(calls, call{pid, remote.String(), agent})
+	}}
+	if err := runCaptureLoop(ctx, cfg, set, matcher, fake, &recordSink{}, hooks, io.Discard); err != nil {
+		t.Fatalf("runCaptureLoop = %v", err)
+	}
+	if len(calls) != 1 || calls[0].pid != 42 || calls[0].remote != "1.2.3.4:443" || calls[0].agent != "crush" {
+		t.Fatalf("correlation calls = %+v", calls)
 	}
 }
 

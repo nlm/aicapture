@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"errors"
+	"net/netip"
 	"sort"
 	"time"
 
@@ -14,13 +15,19 @@ import (
 const idleTimeout = 2 * time.Minute
 
 type Options struct {
-	Metrics    metrics.Options
-	Attribute  func(pid int64, pname string) string
-	MetricsFor func(agent string) metrics.Options
-	OnUpdate   func(metrics.Record)
-	OnRecord   func(metrics.Record)
-	OnOps      func(live.OpEvent)
-	Logf       func(format string, args ...any)
+	Metrics     metrics.Options
+	Attribute   func(pid int64, pname string) string
+	MetricsFor  func(agent string) metrics.Options
+	OnUpdate    func(metrics.Record)
+	OnRecord    func(metrics.Record)
+	OnInference func(pid int64, remote netip.AddrPort, agent string)
+	OnOps       func(live.OpEvent)
+	Logf        func(format string, args ...any)
+}
+
+type connTuple struct {
+	local  netip.AddrPort
+	remote netip.AddrPort
 }
 
 type Pipeline struct {
@@ -29,6 +36,8 @@ type Pipeline struct {
 	extractors    map[string]*metrics.Extractor
 	exchangeAgent map[string]string
 	unparsed      map[string]int64
+	connTuples    map[string]connTuple
+	seenInference map[string]bool
 }
 
 func NewPipeline(opts Options) *Pipeline {
@@ -43,13 +52,64 @@ func NewPipeline(opts Options) *Pipeline {
 		extractors:    make(map[string]*metrics.Extractor),
 		exchangeAgent: make(map[string]string),
 		unparsed:      make(map[string]int64),
+		connTuples:    make(map[string]connTuple),
+		seenInference: make(map[string]bool),
 	}
 	p.reassembler = httpstream.NewReassembler(p.handleEvent)
 	return p
 }
 
 func (p *Pipeline) HandleRecord(rec ecapture.Record) {
+	p.trackConnection(rec)
 	p.reassembler.Feed(rec)
+	if rec.Kind == "stream_end" && rec.ConnectionID != "" {
+		delete(p.connTuples, rec.Probe+"|"+rec.ConnectionID)
+		delete(p.connTuples, rec.ConnectionID)
+	}
+}
+
+func (p *Pipeline) trackConnection(rec ecapture.Record) {
+	if rec.ConnectionID == "" {
+		return
+	}
+	src, srcOK := parseAddrPort(rec.SrcIP, rec.SrcPort)
+	dst, dstOK := parseAddrPort(rec.DstIP, rec.DstPort)
+	if !srcOK && !dstOK {
+		return
+	}
+	var tuple connTuple
+	if rec.Direction == "request" {
+		// Request records are oriented client -> server.
+		tuple.local, tuple.remote = src, dst
+	} else {
+		// Response records are oriented server -> client; fall back to the
+		// destination as local when a request record was not seen first.
+		tuple.local, tuple.remote = dst, src
+	}
+	p.connTuples[rec.Probe+"|"+rec.ConnectionID] = tuple
+	p.connTuples[rec.ConnectionID] = tuple
+}
+
+func parseAddrPort(ip string, port uint32) (netip.AddrPort, bool) {
+	if ip == "" || port > 65535 {
+		return netip.AddrPort{}, false
+	}
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return netip.AddrPort{}, false
+	}
+	return netip.AddrPortFrom(addr.Unmap(), uint16(port)), true
+}
+
+func (p *Pipeline) connTuple(probe, connID string) (connTuple, bool) {
+	if connID == "" {
+		return connTuple{}, false
+	}
+	if tuple, ok := p.connTuples[probe+"|"+connID]; ok {
+		return tuple, true
+	}
+	tuple, ok := p.connTuples[connID]
+	return tuple, ok
 }
 
 func (p *Pipeline) handleEvent(ev httpstream.Event) {
@@ -61,6 +121,7 @@ func (p *Pipeline) handleEvent(ev httpstream.Event) {
 		for _, x := range p.extractors {
 			x.ClearRetired(ev.ExchangeID)
 		}
+		delete(p.seenInference, ev.ExchangeID)
 	} else if p.exchangeRetired(ev.ExchangeID) {
 		delete(p.exchangeAgent, ev.ExchangeID)
 		return
@@ -84,6 +145,19 @@ func (p *Pipeline) handleEvent(ev httpstream.Event) {
 			if p.opts.OnRecord != nil {
 				p.opts.OnRecord(r)
 			}
+		}
+		if p.opts.OnInference != nil && !p.seenInference[r.ExchangeID] {
+			connID := r.ConnectionID
+			if connID == "" {
+				connID = ev.ConnectionID
+			}
+			if tuple, ok := p.connTuple(ev.Probe, connID); ok && tuple.remote.IsValid() {
+				p.seenInference[r.ExchangeID] = true
+				p.opts.OnInference(r.PID, tuple.remote, agent)
+			}
+		}
+		if r.Finished {
+			delete(p.seenInference, r.ExchangeID)
 		}
 	}
 	if finished || ev.Kind == httpstream.EventError || !extractor.Tracks(ev.ExchangeID) {
