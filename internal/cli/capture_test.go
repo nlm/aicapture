@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,7 +21,7 @@ import (
 	"aicapture/internal/ecapture"
 	"aicapture/internal/langfuse"
 	"aicapture/internal/metrics"
-	"aicapture/internal/store"
+	"aicapture/internal/profiles"
 )
 
 type supervisorFn func(ctx context.Context, records chan<- ecapture.Record) error
@@ -31,26 +30,23 @@ func (f supervisorFn) Run(ctx context.Context, records chan<- ecapture.Record) e
 	return f(ctx, records)
 }
 
-func TestFormatRequestLine(t *testing.T) {
-	t0 := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
-	r := metrics.Record{
-		StartedAt: t0, Provider: "openai", Model: "gpt-4o-mini", Stream: true, Status: 200,
-		PName: "crush", PID: 42, TTFTMS: ptrF(300), TotalMS: ptrF(511),
-		OutputTokens: int64Ptr(3), OutputTPS: ptrF(30),
-	}
-	line := FormatRequestLine(r)
-	for _, want := range []string{"openai/gpt-4o-mini", "stream", "200", "ttft=300ms", "tok=3", "tok/s", "total=511ms", "crush[42]"} {
-		if !strings.Contains(line, want) {
-			t.Fatalf("line %q missing %q", line, want)
-		}
-	}
-	r.Error = "http 429: rate limit"
-	if line := FormatRequestLine(r); !strings.Contains(line, "error=") {
-		t.Fatalf("error line missing error=: %q", line)
-	}
+type recordSink struct {
+	records []metrics.Record
 }
 
-func int64Ptr(v int64) *int64 { return &v }
+func (s *recordSink) Emit(r metrics.Record)       { s.records = append(s.records, r) }
+func (s *recordSink) Done() <-chan struct{}       { return nil }
+func (s *recordSink) Close(context.Context) error { return nil }
+
+func testCaptureConfig(t *testing.T) (config.Config, *profiles.Set, *profiles.Matcher) {
+	t.Helper()
+	cfg := config.Defaults()
+	set, err := profiles.Resolve(cfg, nil, func(string) (string, error) { return "", os.ErrNotExist })
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg, set, profiles.NewMatcher(set, nil)
+}
 
 func TestFormatOpsLine(t *testing.T) {
 	at := time.Date(2026, 12, 19, 10, 2, 3, 0, time.UTC)
@@ -81,11 +77,7 @@ func exchangeRecords(t0 time.Time) (ecapture.Record, ecapture.Record) {
 }
 
 func TestRunCaptureLoopWritesRows(t *testing.T) {
-	st, err := store.Open(":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
+	cfg, set, matcher := testCaptureConfig(t)
 	t0 := time.Now().Add(-time.Second)
 	reqRec, respRec := exchangeRecords(t0)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -96,31 +88,27 @@ func TestRunCaptureLoopWritesRows(t *testing.T) {
 		<-runCtx.Done()
 		return nil
 	})
-	var out bytes.Buffer
-	if err := runCaptureLoop(ctx, config.Defaults(), st, fake, newLineSink(&out), io.Discard); err != nil {
+	sink := &recordSink{}
+	var updates []metrics.Record
+	hooks := captureHooks{OnUpdate: func(r metrics.Record) { updates = append(updates, r) }}
+	if err := runCaptureLoop(ctx, cfg, set, matcher, fake, sink, hooks, io.Discard); err != nil {
 		t.Fatalf("runCaptureLoop = %v", err)
 	}
-	rows, err := st.ListRequests(store.Query{})
-	if err != nil {
-		t.Fatal(err)
+	if len(sink.records) != 1 || !sink.records[0].Finished {
+		t.Fatalf("records = %+v", sink.records)
 	}
-	if len(rows) != 1 || !rows[0].Finished {
-		t.Fatalf("rows = %+v", rows)
+	rec := sink.records[0]
+	if rec.Model != "gpt-4o-mini" || rec.Host != "api.openai.com" || rec.TTFTMS == nil || rec.Agent != "crush" {
+		t.Fatalf("record = %+v", rec)
 	}
-	if !strings.Contains(out.String(), "api.openai.com/gpt-4o-mini") || !strings.Contains(out.String(), "ttft=") {
-		t.Fatalf("out = %q", out.String())
+	if len(updates) < 2 || !updates[len(updates)-1].Finished {
+		t.Fatalf("updates = %+v", updates)
 	}
 
-	st2, err := store.Open(":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st2.Close()
 	fatal := supervisorFn(func(runCtx context.Context, records chan<- ecapture.Record) error {
 		return errors.New("boom")
 	})
-	var out2 bytes.Buffer
-	err = runCaptureLoop(context.Background(), config.Defaults(), st2, fatal, newLineSink(&out2), io.Discard)
+	err := runCaptureLoop(context.Background(), cfg, set, matcher, fatal, &recordSink{}, captureHooks{}, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "boom") {
 		t.Fatalf("expected propagated error, got %v", err)
 	}
@@ -129,9 +117,8 @@ func TestRunCaptureLoopWritesRows(t *testing.T) {
 func TestCaptureCommandFailsWithDoctorHint(t *testing.T) {
 	bin := writeFakeEcapture(t, "ecapture", "case \"$*\" in *--help*) echo '--text-raw --text-source pcapng'; exit 0;; esac\nexit 1\n")
 	cfgPath := writeCLIConfig(t, "ecapture_bin = \""+bin+"\"\n")
-	dbPath := filepath.Join(t.TempDir(), "capture.db")
 	var stdout, stderr bytes.Buffer
-	code := Run([]string{"capture", "--config", cfgPath, "--db", dbPath}, &stdout, &stderr)
+	code := Run([]string{"capture", "--config", cfgPath}, &stdout, &stderr)
 	if code != 1 {
 		t.Fatalf("capture exit=%d stderr=%q", code, stderr.String())
 	}
@@ -143,13 +130,12 @@ func TestCaptureCommandFailsWithDoctorHint(t *testing.T) {
 }
 
 func TestCaptureSinkValidation(t *testing.T) {
-	t.Setenv("AICAPTURE_DB", "")
 	t.Setenv("LANGFUSE_HOST", "")
 	t.Setenv("LANGFUSE_PUBLIC_KEY", "")
 	t.Setenv("LANGFUSE_SECRET_KEY", "")
 
 	var stdout, stderr bytes.Buffer
-	if code := Run([]string{"capture", "--sink", "bogus"}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "sink") {
+	if code := Run([]string{"capture", "--sink", "bogus", "--config", writeEmptyConfig(t)}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "sink") {
 		t.Fatalf("bogus sink exit=%d stderr=%q", code, stderr.String())
 	}
 
@@ -161,41 +147,22 @@ func TestCaptureSinkValidation(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
-	noDB := filepath.Join(t.TempDir(), "json-should-not-exist.db")
-	if code := Run([]string{"capture", "--sink", "json", "--db", noDB}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "--db") {
-		t.Fatalf("json --db exit=%d stderr=%q", code, stderr.String())
-	}
-	if _, err := os.Stat(noDB); !os.IsNotExist(err) {
-		t.Fatalf("json sink created DB file: %v", err)
+	cfgSQLite := writeCLIConfig(t, "sink = \"sqlite\"\n")
+	if code := Run([]string{"capture", "--config", cfgSQLite}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "invalid sink") {
+		t.Fatalf("sqlite config exit=%d stderr=%q", code, stderr.String())
 	}
 
 	stdout.Reset()
 	stderr.Reset()
-	noDB2 := filepath.Join(t.TempDir(), "langfuse-should-not-exist.db")
-	cfgPath := writeCLIConfig(t, "sink = \"langfuse\"\ndb_path = \""+noDB2+"\"\n")
+	cfgPath := writeCLIConfig(t, "sink = \"langfuse\"\n")
 	code := Run([]string{"capture", "--config", cfgPath}, &stdout, &stderr)
 	if code != 1 || (!strings.Contains(stderr.String(), "langfuse host") && !strings.Contains(stderr.String(), "LANGFUSE_PUBLIC_KEY")) {
 		t.Fatalf("langfuse missing config exit=%d stderr=%q", code, stderr.String())
 	}
-	if _, err := os.Stat(noDB2); !os.IsNotExist(err) {
-		t.Fatalf("langfuse sink created DB file: %v", err)
-	}
-
-	stdout.Reset()
-	stderr.Reset()
-	cfgSQLite := writeCLIConfig(t, "sink = \"sqlite\"\n")
-	noDB3 := filepath.Join(t.TempDir(), "override-should-not-exist.db")
-	if code := Run([]string{"capture", "--config", cfgSQLite, "--sink", "json", "--db", noDB3}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "--db") {
-		t.Fatalf("sink override exit=%d stderr=%q", code, stderr.String())
-	}
 }
 
 func TestCaptureLoopJSONSink(t *testing.T) {
-	st, err := store.Open(":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
+	cfg, set, matcher := testCaptureConfig(t)
 	t0 := time.Now().Add(-time.Second)
 	reqRec, respRec := exchangeRecords(t0)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -208,7 +175,7 @@ func TestCaptureLoopJSONSink(t *testing.T) {
 	})
 	var stdout, stderr bytes.Buffer
 	sink := newJSONSink(&stdout, &stderr)
-	if err := runCaptureLoop(ctx, config.Defaults(), st, fake, sink, &stderr); err != nil {
+	if err := runCaptureLoop(ctx, cfg, set, matcher, fake, sink, captureHooks{}, &stderr); err != nil {
 		t.Fatalf("runCaptureLoop = %v", err)
 	}
 	if err := sink.Close(context.Background()); err != nil {
@@ -224,6 +191,9 @@ func TestCaptureLoopJSONSink(t *testing.T) {
 	}
 	if obj["schema"] != "aicapture.request.v1" {
 		t.Fatalf("schema = %v", obj["schema"])
+	}
+	if obj["agent"] != "crush" {
+		t.Fatalf("agent = %v", obj["agent"])
 	}
 	if strings.TrimSpace(stderr.String()) != "" {
 		t.Fatalf("unexpected stderr diagnostics: %q", stderr.String())
@@ -251,11 +221,7 @@ func TestCaptureLoopLangfuseSink(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	st, err := store.Open(":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
+	cfg, set, matcher := testCaptureConfig(t)
 	t0 := time.Now().Add(-time.Second)
 	reqRec, respRec := exchangeRecords(t0)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -267,11 +233,11 @@ func TestCaptureLoopLangfuseSink(t *testing.T) {
 		return nil
 	})
 	var stdout, stderr bytes.Buffer
-	sink, err := newLangfuseSink(config.LangfuseSettings{Host: srv.URL, PublicKey: "pk", SecretKey: "sk"}, st, &stderr)
+	sink, err := newLangfuseSink(config.LangfuseSettings{Host: srv.URL, PublicKey: "pk", SecretKey: "sk"}, &stderr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := runCaptureLoop(ctx, config.Defaults(), st, fake, sink, &stderr); err != nil {
+	if err := runCaptureLoop(ctx, cfg, set, matcher, fake, sink, captureHooks{}, &stderr); err != nil {
 		t.Fatalf("runCaptureLoop = %v", err)
 	}
 	if err := sink.Close(context.Background()); err != nil {
@@ -338,11 +304,7 @@ func (failingSink) Done() <-chan struct{}         { return nil }
 func (s failingSink) Close(context.Context) error { return s.err }
 
 func TestRunCaptureLoopJSONSinkEPIPEStopsCleanly(t *testing.T) {
-	st, err := store.Open(":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
+	cfg, set, matcher := testCaptureConfig(t)
 	t0 := time.Now().Add(-time.Second)
 	reqRec, respRec := exchangeRecords(t0)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -358,7 +320,7 @@ func TestRunCaptureLoopJSONSinkEPIPEStopsCleanly(t *testing.T) {
 	})
 	loopDone := make(chan error, 1)
 	go func() {
-		loopDone <- runCaptureLoop(ctx, config.Defaults(), st, fake, sink, &stderr)
+		loopDone <- runCaptureLoop(ctx, cfg, set, matcher, fake, sink, captureHooks{}, &stderr)
 	}()
 	select {
 	case err := <-loopDone:
@@ -407,11 +369,7 @@ func TestCaptureLoopLangfuseFailureReported(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	st, err := store.Open(":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
+	cfg, set, matcher := testCaptureConfig(t)
 	t0 := time.Now().Add(-time.Second)
 	reqRec, respRec := exchangeRecords(t0)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -424,7 +382,7 @@ func TestCaptureLoopLangfuseFailureReported(t *testing.T) {
 		return nil
 	})
 	var stderr bytes.Buffer
-	sink, err := newLangfuseSinkWithConfig(config.LangfuseSettings{Host: srv.URL, PublicKey: "pk", SecretKey: "sk"}, st, &stderr, langfuse.Config{
+	sink, err := newLangfuseSinkWithConfig(config.LangfuseSettings{Host: srv.URL, PublicKey: "pk", SecretKey: "sk"}, &stderr, langfuse.Config{
 		BatchSize: 1, FlushInterval: time.Hour, MaxRetries: 2, RetryBackoff: time.Millisecond,
 		QueueSize: 4, RequestTimeout: time.Second,
 	})
@@ -433,7 +391,7 @@ func TestCaptureLoopLangfuseFailureReported(t *testing.T) {
 	}
 	loopDone := make(chan error, 1)
 	go func() {
-		loopDone <- runCaptureLoop(ctx, config.Defaults(), st, fake, sink, &stderr)
+		loopDone <- runCaptureLoop(ctx, cfg, set, matcher, fake, sink, captureHooks{}, &stderr)
 	}()
 	select {
 	case err := <-loopDone:
@@ -457,19 +415,5 @@ func TestCaptureLoopLangfuseFailureReported(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "langfuse export error") {
 		t.Fatalf("stderr missing export error: %q", stderr.String())
-	}
-	ops, err := st.RecentOps(time.Now().Add(-time.Hour), 20)
-	if err != nil {
-		t.Fatal(err)
-	}
-	found := false
-	for _, op := range ops {
-		if op.Probe == "langfuse" && op.Code == "langfuse_export_error" && strings.Contains(op.Message, "langfuse export") {
-			found = true
-			break
-		}
-	}
-	if !found {
-		t.Fatalf("missing langfuse export ops event: %+v", ops)
 	}
 }

@@ -10,7 +10,22 @@ import (
 	"testing"
 
 	"aicapture/internal/config"
+	"aicapture/internal/profiles"
 )
+
+func resolvedSet(t *testing.T, cfg config.Config, lookup func(string) (string, error)) *profiles.Set {
+	t.Helper()
+	if lookup == nil {
+		lookup = profiles.DefaultLookup
+	}
+	set, err := profiles.Resolve(cfg, nil, lookup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return set
+}
+
+func noLookup(string) (string, error) { return "", os.ErrNotExist }
 
 func TestParseCapEff(t *testing.T) {
 	capEff := ParseCapEff("CapEff:\t000001ffffffffff\n")
@@ -59,8 +74,8 @@ func TestCheckEcapture(t *testing.T) {
 func TestRunChecksAndFormat(t *testing.T) {
 	cfg := config.Defaults()
 	missing := filepath.Join(t.TempDir(), "missing-agent")
-	cfg.Probes.GoTLS = []string{missing}
-	cfg.DBPath = filepath.Join(t.TempDir(), "aicapture.db")
+	cfg.Profiles["crush"] = config.Profile{Executables: []string{"crush"}, GoTLS: []string{missing}}
+	set := resolvedSet(t, cfg, func(string) (string, error) { return missing, nil })
 	env := DoctorEnv{
 		UID:    0,
 		CapEff: ^uint64(0),
@@ -69,11 +84,14 @@ func TestRunChecksAndFormat(t *testing.T) {
 			return CheckResult{Name: "ecapture", OK: true, Required: true, Detail: "ok"}
 		},
 	}
-	results := RunChecks(cfg, env)
+	results := RunChecks(cfg, set, env)
 	var gotls *CheckResult
 	for i := range results {
 		if strings.Contains(results[i].Name, "gotls") || strings.Contains(results[i].Detail, missing) {
 			gotls = &results[i]
+		}
+		if results[i].Name == "db_dir" {
+			t.Fatalf("doctor must not emit db_dir check: %+v", results[i])
 		}
 	}
 	if gotls == nil || gotls.OK || gotls.Required {
@@ -88,7 +106,8 @@ func TestRunChecksAndFormat(t *testing.T) {
 	nonRoot := env
 	nonRoot.UID = 1000
 	nonRoot.CapEff = 0
-	results = RunChecks(config.Defaults(), nonRoot)
+	nonRootCfg := config.Defaults()
+	results = RunChecks(nonRootCfg, resolvedSet(t, nonRootCfg, noLookup), nonRoot)
 	capFailed := false
 	for _, r := range results {
 		if r.Name == "capabilities" && !r.OK && r.Required && strings.Contains(r.Detail, "CAP_BPF") {
@@ -103,7 +122,7 @@ func TestRunChecksAndFormat(t *testing.T) {
 	ifaceCfg.Interface = "eth9"
 	ifaceEnv := env
 	ifaceEnv.Interfaces = []string{"eth0"}
-	results = RunChecks(ifaceCfg, ifaceEnv)
+	results = RunChecks(ifaceCfg, resolvedSet(t, ifaceCfg, noLookup), ifaceEnv)
 	foundIface := false
 	for _, r := range results {
 		if r.Name == "interface" && !r.OK && r.Required {
@@ -118,14 +137,16 @@ func TestRunChecksAndFormat(t *testing.T) {
 func TestDoctorCommandWithFakeEcapture(t *testing.T) {
 	bin := writeFakeEcapture(t, "ecapture", "case \"$*\" in *--help*) echo '--text-raw --text-source pcapng'; exit 0;; esac\nexit 0\n")
 	cfgPath := writeCLIConfig(t, "ecapture_bin = \""+bin+"\"\n")
-	dbPath := filepath.Join(t.TempDir(), "doctor.db")
 	var stdout, stderr bytes.Buffer
-	code := Run([]string{"doctor", "--config", cfgPath, "--db", dbPath}, &stdout, &stderr)
+	code := Run([]string{"doctor", "--config", cfgPath}, &stdout, &stderr)
 	out := stdout.String()
-	for _, want := range []string{"OK config:", "OK ecapture:", "OK db_dir:"} {
+	for _, want := range []string{"OK config:", "OK ecapture:", "OK sink:"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("doctor output missing %q:\n%s\nstderr=%s", want, out, stderr.String())
 		}
+	}
+	if strings.Contains(out, "db_dir") {
+		t.Fatalf("doctor output mentions db_dir:\n%s", out)
 	}
 	if os.Geteuid() == 0 {
 		if code != 0 {
@@ -152,49 +173,6 @@ func TestParseCapEffExtraAndChecks(t *testing.T) {
 	if res.OK || !strings.Contains(res.Detail, "--text-raw") || !strings.Contains(res.Detail, "--text-source") {
 		t.Fatalf("missing flags result: %+v", res)
 	}
-	if err := checkDirRW(filepath.Join(t.TempDir(), "missing")); err == nil {
-		t.Fatal("checkDirRW on missing dir should fail")
-	}
-}
-
-func TestResolvePathsDefaultsForDoctorEnv(t *testing.T) {
-	cfg := config.Defaults()
-	cfg.DBPath = ""
-	results := RunChecks(cfg, DoctorEnv{
-		UID:    0,
-		CapEff: ^uint64(0),
-		Stat:   os.Stat,
-		CheckEcap: func() CheckResult {
-			return CheckResult{Name: "ecapture", OK: true, Required: true}
-		},
-	})
-	for _, r := range results {
-		if r.Name == "db_dir" && (!r.OK || r.Required) {
-			t.Fatalf("unconfigured db path check = %+v", r)
-		}
-	}
-}
-
-func TestDoctorMissingDBDirWithWritableParent(t *testing.T) {
-	cfg := config.Defaults()
-	cfg.DBPath = filepath.Join(t.TempDir(), "missing-dir", "aicapture.db")
-	results := RunChecks(cfg, DoctorEnv{
-		UID:    0,
-		CapEff: ^uint64(0),
-		Stat:   os.Stat,
-		CheckEcap: func() CheckResult {
-			return CheckResult{Name: "ecapture", OK: true, Required: true}
-		},
-	})
-	for _, r := range results {
-		if r.Name == "db_dir" {
-			if !r.OK || !r.Required {
-				t.Fatalf("missing dir under writable parent should pass: %+v", r)
-			}
-			return
-		}
-	}
-	t.Fatalf("db_dir check missing: %+v", results)
 }
 
 func writeFakeEcapture(t *testing.T, name, body string) string {
@@ -233,11 +211,22 @@ func TestDoctorSinkChecks(t *testing.T) {
 	baseCfg := func(sink string) config.Config {
 		cfg := config.Defaults()
 		cfg.Sink = sink
-		cfg.DBPath = filepath.Join(t.TempDir(), "aicapture.db")
 		return cfg
 	}
 
-	jsonResults := RunChecks(baseCfg(config.SinkJSON), DoctorEnv{
+	defaultCfg := config.Defaults()
+	defaultResults := RunChecks(defaultCfg, resolvedSet(t, defaultCfg, noLookup), DoctorEnv{
+		UID: 0, CapEff: ^uint64(0), Stat: os.Stat, CheckEcap: ecap, Getenv: envMap(nil),
+	})
+	if find(defaultResults, "db_dir") != nil {
+		t.Fatalf("default json sink must not run db_dir check: %+v", defaultResults)
+	}
+	if r := find(defaultResults, "sink"); r == nil || !r.OK || !r.Required {
+		t.Fatalf("default json sink check = %+v", defaultResults)
+	}
+
+	jsonCfg := baseCfg(config.SinkJSON)
+	jsonResults := RunChecks(jsonCfg, resolvedSet(t, jsonCfg, noLookup), DoctorEnv{
 		UID: 0, CapEff: ^uint64(0), Stat: os.Stat, CheckEcap: ecap, Getenv: envMap(nil),
 	})
 	if find(jsonResults, "db_dir") != nil {
@@ -252,7 +241,8 @@ func TestDoctorSinkChecks(t *testing.T) {
 		"LANGFUSE_PUBLIC_KEY": "pk-secret",
 		"LANGFUSE_SECRET_KEY": "sk-secret",
 	})
-	lfResults := RunChecks(baseCfg(config.SinkLangfuse), DoctorEnv{
+	lfCfg := baseCfg(config.SinkLangfuse)
+	lfResults := RunChecks(lfCfg, resolvedSet(t, lfCfg, noLookup), DoctorEnv{
 		UID: 0, CapEff: ^uint64(0), Stat: os.Stat, CheckEcap: ecap, Getenv: lfEnv,
 	})
 	if find(lfResults, "db_dir") != nil {
@@ -271,7 +261,7 @@ func TestDoctorSinkChecks(t *testing.T) {
 		}
 	}
 
-	missingResults := RunChecks(baseCfg(config.SinkLangfuse), DoctorEnv{
+	missingResults := RunChecks(lfCfg, resolvedSet(t, lfCfg, noLookup), DoctorEnv{
 		UID: 0, CapEff: ^uint64(0), Stat: os.Stat, CheckEcap: ecap,
 		Getenv: envMap(map[string]string{"LANGFUSE_HOST": "https://langfuse.example"}),
 	})
@@ -280,10 +270,78 @@ func TestDoctorSinkChecks(t *testing.T) {
 		t.Fatalf("missing langfuse creds check = %+v", missingResults)
 	}
 
-	sqliteResults := RunChecks(baseCfg(config.SinkSQLite), DoctorEnv{
+	sqliteCfg := baseCfg("sqlite")
+	sqliteResults := RunChecks(sqliteCfg, resolvedSet(t, sqliteCfg, noLookup), DoctorEnv{
 		UID: 0, CapEff: ^uint64(0), Stat: os.Stat, CheckEcap: ecap, Getenv: envMap(nil),
 	})
-	if find(sqliteResults, "db_dir") == nil {
-		t.Fatalf("sqlite sink missing db_dir check: %+v", sqliteResults)
+	if find(sqliteResults, "db_dir") != nil {
+		t.Fatalf("sqlite sink must not run db_dir check: %+v", sqliteResults)
+	}
+	if cfgRes := find(sqliteResults, "config"); cfgRes == nil || cfgRes.OK || !cfgRes.Required {
+		t.Fatalf("sqlite sink must fail config check: %+v", sqliteResults)
+	}
+	if sinkRes := find(sqliteResults, "sink"); sinkRes == nil || sinkRes.OK || !sinkRes.Required {
+		t.Fatalf("sqlite sink must fail sink check: %+v", sqliteResults)
+	}
+}
+
+func TestDoctorChecksProfileGoTLS(t *testing.T) {
+	cfg := config.Defaults()
+	missing := filepath.Join(t.TempDir(), "missing-gotls")
+	cfg.Profiles["crush"] = config.Profile{Executables: []string{"crush"}, GoTLS: []string{missing}}
+	set, err := profiles.Resolve(cfg, nil, func(string) (string, error) { return missing, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	results := RunChecks(cfg, set, DoctorEnv{
+		UID:    0,
+		CapEff: ^uint64(0),
+		Stat:   os.Stat,
+		CheckEcap: func() CheckResult {
+			return CheckResult{Name: "ecapture", OK: true, Required: true}
+		},
+	})
+	for _, r := range results {
+		if r.Name == "gotls:"+missing {
+			if r.OK || r.Required || !strings.Contains(r.Detail, missing) {
+				t.Fatalf("gotls check = %+v", r)
+			}
+			return
+		}
+	}
+	t.Fatalf("gotls:%s check missing: %+v", missing, results)
+}
+
+func TestDoctorProfileLookupChecks(t *testing.T) {
+	cfg := config.Defaults()
+	set := resolvedSet(t, cfg, noLookup)
+	results := RunChecks(cfg, set, DoctorEnv{
+		UID:    0,
+		CapEff: ^uint64(0),
+		Stat:   os.Stat,
+		CheckEcap: func() CheckResult {
+			return CheckResult{Name: "ecapture", OK: true, Required: true}
+		},
+		LookPath: func(name string) (string, error) {
+			if name == "crush" {
+				return "/usr/bin/crush", nil
+			}
+			return "", errors.New("not found")
+		},
+	})
+	var crushRes, claudeRes *CheckResult
+	for i := range results {
+		switch results[i].Name {
+		case "profile:crush":
+			crushRes = &results[i]
+		case "profile:claude":
+			claudeRes = &results[i]
+		}
+	}
+	if crushRes == nil || !crushRes.OK || crushRes.Required {
+		t.Fatalf("profile:crush check = %+v (%+v)", crushRes, results)
+	}
+	if claudeRes == nil || claudeRes.OK || claudeRes.Required {
+		t.Fatalf("profile:claude check = %+v (%+v)", claudeRes, results)
 	}
 }

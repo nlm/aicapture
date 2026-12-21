@@ -4,11 +4,11 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 
 	"aicapture/internal/config"
+	"aicapture/internal/profiles"
 )
 
 type CheckResult struct {
@@ -22,6 +22,7 @@ type DoctorEnv struct {
 	UID          int
 	CapEff       uint64
 	Stat         func(string) (os.FileInfo, error)
+	LookPath     func(string) (string, error)
 	CheckEcap    func() CheckResult
 	Interfaces   []string
 	Getenv       func(string) string
@@ -99,7 +100,7 @@ func CheckEcapture(bin string, run func(name string, args ...string) ([]byte, er
 	return res
 }
 
-func RunChecks(cfg config.Config, env DoctorEnv) []CheckResult {
+func RunChecks(cfg config.Config, set *profiles.Set, env DoctorEnv) []CheckResult {
 	stat := env.Stat
 	if stat == nil {
 		stat = os.Stat
@@ -139,41 +140,11 @@ func RunChecks(cfg config.Config, env DoctorEnv) []CheckResult {
 
 	sink := cfg.Sink
 	if sink == "" {
-		sink = config.SinkSQLite
+		sink = config.SinkJSON
 	}
 	switch sink {
-	case config.SinkSQLite:
-		if cfg.DBPath != "" {
-			dir := filepath.Dir(cfg.DBPath)
-			fi, err := stat(dir)
-			if err != nil && os.IsNotExist(err) {
-				parent := dir
-				for parent != "." && parent != string(filepath.Separator) {
-					parent = filepath.Dir(parent)
-					if parent == "." || parent == string(filepath.Separator) {
-						break
-					}
-					if _, perr := stat(parent); perr == nil {
-						break
-					}
-				}
-				if werr := checkDirRW(parent); werr != nil {
-					results = append(results, CheckResult{Name: "db_dir", Required: true, OK: false, Detail: dir + ": " + err.Error()})
-				} else {
-					results = append(results, CheckResult{Name: "db_dir", Required: true, OK: true, Detail: dir + " will be created under " + parent})
-				}
-			} else if err != nil {
-				results = append(results, CheckResult{Name: "db_dir", Required: true, OK: false, Detail: err.Error()})
-			} else if !fi.IsDir() {
-				results = append(results, CheckResult{Name: "db_dir", Required: true, OK: false, Detail: dir + " is not a directory"})
-			} else if err := checkDirRW(dir); err != nil {
-				results = append(results, CheckResult{Name: "db_dir", Required: true, OK: false, Detail: dir + ": " + err.Error()})
-			} else {
-				results = append(results, CheckResult{Name: "db_dir", Required: true, OK: true, Detail: dir + " readable and writable"})
-			}
-		} else {
-			results = append(results, CheckResult{Name: "db_dir", Required: false, OK: true, Detail: "db path not configured"})
-		}
+	case config.SinkJSON:
+		results = append(results, CheckResult{Name: "sink", Required: true, OK: true, Detail: "json output to stdout (no storage)"})
 	case config.SinkLangfuse:
 		settings, err := config.ResolveLangfuse(env.LangfuseHost, cfg, getenv)
 		if err != nil {
@@ -181,16 +152,50 @@ func RunChecks(cfg config.Config, env DoctorEnv) []CheckResult {
 		} else {
 			results = append(results, CheckResult{Name: "langfuse", Required: true, OK: true, Detail: settings.Host + " credentials configured"})
 		}
-	case config.SinkJSON:
-		results = append(results, CheckResult{Name: "sink", Required: true, OK: true, Detail: "json output to stdout (no storage)"})
+	default:
+		results = append(results, CheckResult{Name: "sink", Required: true, OK: false, Detail: fmt.Sprintf("invalid sink %q: must be json or langfuse", sink)})
 	}
 
-	for _, p := range cfg.Probes.GoTLS {
-		name := "gotls:" + p
-		if _, err := stat(p); err != nil {
-			results = append(results, CheckResult{Name: name, Required: false, OK: false, Detail: p + ": " + err.Error()})
-		} else {
-			results = append(results, CheckResult{Name: name, Required: false, OK: true, Detail: "exists"})
+	if set != nil {
+		for _, p := range set.GoTLSBinaries() {
+			name := "gotls:" + p
+			if _, err := stat(p); err != nil {
+				results = append(results, CheckResult{Name: name, Required: false, OK: false, Detail: p + ": " + err.Error()})
+			} else {
+				results = append(results, CheckResult{Name: name, Required: false, OK: true, Detail: "exists"})
+			}
+		}
+		if env.LookPath != nil {
+			for _, name := range set.Names() {
+				r, ok := set.Get(name)
+				if !ok || len(r.Profile.Executables) == 0 {
+					continue
+				}
+				var missing []string
+				var found []string
+				for _, exe := range r.Profile.Executables {
+					if strings.ContainsAny(exe, "*?[") {
+						continue
+					}
+					path, err := env.LookPath(exe)
+					if err != nil {
+						missing = append(missing, exe+": "+err.Error())
+						continue
+					}
+					found = append(found, path)
+				}
+				if len(missing) == 0 && len(found) == 0 {
+					continue
+				}
+				res := CheckResult{Name: "profile:" + name, Required: false}
+				if len(missing) > 0 {
+					res.Detail = "executable lookup failed: " + strings.Join(missing, "; ")
+				} else {
+					res.OK = true
+					res.Detail = "executables found: " + strings.Join(found, ", ")
+				}
+				results = append(results, res)
+			}
 		}
 	}
 
@@ -209,26 +214,6 @@ func RunChecks(cfg config.Config, env DoctorEnv) []CheckResult {
 		}
 	}
 	return results
-}
-
-func checkDirRW(dir string) error {
-	f, err := os.CreateTemp(dir, ".aicapture-doctor-*")
-	if err != nil {
-		return err
-	}
-	name := f.Name()
-	defer os.Remove(name)
-	if _, err := f.WriteString("ok"); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if _, err := os.ReadFile(name); err != nil {
-		return err
-	}
-	return nil
 }
 
 func FormatChecks(results []CheckResult, w io.Writer) {
