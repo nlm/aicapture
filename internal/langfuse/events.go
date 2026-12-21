@@ -71,6 +71,7 @@ func metadata(r metrics.Record) map[string]any {
 		"method":         r.Method,
 		"protocol":       r.Protocol,
 		"process":        r.PName,
+		"agent":          r.Agent,
 		"pid":            r.PID,
 		"stream":         r.Stream,
 		"has_reasoning":  r.HasReasoning,

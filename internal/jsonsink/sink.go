@@ -30,6 +30,7 @@ type recordJSON struct {
 	Model                 string   `json:"model"`
 	PID                   int64    `json:"pid"`
 	Process               string   `json:"process"`
+	Agent                 string   `json:"agent"`
 	Stream                bool     `json:"stream"`
 	HasReasoning          bool     `json:"has_reasoning"`
 	Status                int      `json:"status"`
@@ -80,6 +81,7 @@ func Encode(r metrics.Record) ([]byte, error) {
 		Model:                 r.Model,
 		PID:                   r.PID,
 		Process:               r.PName,
+		Agent:                 r.Agent,
 		Stream:                r.Stream,
 		HasReasoning:          r.HasReasoning,
 		Status:                r.Status,

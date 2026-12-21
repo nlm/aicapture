@@ -18,7 +18,7 @@ func absOf(t *testing.T, p string) string {
 }
 
 func TestTargetsDefault(t *testing.T) {
-	got := Targets(config.Defaults())
+	got := Targets(config.Defaults(), nil)
 	want := []Target{{Name: "tls", Module: "tls", Optional: false}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("targets = %+v, want %+v", got, want)
@@ -28,8 +28,8 @@ func TestTargetsDefault(t *testing.T) {
 func TestTargetsGotlsDedupAndAbs(t *testing.T) {
 	cfg := config.Defaults()
 	abs := absOf(t, "./bin/crush")
-	cfg.Probes = config.Probes{TLS: false, GoTLS: []string{"./bin/crush", abs}, GnuTLS: true}
-	got := Targets(cfg)
+	cfg.Probes = config.Probes{TLS: false, GnuTLS: true}
+	got := Targets(cfg, []string{"./bin/crush", abs})
 	want := []Target{
 		{Name: "gotls:" + abs, Module: "gotls", ELFPath: abs, Optional: true},
 		{Name: "gnutls", Module: "gnutls", Optional: true},
@@ -47,19 +47,32 @@ func TestBuildArgsTLS(t *testing.T) {
 	}
 	cfg := config.Defaults()
 	cfg.Interface = "eth0"
-	cfg.PID = 77
-	cfg.CgroupPath = "/sys/fs/cgroup/agent"
 	cfg.Filter = "tcp port 443 or tcp port 8443"
 	args = BuildArgs(Target{Name: "tls", Module: "tls"}, cfg)
-	want = []string{"tls", "--model", "text", "--text-source", "pcapng", "--text-raw", "-i", "eth0", "--pid", "77", "--cgroup_path", "/sys/fs/cgroup/agent", "tcp port 443 or tcp port 8443"}
+	want = []string{"tls", "--model", "text", "--text-source", "pcapng", "--text-raw", "-i", "eth0", "tcp port 443 or tcp port 8443"}
 	if !reflect.DeepEqual(args, want) {
 		t.Fatalf("args = %v, want %v", args, want)
 	}
 	cfg.Filter = ""
 	args = BuildArgs(Target{Name: "tls", Module: "tls"}, cfg)
-	want = []string{"tls", "--model", "text", "--text-source", "pcapng", "--text-raw", "-i", "eth0", "--pid", "77", "--cgroup_path", "/sys/fs/cgroup/agent"}
+	want = []string{"tls", "--model", "text", "--text-source", "pcapng", "--text-raw", "-i", "eth0"}
 	if !reflect.DeepEqual(args, want) {
 		t.Fatalf("args without filter = %v, want %v", args, want)
+	}
+	for _, arg := range args {
+		if arg == "--pid" || arg == "--cgroup_path" {
+			t.Fatalf("args must not include %s: %v", arg, args)
+		}
+	}
+}
+
+func TestTargetsSuppliedGotlsPath(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Probes.TLS = false
+	got := Targets(cfg, []string{"/usr/bin/crush"})
+	want := []Target{{Name: "gotls:/usr/bin/crush", Module: "gotls", ELFPath: "/usr/bin/crush", Optional: true}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("targets = %+v, want %+v", got, want)
 	}
 }
 

@@ -2,7 +2,6 @@ package probes
 
 import (
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"aicapture/internal/config"
@@ -15,13 +14,13 @@ type Target struct {
 	Optional bool
 }
 
-func Targets(cfg config.Config) []Target {
+func Targets(cfg config.Config, gotls []string) []Target {
 	var out []Target
 	if cfg.Probes.TLS {
 		out = append(out, Target{Name: "tls", Module: "tls", Optional: false})
 	}
 	seen := make(map[string]bool)
-	for _, p := range cfg.Probes.GoTLS {
+	for _, p := range gotls {
 		if strings.TrimSpace(p) == "" {
 			continue
 		}
@@ -50,12 +49,6 @@ func BuildArgs(t Target, cfg config.Config) []string {
 	args = append(args, "--model", "text", "--text-source", "pcapng", "--text-raw")
 	if cfg.Interface != "" {
 		args = append(args, "-i", cfg.Interface)
-	}
-	if cfg.PID != 0 {
-		args = append(args, "--pid", strconv.FormatUint(uint64(cfg.PID), 10))
-	}
-	if cfg.CgroupPath != "" {
-		args = append(args, "--cgroup_path", cfg.CgroupPath)
 	}
 	if cfg.Filter != "" {
 		args = append(args, cfg.Filter)

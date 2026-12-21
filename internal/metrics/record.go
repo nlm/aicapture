@@ -22,6 +22,7 @@ type Record struct {
 	Model    string
 	PID      int64
 	PName    string
+	Agent    string
 
 	Stream       bool
 	HasReasoning bool

@@ -121,7 +121,7 @@ func TestRunRequiredStartFailure(t *testing.T) {
 	spawner := spawnFn(func(ctx context.Context, bin string, args []string) (Process, error) {
 		return nil, errors.New("boom")
 	})
-	sup := NewSupervisor(config.Defaults(), Options{Spawner: spawner})
+	sup := NewSupervisor(config.Defaults(), nil, Options{Spawner: spawner})
 	if err := sup.Run(context.Background(), make(chan ecapture.Record, 4)); err == nil {
 		t.Fatal("required probe start failure must return error")
 	}
@@ -129,12 +129,12 @@ func TestRunRequiredStartFailure(t *testing.T) {
 
 func TestRunSkipsMissingGotls(t *testing.T) {
 	cfg := config.Defaults()
-	cfg.Probes.GoTLS = []string{"/nonexistent/agent"}
+	gotls := []string{"/nonexistent/agent"}
 	ops := &opCollector{}
 	spawner := spawnFn(func(ctx context.Context, bin string, args []string) (Process, error) {
 		return newFakeProc(100), nil
 	})
-	sup := NewSupervisor(cfg, Options{Spawner: spawner, Ops: ops.add})
+	sup := NewSupervisor(cfg, gotls, Options{Spawner: spawner, Ops: ops.add})
 	stop := runSupervisor(t, sup, make(chan ecapture.Record, 4))
 	var gotlsName string
 	waitFor(t, 2*time.Second, func() bool {
@@ -189,7 +189,7 @@ func TestRunForwardsRecords(t *testing.T) {
 		}()
 		return p, nil
 	})
-	sup := NewSupervisor(config.Defaults(), Options{Spawner: spawner})
+	sup := NewSupervisor(config.Defaults(), nil, Options{Spawner: spawner})
 	records := make(chan ecapture.Record, 8)
 	stop := runSupervisor(t, sup, records)
 	select {
@@ -224,7 +224,7 @@ func TestRunRestartsAfterExit(t *testing.T) {
 		}
 		return p, nil
 	})
-	sup := NewSupervisor(config.Defaults(), Options{
+	sup := NewSupervisor(config.Defaults(), nil, Options{
 		Spawner:      spawner,
 		Ops:          ops.add,
 		StartupGrace: 20 * time.Millisecond,
@@ -252,7 +252,7 @@ func TestRunRestartsGotlsOnBinaryChange(t *testing.T) {
 	}
 	cfg := config.Defaults()
 	cfg.Probes.TLS = false
-	cfg.Probes.GoTLS = []string{bin}
+	gotls := []string{bin}
 	var mu sync.Mutex
 	spawnCount := 0
 	ops := &opCollector{}
@@ -263,7 +263,7 @@ func TestRunRestartsGotlsOnBinaryChange(t *testing.T) {
 		mu.Unlock()
 		return newFakeProc(400 + n), nil
 	})
-	sup := NewSupervisor(cfg, Options{
+	sup := NewSupervisor(cfg, gotls, Options{
 		Spawner:      spawner,
 		Ops:          ops.add,
 		StatInterval: 10 * time.Millisecond,
@@ -294,6 +294,38 @@ func TestRunRestartsGotlsOnBinaryChange(t *testing.T) {
 	}, "second gotls spawn after binary change")
 	if !hasOp(ops.snapshot(), probeName, "binary_changed") {
 		t.Fatalf("missing binary_changed op: %+v", ops.snapshot())
+	}
+	if err := stop(); err != nil {
+		t.Fatalf("Run returned %v", err)
+	}
+}
+
+func TestRunGotlsPathFromSuppliedList(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "agent")
+	if err := os.WriteFile(bin, []byte("bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Defaults()
+	cfg.Probes.TLS = false
+	ops := &opCollector{}
+	spawner := spawnFn(func(ctx context.Context, b string, args []string) (Process, error) {
+		return newFakeProc(410), nil
+	})
+	sup := NewSupervisor(cfg, []string{bin}, Options{Spawner: spawner, Ops: ops.add, StartupGrace: time.Second})
+	stop := runSupervisor(t, sup, make(chan ecapture.Record, 4))
+	name := "gotls:" + bin
+	waitFor(t, 2*time.Second, func() bool {
+		return hasOp(ops.snapshot(), name, "probe_started")
+	}, "probe_started for supplied gotls path")
+	var started bool
+	for _, st := range sup.Statuses() {
+		if st.Name == name {
+			started = true
+		}
+	}
+	if !started {
+		t.Fatalf("started target list missing %q: %+v", name, sup.Statuses())
 	}
 	if err := stop(); err != nil {
 		t.Fatalf("Run returned %v", err)
@@ -343,7 +375,7 @@ func TestRunPumpStderrWarnAndTruncation(t *testing.T) {
 		return p, nil
 	})
 	ops := &opCollector{}
-	sup := NewSupervisor(config.Defaults(), Options{Spawner: spawner, Ops: ops.add})
+	sup := NewSupervisor(config.Defaults(), nil, Options{Spawner: spawner, Ops: ops.add})
 	stop := runSupervisor(t, sup, make(chan ecapture.Record, 4))
 	waitFor(t, 2*time.Second, func() bool {
 		for _, ev := range ops.snapshot() {
@@ -379,7 +411,7 @@ func TestRunRequiredProbeExitsDuringStartup(t *testing.T) {
 		}()
 		return p, nil
 	})
-	sup := NewSupervisor(config.Defaults(), Options{Spawner: spawner, StartupGrace: time.Second})
+	sup := NewSupervisor(config.Defaults(), nil, Options{Spawner: spawner, StartupGrace: time.Second})
 	err := sup.Run(context.Background(), make(chan ecapture.Record, 4))
 	if err == nil || !strings.Contains(err.Error(), "exited during startup") {
 		t.Fatalf("Run error = %v", err)
@@ -394,7 +426,7 @@ func TestRunOptionalProbeExitsDuringStartup(t *testing.T) {
 	}
 	cfg := config.Defaults()
 	cfg.Probes.TLS = false
-	cfg.Probes.GoTLS = []string{bin}
+	gotls := []string{bin}
 	ops := &opCollector{}
 	spawner := spawnFn(func(ctx context.Context, b string, args []string) (Process, error) {
 		p := newFakeProc(503)
@@ -404,7 +436,7 @@ func TestRunOptionalProbeExitsDuringStartup(t *testing.T) {
 		}()
 		return p, nil
 	})
-	sup := NewSupervisor(cfg, Options{Spawner: spawner, Ops: ops.add, StartupGrace: time.Second, StatInterval: 10 * time.Millisecond})
+	sup := NewSupervisor(cfg, gotls, Options{Spawner: spawner, Ops: ops.add, StartupGrace: time.Second, StatInterval: 10 * time.Millisecond})
 	stop := runSupervisor(t, sup, make(chan ecapture.Record, 4))
 	name := "gotls:" + bin
 	waitFor(t, 2*time.Second, func() bool {
@@ -424,7 +456,7 @@ func TestRunSkippedGotlsStartsWhenBinaryAppears(t *testing.T) {
 	bin := filepath.Join(dir, "late-agent")
 	cfg := config.Defaults()
 	cfg.Probes.TLS = false
-	cfg.Probes.GoTLS = []string{bin}
+	gotls := []string{bin}
 	var mu sync.Mutex
 	spawnCount := 0
 	ops := &opCollector{}
@@ -435,7 +467,7 @@ func TestRunSkippedGotlsStartsWhenBinaryAppears(t *testing.T) {
 		mu.Unlock()
 		return newFakeProc(600 + n), nil
 	})
-	sup := NewSupervisor(cfg, Options{
+	sup := NewSupervisor(cfg, gotls, Options{
 		Spawner:      spawner,
 		Ops:          ops.add,
 		StatInterval: 10 * time.Millisecond,

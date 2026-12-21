@@ -21,7 +21,7 @@ func i64(v int64) *int64     { return &v }
 var allJSONKeys = []string{
 	"schema", "exchange_id", "connection_id", "stream_id", "protocol",
 	"started_at", "finished", "provider", "host", "endpoint", "method",
-	"model", "pid", "process", "stream", "has_reasoning", "status", "error",
+	"model", "pid", "process", "agent", "stream", "has_reasoning", "status", "error",
 	"request_bytes", "response_bytes", "request_sent_at",
 	"response_headers_at", "first_token_at", "last_token_at", "end_at",
 	"headers_ms", "ttft_ms", "generation_ms", "total_ms", "chunks",
@@ -64,6 +64,23 @@ func TestEncodeSchemaAndNulls(t *testing.T) {
 	}
 }
 
+func TestEncodeAgent(t *testing.T) {
+	raw, err := Encode(metrics.Record{ExchangeID: "e", Agent: "crush"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc["agent"] != "crush" {
+		t.Fatalf("agent = %v, want crush", doc["agent"])
+	}
+	if doc["schema"] != "aicapture.request.v1" {
+		t.Fatalf("schema = %v", doc["schema"])
+	}
+}
+
 func TestEncodeZeroRecordHasAllKeysAndNulls(t *testing.T) {
 	raw, err := Encode(metrics.Record{})
 	if err != nil {
@@ -86,7 +103,7 @@ func TestEncodeZeroRecordHasAllKeysAndNulls(t *testing.T) {
 			t.Fatalf("%s = %v, want null", key, got[key])
 		}
 	}
-	for _, key := range []string{"exchange_id", "connection_id", "stream_id", "protocol", "provider", "host", "endpoint", "method", "model", "process", "error", "stop_reason"} {
+	for _, key := range []string{"exchange_id", "connection_id", "stream_id", "protocol", "provider", "host", "endpoint", "method", "model", "process", "agent", "error", "stop_reason"} {
 		if got[key] != "" {
 			t.Fatalf("%s = %v, want empty string", key, got[key])
 		}

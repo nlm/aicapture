@@ -59,6 +59,7 @@ type Status struct {
 
 type Supervisor struct {
 	cfg      config.Config
+	gotls    []string
 	opts     Options
 	mu       sync.Mutex
 	opsMu    sync.Mutex
@@ -126,7 +127,7 @@ func (execSpawner) Start(ctx context.Context, bin string, args []string) (Proces
 	return &execProcess{cmd: cmd, stdout: stdout, stderr: stderr}, nil
 }
 
-func NewSupervisor(cfg config.Config, opts Options) *Supervisor {
+func NewSupervisor(cfg config.Config, gotls []string, opts Options) *Supervisor {
 	if opts.Spawner == nil {
 		opts.Spawner = execSpawner{}
 	}
@@ -150,6 +151,7 @@ func NewSupervisor(cfg config.Config, opts Options) *Supervisor {
 	}
 	return &Supervisor{
 		cfg:      cfg,
+		gotls:    gotls,
 		opts:     opts,
 		statuses: make(map[string]Status),
 	}
@@ -339,7 +341,7 @@ func waitGroupTimeout(wg *sync.WaitGroup, timeout time.Duration) {
 }
 
 func (s *Supervisor) Run(ctx context.Context, records chan<- ecapture.Record) error {
-	targets := Targets(s.cfg)
+	targets := Targets(s.cfg, s.gotls)
 	runners := make([]*runner, 0, len(targets))
 	exits := make(chan procExit, 64)
 	restarts := make(chan *runner, 64)

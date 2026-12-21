@@ -165,6 +165,14 @@ func TestEventsMetadataIncludesAllOptionalMetrics(t *testing.T) {
 	}
 }
 
+func TestEventsMetadataIncludesAgent(t *testing.T) {
+	r := metrics.Record{ExchangeID: "e", Agent: "claude", PName: "claude", Status: 200}
+	gen := Events(r)[1].Body.(GenerationBody)
+	if gen.Metadata["agent"] != "claude" {
+		t.Fatalf("metadata agent = %v, want claude", gen.Metadata["agent"])
+	}
+}
+
 func TestEventsIDsDeterministicUUIDFormat(t *testing.T) {
 	re := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	a := Events(metrics.Record{ExchangeID: "e1"})
