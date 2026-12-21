@@ -14,9 +14,10 @@ User=aicapture
 Group=aicapture
 
 # Required checks gate startup. Prefix with '-' (ExecStartPre=-...) if you want
-# doctor warnings to be non-fatal.
+# doctor warnings to be non-fatal. This example uses the default sqlite sink;
+# for sink = "json" or "langfuse", omit --db from ExecStart.
 ExecStartPre=/usr/local/bin/aicapture doctor --config /etc/aicapture/config.toml --db /var/lib/aicapture/aicapture.db
-ExecStart=/usr/local/bin/aicapture watch --config /etc/aicapture/config.toml --db /var/lib/aicapture/aicapture.db
+ExecStart=/usr/local/bin/aicapture capture --config /etc/aicapture/config.toml --db /var/lib/aicapture/aicapture.db
 
 Restart=on-failure
 RestartSec=5

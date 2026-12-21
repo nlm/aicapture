@@ -1,13 +1,15 @@
 # aicapture
 
 `aicapture` is a Linux-local, out-of-data-path observer for HTTPS inference API
-calls made by AI agents such as Crush and Claude Code. It watches decrypted TLS
+calls made by AI agents such as Crush and Claude Code. It observes decrypted TLS
 traffic with eCapture and records per-request latency, streaming, token, and
-error metrics in a local SQLite database.
+error metrics.
 
-- `aicapture watch` captures traffic and writes metrics.
-- `aicapture tui` is an interactive read-only dashboard.
-- `aicapture report` prints scriptable tables or JSON.
+- `aicapture capture` captures traffic and writes to the configured sink:
+  SQLite (default), JSONL on stdout, or Langfuse.
+- `aicapture tui` is an interactive live dashboard. By default it runs capture
+  in-memory and needs no separate `capture` process or database file.
+- `aicapture report` prints scriptable tables or JSON from SQLite.
 - `aicapture doctor` checks prerequisites and configuration.
 
 ## Purpose and non-goals
@@ -40,7 +42,7 @@ HTTP/2.
   `ecapture_bin`) with pcapng text-source support and `--text-raw` output:
   `ecapture <module> --model text --text-source pcapng --text-raw`.
   The `tls`, `gotls`, and `gnutls` modules are supported for v1.
-- Capture privileges: run `watch` as root, or grant the service
+- Capture privileges: run `capture` as root, or grant the service
   `CAP_BPF CAP_PERFMON CAP_SYS_PTRACE CAP_NET_ADMIN` (kernel 5.8+; 5.2+ for
   `--pid`/`--cgroup_path` scoping).
 - SQLite is embedded through `modernc.org/sqlite`; no SQLite package is needed.
@@ -81,7 +83,9 @@ cgroup_path = ""
 
 # SQLite database path. Empty uses the resolved default above unless --db or
 # AICAPTURE_DB is set. If this key is set and no flag/env override is given,
-# this path is used.
+# this path is used by the sqlite capture sink, report, doctor, and
+# `tui --attach`. Default `tui` runs live capture in memory and ignores this
+# path; the json and langfuse sinks also ignore it.
 db_path = ""
 
 # Delete request and ops rows older than this many days (0 disables pruning).
@@ -90,7 +94,26 @@ retention_days = 30
 # Also recognize any POST JSON request whose body has a "model" string.
 detect_any_model_json = false
 
-# Inference endpoint paths to observe.
+# Print probe/ops diagnostics to stderr (same as capture --verbose).
+verbose = false
+
+# After a gotls probe starts, reset established port-443 sockets owned by that
+# gotls binary so it reconnects and gotls can decrypt it (same as
+# --reset-connections). Requires root/CAP_NET_ADMIN and may abort in-flight
+# requests.
+reset_connections = false
+
+# Capture sink: "sqlite" (default), "langfuse", or "json".
+# sqlite stores request rows in SQLite and prints compact request lines to stdout.
+# json writes one JSON object per line to stdout and diagnostics to stderr.
+# langfuse batches trace/generation events to the Langfuse ingestion API.
+sink = "sqlite"
+
+# Inference endpoints to observe. Entries starting with "/" match a path suffix;
+# entries like "api.example.com" or "api.example.com/v1/chat/completions" match
+# a host (optionally with a path suffix). Scheme prefixes and ports are ignored.
+# Glob wildcards are supported: * matches any non-/ sequence, ? matches one
+# non-/ character (for example "*.example.com/v1/*/completions").
 endpoint_patterns = [
   "/v1/chat/completions",
   "/v1/completions",
@@ -107,18 +130,34 @@ ecapture_bin = "ecapture"
 # Unmapped hosts use the hostname itself as provider.
 [providers]
 
+# Langfuse host used when sink = "langfuse". Precedence: --langfuse-host,
+# LANGFUSE_HOST, then this value. LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY
+# are required and read only from the environment (never stored in config).
+[langfuse]
+host = ""
+
 # Probe processes managed by the supervisor.
 [probes]
 tls = true        # OpenSSL/BoringSSL probe; required
-gotls = []        # Go binaries to inspect with `ecapture gotls`, e.g. ["/usr/local/bin/crush"]
+gotls = []        # Go binaries to inspect with `ecapture gotls`, e.g. ["/usr/bin/crush"]
 gnutls = false    # GnuTLS probe; optional
 ```
 
-The `tls` probe is required; failure to start it is fatal to `watch`. Optional
+The `tls` probe is required; failure to start it is fatal to `capture`. Optional
 probes (`gotls`, `gnutls`) that are missing, unhookable, or fail to start are
 skipped with an ops event. Configured `gotls` binaries are re-checked every 10
 seconds; if the binary changes, the probe is restarted. Dead probes are retried
 with a 2 second backoff.
+
+**Go TLS (`gotls`) caveat:** `ecapture gotls` uses pcapng packet capture and
+needs the TLS handshake to decrypt a connection. Connections opened before the
+`gotls` probe starts, or long-lived keep-alive connections reused by an
+already-running Go process (for example Crush), may be missed until that process
+opens a new TLS connection (restarting the target process forces this). Pass
+`--reset-connections` to `capture` or `tui` (or set `reset_connections = true`)
+to reset matching established port-443 sockets owned by configured `gotls`
+binaries after their probe starts; this forces reconnects but aborts in-flight
+requests and requires root/`CAP_NET_ADMIN`.
 
 ## Deployment
 
@@ -153,61 +192,129 @@ because the spawned `ecapture` binary would not inherit them.
 The store creates the database directory with mode `0750` and the database file
 with mode `0640`. If a group named `aicapture` exists, the store also attempts
 to set group ownership on the directory, database, and `-wal`/`-shm` files so
-group members can read them. SQLite runs in WAL mode so `watch` can write while
-`report` and `tui` open the database read-only concurrently. With a dedicated
+group members can read them. SQLite runs in WAL mode so the `sqlite` capture
+sink can write while `report` and `tui --attach` open the database read-only
+concurrently. With a dedicated
 user, keep the database group readable (for example group `aicapture`) so
-unprivileged users can run `aicapture report` and `aicapture tui`.
+unprivileged users can run `aicapture report` and `aicapture tui --attach`.
 
 SQLite still needs a writable directory to create `-shm` while a WAL is active.
-While `watch` is running, a read-only `report`/`tui` only needs read access to
-the DB, WAL, and SHM files. When `watch` is stopped and a clean checkpoint has
-removed the WAL, `OpenReadOnly` falls back to an immutable read-only open so
-reads work from a non-writable directory. If a non-empty `-wal` exists with no
-writer and the state directory is not group-writable, `report`/`tui` exit with
-an actionable error: run them as root, make the state directory group-writable
-(for example `0770`), or keep `watch` running.
+While the `sqlite` capture sink is running, a read-only `report`/`tui` only
+needs read access to the DB, WAL, and SHM files. When `capture` is stopped and a
+clean checkpoint has removed the WAL, `OpenReadOnly` falls back to an immutable
+read-only open so reads work from a non-writable directory. If a non-empty
+`-wal` exists with no writer and the state directory is not group-writable,
+`report`/`tui` exit with an actionable error: run them as root, make the state
+directory group-writable (for example `0770`), or keep `capture` running.
 
 ## Commands
 
-### `aicapture watch`
+### `aicapture capture`
 
 ```bash
-sudo aicapture watch --config /etc/aicapture/config.toml
-aicapture watch --db /var/lib/aicapture/aicapture.db --foreground
+sudo aicapture capture --config /etc/aicapture/config.toml
+aicapture capture --db /var/lib/aicapture/aicapture.db --foreground
+sudo aicapture capture --verbose   # or -v: startup info, probe logs, ops, heartbeats
+sudo aicapture capture --reset-connections   # reset existing :443 sockets of gotls binaries
+aicapture capture --sink json --config /etc/aicapture/config.toml
+sudo aicapture capture --sink langfuse --config /etc/aicapture/config.toml --langfuse-host https://cloud.langfuse.com
 ```
 
-`watch` starts the configured probes, runs the record pipeline into SQLite, and
-prints a compact line for each completed request. It writes a heartbeat ops
-event every 10 seconds, unparsed-transport rollups every 60 seconds, sweeps idle
-connections every 30 seconds, and prunes old rows hourly. Startup checks
-`ecapture tls --help` for `--text-raw` and `--text-source`; a failed check emits a
-warning and an `ecapture_check` ops event but the supervisor is still attempted.
+Flags:
+
+- `--config PATH`: config file path.
+- `--db PATH`: SQLite database path; valid only with the `sqlite` sink (rejected
+  for `json` and `langfuse`).
+- `--sink sqlite|langfuse|json`: select the capture sink, overriding config
+  `sink`.
+- `--langfuse-host URL`: override `LANGFUSE_HOST` and `[langfuse] host` for the
+  `langfuse` sink. Precedence is flag, then environment, then config.
+- `--foreground`: run in the foreground (default true).
+- `--verbose` / `-v`: print startup summary, supervisor/pipeline ops events
+  (including eCapture probe logs), and heartbeat lines to stderr.
+- `--reset-connections`: reset existing port-443 sockets owned by configured
+  `gotls` binaries after probe startup.
+
+`capture` starts the configured probes and runs the record pipeline into the
+selected sink. With `--verbose`/`-v` (or `verbose = true` in config), startup
+summary, supervisor/pipeline ops events, and heartbeat lines go to stderr.
+Diagnostics and warnings always go to stderr so they never mix with sink output.
+It writes a heartbeat ops event every 10 seconds, unparsed-transport rollups
+every 60 seconds, sweeps idle connections every 30 seconds, and prunes old
+SQLite rows hourly. Startup checks `ecapture tls --help` for `--text-raw` and
+`--text-source`; a failed check emits a warning and an `ecapture_check` ops
+event but the supervisor is still attempted.
+
+Sinks:
+
+- `sqlite` (default): writes request metrics and ops to SQLite at `db_path` /
+  `--db` / `AICAPTURE_DB`, and prints a compact line for each completed request
+  to stdout. `aicapture report` and `aicapture tui --attach` remain SQLite-only;
+  live `aicapture tui` stays in-memory and writes no database.
+- `json`: writes one compact JSON object per line to stdout using schema
+  `aicapture.request.v1`; no SQLite database is used or created. Diagnostics go
+  to stderr. The process ignores `SIGPIPE` and treats a closed stdout pipe as a
+  clean shutdown.
+- `langfuse`: sends `trace-create` and `generation-create` ingestion events in
+  batches to `<host>/api/public/ingestion` using HTTP basic auth from
+  `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY`, with bounded retries and the
+  host from `--langfuse-host` / `LANGFUSE_HOST` / `[langfuse] host`. Its store
+  stays in memory; export failures go to stderr and ops events.
 
 ### `aicapture tui`
 
 ```bash
+aicapture tui                              # live capture, in-memory, no daemon needed
+aicapture tui --since 15m --config /etc/aicapture/config.toml
+aicapture tui --attach                     # read-only view of the configured SQLite database
 aicapture tui --db /var/lib/aicapture/aicapture.db --since 24h
 ```
 
-Read-only live dashboard polling SQLite every second. It needs no capture
-privileges. Tabs are **Live** (requests and detail pane), **Aggregate**
-(provider/model latency table), and **Ops** (probe/progress events). The status
-bar shows `watch` heartbeat age, probe status, active tab, time window, and
-filter.
+By default the TUI runs the configured probes and metric pipeline itself into an
+in-memory SQLite database, polling every second, so launching `aicapture tui`
+alone shows live agent traffic without starting `capture` or writing to disk. The
+htop-inspired header shows request/error/pending/stream/token meters, average
+latency and TPS gauges, per-process bars, an REQ/ERR/TOK activity sparkline, and
+an `EXT` external-traffic summary. Below it, the dashboard strip shows latency
+histograms (TTFT/total), top provider/model traffic, probe health, active
+requests, and recent errors; on wide terminals these sit in two columns, and on
+narrower terminals they collapse into a compact stack. These widgets are
+rendered as cell buffers with Charmbracelet's `ultraviolet`. The TUI enforces a
+minimum terminal size of **80x24** and shows a centered resize message below
+that, while still letting `q`/`F10` quit.
+Use `--attach` (or an explicit `--db`/`AICAPTURE_DB`) to open an existing
+SQLite database read-only instead. Pass `--reset-connections` in live mode to
+reset existing TLS sockets of `gotls` binaries after their probe starts. Tabs
+are **Live** (scrollable requests with latency bars and detail pane),
+**Aggregate** (provider/model latency table with error/TPS bars), **Ops**
+(colored probe/progress events), and **Audit** (external traffic flows for
+security auditing, with detail pane and filtering). The status bar shows
+capture heartbeat age, probe status, active tab, time window, and filter; the
+footer shows function-key shortcuts.
+
+The pipeline records every observed connection flow (not just recognized LLM
+exchanges) in the `external_traffic` table: process/PID, local and remote
+address, HTTP host or TLS SNI when visible, probe name, bytes out/in, request
+and error counts, and unparsed/closed flags. The **Audit** tab lists these flows
+newest first and flags errors or unparsed traffic. Scope is limited to traffic
+visible to the configured probes (TLS/gotls and the configured filter, usually
+port 443); DNS, QUIC, and plaintext traffic require additional probes/config.
 
 Keys:
 
 | Key | Action |
 | --- | --- |
-| `1` / `2` / `3`, `Tab` | Switch Live / Aggregate / Ops tabs |
+| `1` / `2` / `3` / `4`, `Tab` / `F2` | Switch Live / Aggregate / Ops / Audit tabs |
 | Up / Down, `j` / `k` | Move selection |
-| `Enter` | Toggle detail pane on Live tab |
-| `/` | Filter by provider/model/process (`Enter` applies, `Esc` cancels) |
-| `w` | Cycle window `15m -> 1h -> 24h -> 7d` |
-| `s` | Cycle aggregate sort `ttft_p95 -> total_p50 -> tps_p50 -> errors -> count` |
-| `p` | Pause/resume live refresh |
-| `r` | Reload now |
-| `q` / `Ctrl+C` | Quit |
+| `Enter` / `F8` | Toggle detail pane on Live or Audit tab |
+| `/` / `F4` | Filter by provider/model/process or flow host/remote/process (`Enter` applies, `Esc` cancels) |
+| `c` | Clear the active filter |
+| `w` / `F6` | Cycle window `15m -> 1h -> 24h -> 7d` |
+| `s` / `F3` | Cycle aggregate sort `ttft_p95 -> total_p50 -> tps_p50 -> errors -> count` |
+| `p` / `F7` | Pause/resume live refresh |
+| `r` / `F5` | Reload now |
+| `?` / `F1` | Toggle help overlay |
+| `q` / `F10` | Quit |
 
 ### `aicapture report`
 
@@ -229,13 +336,18 @@ output tokens. Missing values render as `-`. `--ops` adds recent ops rows;
 
 ```bash
 aicapture doctor --config /etc/aicapture/config.toml
+aicapture doctor --config /etc/aicapture/config.toml --langfuse-host https://cloud.langfuse.com
 ```
 
-Checks configuration validity, capabilities (root is OK), `ecapture tls --help` for
-`--text-raw`/`--text-source`, database directory availability, configured
-`gotls` binary paths, and the configured capture interface. It exits non-zero
-when a required check fails. Missing `gotls` paths are reported as optional
-failures without failing the exit status.
+`--langfuse-host` overrides the Langfuse host for the `langfuse` sink check.
+Checks configuration validity, capabilities (root is OK), `ecapture tls --help`
+for `--text-raw`/`--text-source`, configured `gotls` binary paths, and the
+configured capture interface. Per-sink checks depend on `sink`: `sqlite` checks
+`db_dir`; `langfuse` performs a required `langfuse` check of the host and
+`LANGFUSE_PUBLIC_KEY`/`LANGFUSE_SECRET_KEY` (never printing key values); `json`
+reports a required `sink` check that output goes to stdout with no storage. It
+exits non-zero when a required check fails. Missing `gotls` paths are reported
+as optional failures without failing the exit status.
 
 ### `aicapture version`
 
@@ -285,7 +397,9 @@ enough to extract model, stream flag, usage, stop reason, and error information,
 then discarded. Only requests matching configured endpoint patterns (or the
 optional any-model JSON rule) are stored. The SQLite database holds metadata,
 timings, sizes, token counts, status/error text, pid/process name, and probe ops
-events. Each request is stored once by its exchange id.
+events. Each request is stored once by its exchange id. The `json` and
+`langfuse` sinks emit only the same request metadata fields; bodies, header
+values, and API keys are never included.
 
 ## Troubleshooting
 
@@ -300,11 +414,11 @@ events. Each request is stored once by its exchange id.
   `aicapture report --ops` or the TUI Ops tab.
 - **`ecapture_check` warning / doctor eCapture failure**: verify that
   `ecapture tls --help` advertises `--text-source` and `--text-raw` and that the
-  binary is the v2-compatible build. `watch` still attempts to run if the check
-  fails, but capture will not work without these flags.
-- **Permission errors**: run `watch` as root or with the four ambient
+  binary is the v2-compatible build. `capture` still attempts to run if the
+  check fails, but capture will not work without these flags.
+- **Permission errors**: run `capture` as root or with the four ambient
   capabilities listed above; `doctor` reports missing capabilities for
   non-root users. `report` and `tui` only need read access to the database
   directory/file.
 - **TLS probe fatal on startup**: inspect stderr/probe logs and run
-  `aicapture doctor`; the default `tls` probe must start for `watch` to run.
+  `aicapture doctor`; the default `tls` probe must start for `capture` to run.

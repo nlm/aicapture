@@ -5,7 +5,7 @@ here for future iterations.
 
 ## Deferred minors
 
-- **Watch logging/output**: stream compact request lines to stderr/journald
+- **Capture logging/output**: stream compact request lines to stderr/journald
   instead of stdout, and print live ops events to stderr as they happen.
 - **TUI diagnostics**: add a chunk-arrival gap sparkline, gap minimum, aggregate
   gap/token columns, and error-rate sorting.
@@ -25,6 +25,13 @@ here for future iterations.
   remaining supervisor records without a shutdown race.
 - **HPACK settings**: honor peer `SETTINGS_HEADER_TABLE_SIZE` updates instead of
   fixing HTTP/2 HPACK decoders at 4096 bytes.
+
+## Out-of-scope futures
+
+- Multi-sink fan-out.
+- Durable Langfuse outbox.
+- `export-langfuse` backfill.
+- `traceparent` correlation.
 
 ## Follow-up checks
 
