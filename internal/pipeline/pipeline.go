@@ -7,67 +7,68 @@ import (
 
 	"aicapture/internal/ecapture"
 	"aicapture/internal/httpstream"
+	"aicapture/internal/live"
 	"aicapture/internal/metrics"
-	"aicapture/internal/store"
 )
 
 const idleTimeout = 2 * time.Minute
 
 type Options struct {
-	Metrics  metrics.Options
-	OnRecord func(metrics.Record)
-	OnOps    func(store.OpEvent)
-	Logf     func(format string, args ...any)
+	Metrics    metrics.Options
+	Attribute  func(pid int64, pname string) string
+	MetricsFor func(agent string) metrics.Options
+	OnUpdate   func(metrics.Record)
+	OnRecord   func(metrics.Record)
+	OnOps      func(live.OpEvent)
+	Logf       func(format string, args ...any)
 }
 
 type Pipeline struct {
-	st          *store.Store
-	opts        Options
-	reassembler *httpstream.Reassembler
-	extractor   *metrics.Extractor
-	flows       *flowTracker
-	unparsed    map[string]int64
+	opts          Options
+	reassembler   *httpstream.Reassembler
+	extractors    map[string]*metrics.Extractor
+	exchangeAgent map[string]string
+	unparsed      map[string]int64
 }
 
-func NewPipeline(st *store.Store, opts Options) *Pipeline {
+func NewPipeline(opts Options) *Pipeline {
 	if opts.Logf == nil {
 		opts.Logf = func(string, ...any) {}
 	}
 	if opts.OnOps == nil {
-		opts.OnOps = func(store.OpEvent) {}
+		opts.OnOps = func(live.OpEvent) {}
 	}
 	p := &Pipeline{
-		st:        st,
-		opts:      opts,
-		extractor: metrics.NewExtractor(opts.Metrics),
-		unparsed:  make(map[string]int64),
+		opts:          opts,
+		extractors:    make(map[string]*metrics.Extractor),
+		exchangeAgent: make(map[string]string),
+		unparsed:      make(map[string]int64),
 	}
-	p.flows = newFlowTracker(st, opts.Logf)
 	p.reassembler = httpstream.NewReassembler(p.handleEvent)
 	return p
 }
 
 func (p *Pipeline) HandleRecord(rec ecapture.Record) {
-	p.flows.ObserveRecord(rec)
 	p.reassembler.Feed(rec)
 }
 
 func (p *Pipeline) handleEvent(ev httpstream.Event) {
-	p.flows.ObserveEvent(ev)
 	if ev.Err != nil && errors.Is(ev.Err, httpstream.ErrUnparsed) {
 		p.unparsed[ev.Err.Error()]++
 		return
 	}
-	for _, r := range p.extractor.Handle(ev) {
-		if err := p.st.Save(r); err != nil {
-			p.opts.Logf("store save error: %v", err)
-			p.opts.OnOps(store.OpEvent{
-				Time:    time.Now(),
-				Level:   "error",
-				Probe:   "pipeline",
-				Code:    "store_save",
-				Message: err.Error(),
-			})
+	agent, ok := p.exchangeAgent[ev.ExchangeID]
+	if !ok {
+		if p.opts.Attribute != nil {
+			agent = p.opts.Attribute(ev.PID, ev.PName)
+		}
+		p.exchangeAgent[ev.ExchangeID] = agent
+	}
+	extractor := p.extractorFor(agent)
+	for _, r := range extractor.Handle(ev) {
+		r.Agent = agent
+		if p.opts.OnUpdate != nil {
+			p.opts.OnUpdate(r)
 		}
 		if r.Finished && p.opts.OnRecord != nil {
 			p.opts.OnRecord(r)
@@ -75,9 +76,28 @@ func (p *Pipeline) handleEvent(ev httpstream.Event) {
 	}
 }
 
+func (p *Pipeline) extractorFor(agent string) *metrics.Extractor {
+	if x := p.extractors[agent]; x != nil {
+		return x
+	}
+	opt := p.opts.Metrics
+	if p.opts.MetricsFor != nil {
+		got := p.opts.MetricsFor(agent)
+		if agent != "" || !zeroOptions(got) {
+			opt = got
+		}
+	}
+	x := metrics.NewExtractor(opt)
+	p.extractors[agent] = x
+	return x
+}
+
+func zeroOptions(opt metrics.Options) bool {
+	return len(opt.Providers) == 0 && len(opt.EndpointPatterns) == 0 && !opt.DetectAnyModelJSON
+}
+
 func (p *Pipeline) Sweep(now time.Time) {
 	p.reassembler.Sweep(now, idleTimeout)
-	p.flows.Flush(now)
 }
 
 func (p *Pipeline) FlushOps(now time.Time) {
@@ -90,7 +110,7 @@ func (p *Pipeline) FlushOps(now time.Time) {
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		p.opts.OnOps(store.OpEvent{
+		p.opts.OnOps(live.OpEvent{
 			Time:    now,
 			Level:   "warn",
 			Probe:   "pipeline",
@@ -104,5 +124,4 @@ func (p *Pipeline) FlushOps(now time.Time) {
 
 func (p *Pipeline) Close() {
 	p.reassembler.Close()
-	p.flows.Flush(time.Now())
 }

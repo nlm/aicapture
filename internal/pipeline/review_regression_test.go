@@ -5,12 +5,14 @@ import (
 	"testing"
 	"time"
 
-	"aicapture/internal/store"
+	"aicapture/internal/metrics"
 )
 
 func TestPipelineResponseBeforeRequestHeadersComplete(t *testing.T) {
-	st := newTestStore(t)
-	p := NewPipeline(st, pipelineOptions())
+	var updates []metrics.Record
+	opts := pipelineOptions()
+	opts.OnUpdate = func(r metrics.Record) { updates = append(updates, r) }
+	p := NewPipeline(opts)
 	t0 := time.Date(2026, 12, 20, 15, 0, 0, 0, time.UTC)
 	reqBody := `{"model":"gpt-4o-mini","stream":true}`
 	req := "POST /v1/chat/completions HTTP/1.1\r\nHost: api.openai.com\r\nContent-Type: application/json\r\nContent-Length: " + itoa(len(reqBody)) + "\r\n\r\n" + reqBody
@@ -24,15 +26,15 @@ func TestPipelineResponseBeforeRequestHeadersComplete(t *testing.T) {
 		rawRecord(t0.Add(200*time.Millisecond), "c1", "request", uint64(split), []byte(req[split:]))
 	feedStream(t, p, stream)
 	p.Close()
-	rows, err := st.ListRequests(store.Query{})
-	if err != nil {
-		t.Fatal(err)
+	if len(updates) == 0 {
+		t.Fatalf("no records emitted")
 	}
-	if len(rows) != 1 || !rows[0].Finished || rows[0].Status != 200 || rows[0].Chunks == nil {
-		t.Fatalf("cross-direction response lost: %+v", rows)
+	last := updates[len(updates)-1]
+	if !last.Finished || last.Status != 200 || last.Chunks == nil {
+		t.Fatalf("cross-direction response lost: %+v", updates)
 	}
-	if rows[0].Error != "" || strings.Contains(rows[0].Error, "incomplete") {
-		t.Fatalf("unexpected error: %+v", rows[0])
+	if last.Error != "" || strings.Contains(last.Error, "incomplete") {
+		t.Fatalf("unexpected error: %+v", last)
 	}
 }
 

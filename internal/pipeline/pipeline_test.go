@@ -4,33 +4,31 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"aicapture/internal/ecapture"
+	"aicapture/internal/live"
 	"aicapture/internal/metrics"
-	"aicapture/internal/store"
 )
 
 func rawRecord(at time.Time, conn, dir string, offset uint64, payload []byte) string {
-	return fmt.Sprintf("[log_type=event capture_format=text module=tls] [%s] http/1.1 %s 10.0.0.2:55555 -> 1.2.3.4:443 pid=42 pname=\"crush\" connection=%q kind=stream_chunk offset=%d length=%d encoding=hex metadata={}\n%s\n\n",
-		at.UTC().Format(time.RFC3339Nano), dir, conn, offset, len(payload), hex.EncodeToString(payload))
+	return rawRecordProc(at, conn, dir, offset, payload, 42, "crush")
+}
+
+func rawRecordProc(at time.Time, conn, dir string, offset uint64, payload []byte, pid int64, pname string) string {
+	return fmt.Sprintf("[log_type=event capture_format=text module=tls] [%s] http/1.1 %s 10.0.0.2:55555 -> 1.2.3.4:443 pid=%d pname=%q connection=%q kind=stream_chunk offset=%d length=%d encoding=hex metadata={}\n%s\n\n",
+		at.UTC().Format(time.RFC3339Nano), dir, pid, pname, conn, offset, len(payload), hex.EncodeToString(payload))
+}
+
+func streamEndRecord(at time.Time, conn string, pid int64, pname string) string {
+	return fmt.Sprintf("[log_type=event capture_format=text module=tls] [%s] http/1.1 response 1.2.3.4:443 -> 10.0.0.2:55555 pid=%d pname=%q connection=%q kind=stream_end offset=0 end=true length=0 encoding=hex metadata={}\n\n",
+		at.UTC().Format(time.RFC3339Nano), pid, pname, conn)
 }
 
 func httpChunk(s string) string {
 	return fmt.Sprintf("%x\r\n%s\r\n", len(s), s)
-}
-
-func newTestStore(t *testing.T) *store.Store {
-	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "pipeline.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-	return st
 }
 
 func feedStream(t *testing.T, p *Pipeline, stream string) {
@@ -48,6 +46,22 @@ func feedStream(t *testing.T, p *Pipeline, stream string) {
 	}
 }
 
+func feedExchange(t *testing.T, p *Pipeline, host, path string, pid int64, pname string) {
+	t.Helper()
+	t0 := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	reqBody := `{"model":"claude-sonnet-4","stream":false}`
+	reqHead := fmt.Sprintf("POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", path, host, len(reqBody))
+	respBody := `{"id":"x","choices":[{"message":{"content":"hello"}}],"usage":{"prompt_tokens":4,"completion_tokens":2}}`
+	respHead := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", len(respBody))
+	conn := "ex1"
+	stream := rawRecordProc(t0, conn, "request", 0, []byte(reqHead), pid, pname) +
+		rawRecordProc(t0.Add(time.Millisecond), conn, "request", uint64(len(reqHead)), []byte(reqBody), pid, pname) +
+		rawRecordProc(t0.Add(2*time.Millisecond), conn, "response", 0, []byte(respHead), pid, pname) +
+		rawRecordProc(t0.Add(3*time.Millisecond), conn, "response", uint64(len(respHead)), []byte(respBody), pid, pname) +
+		streamEndRecord(t0.Add(4*time.Millisecond), conn, pid, pname)
+	feedStream(t, p, stream)
+}
+
 func pipelineOptions() Options {
 	return Options{Metrics: metrics.Options{
 		EndpointPatterns: []string{"/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages"},
@@ -55,11 +69,12 @@ func pipelineOptions() Options {
 }
 
 func TestPipelineOpenAIStreamEndToEnd(t *testing.T) {
-	st := newTestStore(t)
+	var updates []metrics.Record
 	var onRecords []metrics.Record
 	opts := pipelineOptions()
+	opts.OnUpdate = func(r metrics.Record) { updates = append(updates, r) }
 	opts.OnRecord = func(r metrics.Record) { onRecords = append(onRecords, r) }
-	p := NewPipeline(st, opts)
+	p := NewPipeline(opts)
 	t0 := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
 	reqBody := `{"model":"gpt-4o-mini","stream":true}`
 	req := fmt.Sprintf("POST /v1/chat/completions HTTP/1.1\r\nHost: api.openai.com\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(reqBody), reqBody)
@@ -87,16 +102,12 @@ func TestPipelineOpenAIStreamEndToEnd(t *testing.T) {
 	if len(onRecords) != 1 || !onRecords[0].Finished {
 		t.Fatalf("OnRecord calls = %+v", onRecords)
 	}
-	rows, err := st.ListRequests(store.Query{})
-	if err != nil {
-		t.Fatal(err)
+	if len(updates) < 2 {
+		t.Fatalf("OnUpdate calls = %+v, want pending and finished", updates)
 	}
-	if len(rows) != 1 {
-		t.Fatalf("rows = %+v", rows)
-	}
-	r := rows[0]
+	r := onRecords[0]
 	if r.Model != "gpt-4o-mini" || !r.Stream || !r.Finished || r.TTFTMS == nil {
-		t.Fatalf("row: %+v", r)
+		t.Fatalf("record: %+v", r)
 	}
 	if r.OutputTokens == nil && r.OutputTokensEstimated == nil {
 		t.Fatalf("expected token count: %+v", r)
@@ -104,11 +115,12 @@ func TestPipelineOpenAIStreamEndToEnd(t *testing.T) {
 }
 
 func TestPipelineNonStreaming(t *testing.T) {
-	st := newTestStore(t)
+	var updates []metrics.Record
 	var onRecords []metrics.Record
 	opts := pipelineOptions()
+	opts.OnUpdate = func(r metrics.Record) { updates = append(updates, r) }
 	opts.OnRecord = func(r metrics.Record) { onRecords = append(onRecords, r) }
-	p := NewPipeline(st, opts)
+	p := NewPipeline(opts)
 	t0 := time.Date(2026, 12, 19, 11, 0, 0, 0, time.UTC)
 	reqBody := `{"model":"gpt-4o-mini","stream":false}`
 	req := fmt.Sprintf("POST /v1/chat/completions HTTP/1.1\r\nHost: api.openai.com\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(reqBody), reqBody)
@@ -122,16 +134,12 @@ func TestPipelineNonStreaming(t *testing.T) {
 	if len(onRecords) != 1 || !onRecords[0].Finished {
 		t.Fatalf("OnRecord calls = %+v", onRecords)
 	}
-	rows, err := st.ListRequests(store.Query{})
-	if err != nil {
-		t.Fatal(err)
+	if len(updates) < 2 {
+		t.Fatalf("OnUpdate calls = %+v, want pending and finished", updates)
 	}
-	if len(rows) != 1 {
-		t.Fatalf("rows = %+v", rows)
-	}
-	r := rows[0]
+	r := onRecords[0]
 	if r.Stream || r.TTFTMS != nil {
-		t.Fatalf("non-stream row: %+v", r)
+		t.Fatalf("non-stream record: %+v", r)
 	}
 	if r.InputTokens == nil || *r.InputTokens != 4 || r.OutputTokens == nil || *r.OutputTokens != 2 {
 		t.Fatalf("tokens: %+v", r)
@@ -139,8 +147,10 @@ func TestPipelineNonStreaming(t *testing.T) {
 }
 
 func TestPipelineSweepFinalizesIncomplete(t *testing.T) {
-	st := newTestStore(t)
-	p := NewPipeline(st, pipelineOptions())
+	var updates []metrics.Record
+	opts := pipelineOptions()
+	opts.OnUpdate = func(r metrics.Record) { updates = append(updates, r) }
+	p := NewPipeline(opts)
 	t0 := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
 	reqBody := `{"model":"gpt-4o-mini","stream":true}`
 	req := fmt.Sprintf("POST /v1/chat/completions HTTP/1.1\r\nHost: api.openai.com\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(reqBody), reqBody)
@@ -149,21 +159,22 @@ func TestPipelineSweepFinalizesIncomplete(t *testing.T) {
 		rawRecord(t0.Add(time.Millisecond), "c1", "response", 0, []byte(respHead))
 	feedStream(t, p, stream)
 	p.Sweep(t0.Add(3 * time.Minute))
-	rows, err := st.ListRequests(store.Query{})
-	if err != nil {
-		t.Fatal(err)
+	if len(updates) < 2 {
+		t.Fatalf("updates after sweep: %+v", updates)
 	}
-	if len(rows) != 1 || !rows[0].Finished || !strings.Contains(rows[0].Error, "incomplete") {
-		t.Fatalf("rows after sweep: %+v", rows)
+	last := updates[len(updates)-1]
+	if !last.Finished || !strings.Contains(last.Error, "incomplete") {
+		t.Fatalf("records after sweep: %+v", updates)
 	}
 }
 
 func TestPipelineUnparsedCounterRollup(t *testing.T) {
-	st := newTestStore(t)
-	var ops []store.OpEvent
+	var updates []metrics.Record
+	var ops []live.OpEvent
 	opts := pipelineOptions()
-	opts.OnOps = func(ev store.OpEvent) { ops = append(ops, ev) }
-	p := NewPipeline(st, opts)
+	opts.OnUpdate = func(r metrics.Record) { updates = append(updates, r) }
+	opts.OnOps = func(ev live.OpEvent) { ops = append(ops, ev) }
+	p := NewPipeline(opts)
 	t0 := time.Date(2026, 12, 19, 13, 0, 0, 0, time.UTC)
 	stream := rawRecord(t0, "u1", "request", 0, []byte{0x00, 0x01, 0x02, 0x03})
 	feedStream(t, p, stream)
@@ -175,58 +186,90 @@ func TestPipelineUnparsedCounterRollup(t *testing.T) {
 	if len(ops) != 1 {
 		t.Fatalf("second flush emitted: %+v", ops)
 	}
-	rows, err := st.ListRequests(store.Query{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 0 {
-		t.Fatalf("unparsed must not store rows: %+v", rows)
+	if len(updates) != 0 {
+		t.Fatalf("unparsed must not emit records: %+v", updates)
 	}
 }
 
 func TestPipelinePendingVisible(t *testing.T) {
-	st := newTestStore(t)
-	p := NewPipeline(st, pipelineOptions())
+	var updates []metrics.Record
+	opts := pipelineOptions()
+	opts.OnUpdate = func(r metrics.Record) { updates = append(updates, r) }
+	p := NewPipeline(opts)
 	t0 := time.Date(2026, 12, 19, 14, 0, 0, 0, time.UTC)
 	reqBody := `{"model":"gpt-4o-mini","stream":true}`
 	req := fmt.Sprintf("POST /v1/chat/completions HTTP/1.1\r\nHost: api.openai.com\r\nContent-Length: %d\r\n\r\n%s", len(reqBody), reqBody)
 	feedStream(t, p, rawRecord(t0, "c1", "request", 0, []byte(req)))
-	rows, err := st.ListRequests(store.Query{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 1 || rows[0].Finished || rows[0].Model != "gpt-4o-mini" || !rows[0].Stream {
-		t.Fatalf("pending rows: %+v", rows)
+	if len(updates) != 1 || updates[0].Finished || updates[0].Model != "gpt-4o-mini" || !updates[0].Stream {
+		t.Fatalf("pending updates: %+v", updates)
 	}
 }
 
-func TestPipelineStoreSaveFailureReported(t *testing.T) {
-	st := newTestStore(t)
-	if err := st.Close(); err != nil {
-		t.Fatal(err)
-	}
-	var ops []store.OpEvent
-	var logged []string
-	var records int
-	opts := pipelineOptions()
-	opts.OnOps = func(ev store.OpEvent) { ops = append(ops, ev) }
-	opts.Logf = func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) }
-	opts.OnRecord = func(metrics.Record) { records++ }
-	p := NewPipeline(st, opts)
+func TestPipelineNilCallbacksAreSafe(t *testing.T) {
+	p := NewPipeline(pipelineOptions())
 	t0 := time.Date(2026, 12, 20, 16, 0, 0, 0, time.UTC)
-	body := `{"model":"gpt-4o","stream":false}`
-	req := fmt.Sprintf("POST /v1/chat/completions HTTP/1.1\r\nHost: api.openai.com\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+	reqBody := `{"model":"gpt-4o","stream":false}`
+	req := fmt.Sprintf("POST /v1/chat/completions HTTP/1.1\r\nHost: api.openai.com\r\nContent-Length: %d\r\n\r\n%s", len(reqBody), reqBody)
 	resp := `{"usage":{"prompt_tokens":1,"completion_tokens":2}}`
-	stream := rawRecord(t0, "closed1", "request", 0, []byte(req)) +
-		rawRecord(t0.Add(time.Millisecond), "closed1", "response", 0, []byte("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "+fmt.Sprint(len(resp))+"\r\n\r\n"+resp))
+	stream := rawRecord(t0, "c1", "request", 0, []byte(req)) +
+		rawRecord(t0.Add(time.Millisecond), "c1", "response", 0, []byte("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "+fmt.Sprint(len(resp))+"\r\n\r\n"+resp))
 	feedStream(t, p, stream)
-	if len(ops) == 0 || ops[0].Code != "store_save" || ops[0].Level != "error" {
-		t.Fatalf("store failure ops = %+v", ops)
+	p.Close()
+}
+
+func TestPipelineRoutesAgentOptionsAndCachesAttribution(t *testing.T) {
+	var updates, finished []metrics.Record
+	opts := Options{
+		Metrics: metrics.Options{EndpointPatterns: []string{"/v1/messages"}},
+		Attribute: func(pid int64, pname string) string {
+			if pname == "claude" {
+				return "claude"
+			}
+			return ""
+		},
+		MetricsFor: func(agent string) metrics.Options {
+			if agent == "claude" {
+				return metrics.Options{EndpointPatterns: []string{"/custom/chat"}, Providers: map[string]string{"api.anthropic.com": "anthropic"}}
+			}
+			return metrics.Options{EndpointPatterns: []string{"/v1/messages"}}
+		},
+		OnUpdate: func(r metrics.Record) { updates = append(updates, r) },
+		OnRecord: func(r metrics.Record) { finished = append(finished, r) },
 	}
-	if len(logged) == 0 || !strings.Contains(logged[0], "store save error") {
-		t.Fatalf("store failure logs = %v", logged)
+	p := NewPipeline(opts)
+	feedExchange(t, p, "api.anthropic.com", "/custom/chat", 42, "claude")
+	if len(finished) != 1 || finished[0].Agent != "claude" {
+		t.Fatalf("finished = %+v", finished)
 	}
-	if records != 1 {
-		t.Fatalf("OnRecord calls = %d, want 1 despite save failure", records)
+	if len(updates) < 2 {
+		t.Fatalf("expected pending and finished updates, got %d", len(updates))
+	}
+}
+
+func TestPipelineCachesAgentAcrossEvents(t *testing.T) {
+	calls := 0
+	opts := Options{
+		Metrics:   metrics.Options{EndpointPatterns: []string{"/v1/messages"}},
+		Attribute: func(pid int64, pname string) string { calls++; return "claude" },
+		OnRecord:  func(r metrics.Record) {},
+	}
+	p := NewPipeline(opts)
+	feedExchange(t, p, "api.anthropic.com", "/v1/messages", 42, "claude")
+	if calls != 1 {
+		t.Fatalf("Attribute calls = %d, want cached once per exchange", calls)
+	}
+}
+
+func TestPipelineEmptyAgentFallsBackToBaseMetrics(t *testing.T) {
+	var finished []metrics.Record
+	opts := Options{
+		Metrics:    metrics.Options{EndpointPatterns: []string{"/v1/messages"}},
+		MetricsFor: func(agent string) metrics.Options { return metrics.Options{} },
+		OnRecord:   func(r metrics.Record) { finished = append(finished, r) },
+	}
+	p := NewPipeline(opts)
+	feedExchange(t, p, "api.anthropic.com", "/v1/messages", 42, "claude")
+	if len(finished) != 1 || finished[0].Agent != "" {
+		t.Fatalf("finished = %+v", finished)
 	}
 }
