@@ -65,14 +65,21 @@ func (p *Pipeline) handleEvent(ev httpstream.Event) {
 		p.exchangeAgent[ev.ExchangeID] = agent
 	}
 	extractor := p.extractorFor(agent)
+	finished := false
 	for _, r := range extractor.Handle(ev) {
 		r.Agent = agent
 		if p.opts.OnUpdate != nil {
 			p.opts.OnUpdate(r)
 		}
-		if r.Finished && p.opts.OnRecord != nil {
-			p.opts.OnRecord(r)
+		if r.Finished {
+			finished = true
+			if p.opts.OnRecord != nil {
+				p.opts.OnRecord(r)
+			}
 		}
+	}
+	if finished || ev.Kind == httpstream.EventError || !extractor.Tracks(ev.ExchangeID) {
+		delete(p.exchangeAgent, ev.ExchangeID)
 	}
 }
 

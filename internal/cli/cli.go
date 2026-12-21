@@ -74,7 +74,7 @@ func (m *multiFlag) String() string {
 func resolveConfig(flagConfig string) (config.Config, error) {
 	isRoot := os.Geteuid() == 0
 	paths := config.ResolvePaths(flagConfig, os.Getenv, isRoot)
-	cfg, err := config.Load(paths.Config)
+	cfg, err := config.LoadCore(paths.Config)
 	if err != nil {
 		return config.Config{}, err
 	}
@@ -165,6 +165,21 @@ func runDoctorCmd(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func prepareTUI(configPath string, selected []string) (config.Config, *profiles.Set, *profiles.Matcher, error) {
+	cfg, err := resolveConfig(configPath)
+	if err != nil {
+		return config.Config{}, nil, nil, err
+	}
+	if err := cfg.ValidateCore(); err != nil {
+		return config.Config{}, nil, nil, err
+	}
+	set, err := profiles.Resolve(cfg, selected, profiles.DefaultLookup)
+	if err != nil {
+		return config.Config{}, nil, nil, err
+	}
+	return cfg, set, profiles.NewMatcher(set, procFS{}), nil
+}
+
 func runTUICmd(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("tui", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -181,7 +196,7 @@ func runTUICmd(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "aicapture tui: %v\n", err)
 		return 2
 	}
-	cfg, err := resolveConfig(*configPath)
+	cfg, set, matcher, err := prepareTUI(*configPath, profileFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "aicapture tui: %v\n", err)
 		return 1
@@ -189,16 +204,6 @@ func runTUICmd(args []string, stdout, stderr io.Writer) int {
 	if *resetConnections {
 		cfg.ResetConnections = true
 	}
-	if err := cfg.Validate(); err != nil {
-		fmt.Fprintf(stderr, "aicapture tui: %v\n", err)
-		return 1
-	}
-	set, err := profiles.Resolve(cfg, profileFlag, profiles.DefaultLookup)
-	if err != nil {
-		fmt.Fprintf(stderr, "aicapture tui: %v\n", err)
-		return 1
-	}
-	matcher := profiles.NewMatcher(set, procFS{})
 	liveStore := live.New(live.Options{MaxAge: 24 * time.Hour})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})

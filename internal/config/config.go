@@ -159,7 +159,22 @@ func Defaults() Config {
 	}
 }
 
+// Load reads and validates a config file, including the sink setting.
 func Load(path string) (Config, error) {
+	cfg, err := LoadCore(path)
+	if err != nil {
+		return Config{}, err
+	}
+	if err := cfg.ValidateSink(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// LoadCore reads a config file and validates core fields and profiles, but
+// leaves sink validation to callers so commands can handle sink overrides or
+// ignore the sink entirely.
+func LoadCore(path string) (Config, error) {
 	cfg := Defaults()
 	if _, err := toml.DecodeFile(path, &cfg); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -169,7 +184,7 @@ func Load(path string) (Config, error) {
 		return Config{}, fmt.Errorf("load config %s: %w", path, err)
 	}
 	cfg.ApplyDefaults()
-	if err := cfg.Validate(); err != nil {
+	if err := cfg.ValidateCore(); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
@@ -189,11 +204,15 @@ func (c *Config) ApplyDefaults() {
 }
 
 func (c Config) Validate() error {
+	if err := c.ValidateCore(); err != nil {
+		return err
+	}
+	return c.ValidateSink()
+}
+
+func (c Config) ValidateCore() error {
 	if strings.TrimSpace(c.EcapBin) == "" {
 		return fmt.Errorf("ecapture_bin must not be empty")
-	}
-	if c.Sink != SinkJSON && c.Sink != SinkLangfuse {
-		return fmt.Errorf("invalid sink %q: must be json or langfuse", c.Sink)
 	}
 	names := make([]string, 0, len(c.Profiles))
 	for name := range c.Profiles {
@@ -205,6 +224,13 @@ func (c Config) Validate() error {
 		if len(p.Executables) == 0 && p.Cgroup == "" {
 			return fmt.Errorf("profile %q must define executables or cgroup", name)
 		}
+	}
+	return nil
+}
+
+func (c Config) ValidateSink() error {
+	if c.Sink != SinkJSON && c.Sink != SinkLangfuse {
+		return fmt.Errorf("invalid sink %q: must be json or langfuse", c.Sink)
 	}
 	return nil
 }

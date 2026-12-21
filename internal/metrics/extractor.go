@@ -110,6 +110,12 @@ func (x *Extractor) getState(exchangeID string) *exchangeState {
 	return x.states[exchangeID]
 }
 
+// Tracks reports whether the extractor still holds state for an exchange.
+// State is dropped once an exchange is finalized or ignored.
+func (x *Extractor) Tracks(exchangeID string) bool {
+	return x.states[exchangeID] != nil
+}
+
 func (x *Extractor) ensureState(ev httpstream.Event) *exchangeState {
 	if st := x.states[ev.ExchangeID]; st != nil {
 		return st

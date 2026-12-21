@@ -273,3 +273,118 @@ func TestPipelineEmptyAgentFallsBackToBaseMetrics(t *testing.T) {
 		t.Fatalf("finished = %+v", finished)
 	}
 }
+
+func feedExchangeProcs(t *testing.T, p *Pipeline, host, path string, firstPID int64, firstPName string, laterPID int64, laterPName string) {
+	t.Helper()
+	t0 := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	reqBody := `{"model":"claude-sonnet-4","stream":false}`
+	reqHead := fmt.Sprintf("POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", path, host, len(reqBody))
+	respBody := `{"id":"x","choices":[{"message":{"content":"hello"}}],"usage":{"prompt_tokens":4,"completion_tokens":2}}`
+	respHead := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", len(respBody))
+	conn := "ex1"
+	stream := rawRecordProc(t0, conn, "request", 0, []byte(reqHead), firstPID, firstPName) +
+		rawRecordProc(t0.Add(time.Millisecond), conn, "request", uint64(len(reqHead)), []byte(reqBody), laterPID, laterPName) +
+		rawRecordProc(t0.Add(2*time.Millisecond), conn, "response", 0, []byte(respHead), laterPID, laterPName) +
+		rawRecordProc(t0.Add(3*time.Millisecond), conn, "response", uint64(len(respHead)), []byte(respBody), laterPID, laterPName) +
+		streamEndRecord(t0.Add(4*time.Millisecond), conn, laterPID, laterPName)
+	feedStream(t, p, stream)
+}
+
+func TestPipelineReleasesExchangeAgentCache(t *testing.T) {
+	var finished []metrics.Record
+	opts := Options{
+		Metrics:   metrics.Options{EndpointPatterns: []string{"/v1/chat/completions", "/v1/messages"}},
+		Attribute: func(int64, string) string { return "claude" },
+		OnRecord:  func(r metrics.Record) { finished = append(finished, r) },
+	}
+	p := NewPipeline(opts)
+	feedExchange(t, p, "api.openai.com", "/v1/chat/completions", 42, "claude")
+	if len(finished) != 1 || !finished[0].Finished {
+		t.Fatalf("finished = %+v", finished)
+	}
+	if len(p.exchangeAgent) != 0 {
+		t.Fatalf("agent cache leaked after completed exchange: %+v", p.exchangeAgent)
+	}
+
+	var swept []metrics.Record
+	sweepOpts := opts
+	sweepOpts.OnRecord = func(r metrics.Record) { swept = append(swept, r) }
+	ps := NewPipeline(sweepOpts)
+	t0 := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	reqBody := `{"model":"gpt-4o-mini","stream":true}`
+	req := fmt.Sprintf("POST /v1/chat/completions HTTP/1.1\r\nHost: api.openai.com\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(reqBody), reqBody)
+	respHead := "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+	feedStream(t, ps, rawRecord(t0, "s1", "request", 0, []byte(req))+rawRecord(t0.Add(time.Millisecond), "s1", "response", 0, []byte(respHead)))
+	if len(ps.exchangeAgent) != 1 {
+		t.Fatalf("active exchange not cached: %+v", ps.exchangeAgent)
+	}
+	ps.Sweep(t0.Add(3 * time.Minute))
+	if len(swept) != 1 || !strings.Contains(swept[0].Error, "incomplete") {
+		t.Fatalf("swept records = %+v", swept)
+	}
+	if len(ps.exchangeAgent) != 0 {
+		t.Fatalf("agent cache leaked after swept exchange: %+v", ps.exchangeAgent)
+	}
+
+	pi := NewPipeline(opts)
+	ignoredReq := fmt.Sprintf("POST /v1/not-observed HTTP/1.1\r\nHost: api.openai.com\r\nContent-Length: 2\r\n\r\n{}")
+	feedStream(t, pi, rawRecord(t0, "i1", "request", 0, []byte(ignoredReq)))
+	if len(pi.exchangeAgent) != 0 {
+		t.Fatalf("agent cache leaked after ignored exchange: %+v", pi.exchangeAgent)
+	}
+}
+
+func TestPipelineRetainsCachedAgentWhenLaterEventsHaveNoPID(t *testing.T) {
+	attrCalls := 0
+	var finished []metrics.Record
+	opts := Options{
+		Metrics: metrics.Options{EndpointPatterns: []string{"/v1/messages"}},
+		Attribute: func(pid int64, pname string) string {
+			attrCalls++
+			if pid == 42 && pname == "claude" {
+				return "claude"
+			}
+			return "other"
+		},
+		OnRecord: func(r metrics.Record) { finished = append(finished, r) },
+	}
+	p := NewPipeline(opts)
+	feedExchangeProcs(t, p, "api.anthropic.com", "/v1/messages", 42, "claude", 0, "")
+	if len(finished) != 1 || !finished[0].Finished {
+		t.Fatalf("finished = %+v", finished)
+	}
+	if finished[0].Agent != "claude" {
+		t.Fatalf("agent = %q, want original cached claude", finished[0].Agent)
+	}
+	if attrCalls != 1 {
+		t.Fatalf("Attribute calls = %d, want 1", attrCalls)
+	}
+	if len(p.exchangeAgent) != 0 {
+		t.Fatalf("agent cache leaked after exchange: %+v", p.exchangeAgent)
+	}
+}
+
+func TestPipelineUnattributedZeroPIDExchange(t *testing.T) {
+	var finished []metrics.Record
+	opts := Options{
+		Metrics: metrics.Options{EndpointPatterns: []string{"/v1/messages"}},
+		Attribute: func(pid int64, pname string) string {
+			if pid == 0 || pname == "" {
+				return ""
+			}
+			return "claude"
+		},
+		OnRecord: func(r metrics.Record) { finished = append(finished, r) },
+	}
+	p := NewPipeline(opts)
+	feedExchangeProcs(t, p, "api.anthropic.com", "/v1/messages", 0, "", 0, "")
+	if len(finished) != 1 || !finished[0].Finished {
+		t.Fatalf("finished = %+v", finished)
+	}
+	if finished[0].Agent != "" {
+		t.Fatalf("agent = %q, want empty", finished[0].Agent)
+	}
+	if len(p.exchangeAgent) != 0 {
+		t.Fatalf("agent cache leaked after exchange: %+v", p.exchangeAgent)
+	}
+}

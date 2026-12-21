@@ -97,7 +97,8 @@ detect_any_model_json = false
 # Capture sink: "json" (default) or "langfuse".
 # json writes one JSON object per line to stdout and diagnostics to stderr.
 # langfuse batches trace/generation events to the Langfuse ingestion API.
-# tui never writes to a sink and ignores this setting.
+# Sink validation applies to capture and doctor. tui never writes to a sink and
+# ignores this setting, including invalid or legacy values.
 sink = "json"
 
 # Inference endpoints to observe. Entries starting with "/" match a path suffix;
@@ -168,12 +169,14 @@ executables = ["gemini"]
 # providers = {}          # host label overrides merged over global
 ```
 
-The `tls` probe is required; failure to start it is fatal to `capture` and
-`tui`. Optional probes (`gnutls`, `gotls`) that are missing, unhookable, or
-fail to start are skipped with an ops event. Go TLS binaries come from enabled
-profiles: `gotls` entries are resolved on `PATH`, as absolute paths, or as
-globs; when a profile's `gotls` list is omitted or empty, executables matched
-by that profile that are detected as Go binaries (via `debug/buildinfo`) are
+The `tls` probe is required; failure to start it is fatal to `capture`. In
+`tui`, a capture startup failure appears as a `capture_error` ops event while
+the TUI stays open. Optional probes (`gnutls`, `gotls`) that are missing,
+unhookable, or fail to start are skipped with an ops event. Go TLS binaries
+come from enabled profiles: `gotls` entries are resolved on `PATH`, as
+absolute paths, or as globs; when a profile's `gotls` list is omitted or
+empty, executables matched by that profile that are detected as Go binaries
+(via `debug/buildinfo`) are
 added automatically. Configured `gotls` binaries are re-checked every 10
 seconds; if the binary changes, the probe is restarted. Dead probes are retried
 with a 2 second backoff.
@@ -211,7 +214,7 @@ Inference capture records all recognized requests because eCapture probes are
 host-wide. Each record's `agent` is the name of the matching enabled profile,
 or an empty string when no enabled profile matches (unattributed). Disabling a
 profile limits attribution and its `gotls` probes; traffic from disabled or
-unknown processes is still captured and labeled unattributed.
+unknown processes is still captured with an empty `agent` (`""`).
 
 **Go TLS (`gotls`) caveat:** `ecapture gotls` uses pcapng packet capture and
 needs the TLS handshake to decrypt a connection. Connections opened before the
@@ -279,7 +282,8 @@ Flags:
 - `--config PATH`: config file path.
 - `--profile NAME`: enable only the named profile(s) for this run; repeatable or
   comma-separated. Unknown names exit non-zero.
-- `--sink json|langfuse`: select the capture sink, overriding config `sink`.
+- `--sink json|langfuse`: select the capture sink, overriding config `sink`
+  (including when the configured sink is invalid or legacy).
 - `--langfuse-host URL`: override `LANGFUSE_HOST` and `[langfuse] host` for the
   `langfuse` sink. Precedence is flag, then environment, then config.
 - `--foreground`: run in the foreground (default true).
@@ -310,7 +314,7 @@ Sinks:
   `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY`, with bounded retries and the
   host from `--langfuse-host` / `LANGFUSE_HOST` / `[langfuse] host`. The agent
   name is included in trace metadata (`agent`) and generation metadata. Its
-  state stays in memory; export failures go to stderr and ops events.
+  state stays in memory; export failures are written to stderr.
 
 ### `aicapture tui`
 
@@ -323,8 +327,10 @@ sudo aicapture tui --profile crush --since 1h
 `tui` is always live and in-memory. It runs the configured probes and metric
 pipeline itself, polling every second, so launching `aicapture tui` alone shows
 live agent traffic without starting `capture`, using a sink, or persisting
-anything. The initial time window is `15m` by default; `--since` accepts a Go
-duration or a day suffix (`d`), and `w`/`F6` cycles `15m` -> `1h` -> `24h`.
+anything. `tui` ignores config `sink` entirely, including invalid or legacy
+values; sink validation applies to `capture` and `doctor`. The initial time
+window is `15m` by default; `--since` accepts a Go duration or a day suffix
+(`d`), and `w`/`F6` cycles `15m` -> `1h` -> `24h`.
 
 Flags: `--config PATH`, `--profile NAME` (repeatable or comma-separated),
 `--since DURATION` (default `15m`), and `--reset-connections`.

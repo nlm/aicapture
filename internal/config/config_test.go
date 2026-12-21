@@ -266,3 +266,23 @@ func TestResolveLangfuse(t *testing.T) {
 		t.Fatalf("missing host error = %v", err)
 	}
 }
+
+func TestLoadCoreDefersSinkValidation(t *testing.T) {
+	path := writeTemp(t, "sink = \"sqlite\"\n")
+	cfg, err := LoadCore(path)
+	if err != nil {
+		t.Fatalf("LoadCore rejected invalid sink: %v", err)
+	}
+	if cfg.Sink != "sqlite" {
+		t.Fatalf("sink = %q, want sqlite", cfg.Sink)
+	}
+	if err := cfg.ValidateCore(); err != nil {
+		t.Fatalf("ValidateCore = %v", err)
+	}
+	if err := cfg.ValidateSink(); err == nil || !strings.Contains(err.Error(), "invalid sink") {
+		t.Fatalf("ValidateSink = %v, want invalid sink error", err)
+	}
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "invalid sink") {
+		t.Fatalf("Load = %v, want invalid sink error", err)
+	}
+}

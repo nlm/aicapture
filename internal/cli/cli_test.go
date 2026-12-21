@@ -114,3 +114,40 @@ func TestResolveConfigFromFlag(t *testing.T) {
 		t.Fatalf("default sink = %q, want json", cfg.Sink)
 	}
 }
+
+func TestTUIPreparationIgnoresInvalidSink(t *testing.T) {
+	for _, sink := range []string{"sqlite", "bogus"} {
+		path := writeCLIConfig(t, "sink = \""+sink+"\"\n")
+		cfg, set, matcher, err := prepareTUI(path, nil)
+		if err != nil {
+			t.Fatalf("prepareTUI with sink %q: %v", sink, err)
+		}
+		if cfg.Sink != sink {
+			t.Fatalf("sink = %q, want %q", cfg.Sink, sink)
+		}
+		if set == nil || matcher == nil {
+			t.Fatalf("prepareTUI returned nil set/matcher for sink %q", sink)
+		}
+	}
+
+	badProfile := writeCLIConfig(t, "sink = \"sqlite\"\n[profiles.bad]\nenabled = true\n")
+	if _, _, _, err := prepareTUI(badProfile, nil); err == nil || !strings.Contains(err.Error(), "profile") {
+		t.Fatalf("prepareTUI should still reject invalid core config, got %v", err)
+	}
+}
+
+func TestCaptureSinkFlagOverridesInvalidConfigSink(t *testing.T) {
+	bin := writeFakeEcapture(t, "ecapture", "case \"$*\" in *--help*) echo '--text-raw --text-source pcapng'; exit 0;; esac\nexit 1\n")
+	cfgPath := writeCLIConfig(t, "sink = \"sqlite\"\necapture_bin = \""+bin+"\"\n")
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"capture", "--sink", "json", "--config", cfgPath}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("capture exit=%d stderr=%q", code, stderr.String())
+	}
+	if strings.Contains(stderr.String(), "invalid sink") {
+		t.Fatalf("--sink json did not override invalid configured sink: %q", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "exited during startup") {
+		t.Fatalf("capture did not proceed to startup with --sink json: %q", stderr.String())
+	}
+}

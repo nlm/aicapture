@@ -200,7 +200,7 @@ func runCaptureCmd(args []string, stdout, stderr io.Writer) int {
 	if *resetConnections {
 		cfg.ResetConnections = true
 	}
-	if err := cfg.Validate(); err != nil {
+	if err := cfg.ValidateSink(); err != nil {
 		fmt.Fprintf(stderr, "aicapture capture: %v\n", err)
 		return 1
 	}
