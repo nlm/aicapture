@@ -2,6 +2,7 @@ package profiles
 
 import (
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"aicapture/internal/config"
@@ -201,4 +202,68 @@ func matchExecutable(pattern string, proc ProcInfo) (int, bool) {
 		}
 	}
 	return 0, false
+}
+
+// ProcEnumerator enumerates current processes for scope snapshots.
+type ProcEnumerator interface {
+	List() []ProcInfo
+}
+
+type scopedProc struct {
+	pid     int64
+	profile string
+}
+
+func (m *Matcher) scopedProcs() []scopedProc {
+	if m == nil || len(m.rules) == 0 {
+		return nil
+	}
+	enum, ok := m.lookup.(ProcEnumerator)
+	if !ok {
+		return nil
+	}
+	procs := enum.List()
+	seen := make(map[int64]bool, len(procs))
+	out := make([]scopedProc, 0, len(procs))
+	for _, p := range procs {
+		if p.PID <= 0 || seen[p.PID] {
+			continue
+		}
+		name := m.Attribute(p.PID, p.Comm)
+		if name == "" {
+			continue
+		}
+		seen[p.PID] = true
+		out = append(out, scopedProc{pid: p.PID, profile: name})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].pid < out[j].pid })
+	return out
+}
+
+// ScopePIDs returns sorted unique PIDs whose Attribute is non-empty.
+func (m *Matcher) ScopePIDs() []int64 {
+	scoped := m.scopedProcs()
+	if len(scoped) == 0 {
+		return nil
+	}
+	out := make([]int64, len(scoped))
+	for i, sp := range scoped {
+		out[i] = sp.pid
+	}
+	return out
+}
+
+// MatchedPIDs returns sorted PIDs attributed to the named profile.
+func (m *Matcher) MatchedPIDs(profile string) []int {
+	if profile == "" {
+		return nil
+	}
+	scoped := m.scopedProcs()
+	var out []int
+	for _, sp := range scoped {
+		if sp.profile == profile {
+			out = append(out, int(sp.pid))
+		}
+	}
+	return out
 }

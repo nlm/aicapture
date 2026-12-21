@@ -63,3 +63,58 @@ func TestAttributeFallsBackToCommWhenProcMissing(t *testing.T) {
 		t.Fatalf("unknown = %q, want empty", got)
 	}
 }
+
+type enumProcs struct {
+	fakeProc
+	list []ProcInfo
+}
+
+func (e enumProcs) List() []ProcInfo { return e.list }
+
+func TestScopePIDsIncludesDescendants(t *testing.T) {
+	s := testSet(t, map[string]config.Profile{"claude": {Executables: []string{"claude"}}})
+	procs := enumProcs{
+		fakeProc{
+			10: {PID: 10, PPID: 1, Exe: "/opt/claude", Comm: "claude"},
+			11: {PID: 11, PPID: 10, Exe: "/usr/bin/helper", Comm: "helper"},
+			12: {PID: 12, PPID: 1, Exe: "/usr/bin/bash", Comm: "bash"},
+		},
+		[]ProcInfo{
+			{PID: 10, PPID: 1, Exe: "/opt/claude", Comm: "claude"},
+			{PID: 11, PPID: 10, Exe: "/usr/bin/helper", Comm: "helper"},
+			{PID: 12, PPID: 1, Exe: "/usr/bin/bash", Comm: "bash"},
+		},
+	}
+	m := NewMatcher(s, procs)
+	got := m.ScopePIDs()
+	if !equalInt64(got, []int64{10, 11}) {
+		t.Fatalf("scope = %v, want [10 11]", got)
+	}
+	if !equalInts(m.MatchedPIDs("claude"), []int{10, 11}) {
+		t.Fatalf("matched = %v", m.MatchedPIDs("claude"))
+	}
+}
+
+func equalInt64(a, b []int64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func equalInts(a, b []int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
