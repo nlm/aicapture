@@ -1,0 +1,170 @@
+//go:build linux
+
+package flowspy
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestBPFSourceRequiresBTF(t *testing.T) {
+	_, err := newBPFSource(filepath.Join(t.TempDir(), "missing-btf"))
+	if err == nil {
+		t.Fatal("newBPFSource with missing BTF path succeeded")
+	}
+	if !strings.Contains(strings.ToUpper(err.Error()), "BTF") {
+		t.Fatalf("error %q does not mention BTF", err)
+	}
+}
+
+func TestBPFSourceIntegration(t *testing.T) {
+	if os.Getenv("AICAPTURE_BPF_INTEGRATION") != "1" {
+		t.Skip("set AICAPTURE_BPF_INTEGRATION=1 with root and BTF to run")
+	}
+	src, err := NewBPFSource()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	if err := src.SetScope([]int64{int64(os.Getpid())}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	if err := src.Run(ctx, func(SocketEvent) {}); err != nil {
+		t.Fatalf("Run returned error on timeout: %v", err)
+	}
+}
+
+func TestBPFSourceIntegrationCapturesTCPFlow(t *testing.T) {
+	if os.Getenv("AICAPTURE_BPF_INTEGRATION") != "1" {
+		t.Skip("set AICAPTURE_BPF_INTEGRATION=1 with root and BTF to run")
+	}
+	src, err := NewBPFSource()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	pid := int64(os.Getpid())
+	if err := src.SetScope([]int64{pid}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	events := make(chan SocketEvent, 256)
+	done := make(chan error, 1)
+	go func() {
+		done <- src.Run(ctx, func(ev SocketEvent) {
+			select {
+			case events <- ev:
+			default:
+			}
+		})
+	}()
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 256)
+		_, _ = conn.Read(buf)
+		_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
+	}()
+
+	// Allow the source goroutine to attach its BPF programs before generating traffic.
+	time.Sleep(150 * time.Millisecond)
+	conn, err := net.Dial("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := "GET / HTTP/1.1\r\nHost: integration.test\r\n\r\n"
+	if _, err := conn.Write([]byte(payload)); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(io.LimitReader(conn, 64))
+	time.Sleep(100 * time.Millisecond)
+	_ = conn.Close()
+	<-serverDone
+
+	var gotOpen, gotSend, gotRecv, gotClose, gotHost bool
+	deadline := time.After(2 * time.Second)
+	for !(gotOpen && gotSend && gotRecv && gotClose && gotHost) {
+		select {
+		case ev := <-events:
+			if ev.PID != pid || ev.Protocol != "tcp" {
+				continue
+			}
+			if ev.RemoteAddr.Port() != uint16(port) && ev.LocalAddr.Port() != uint16(port) {
+				continue
+			}
+			switch ev.Kind {
+			case EventOpen:
+				gotOpen = true
+			case EventSend:
+				gotSend = true
+				if strings.Contains(string(ev.Payload), "Host: integration.test") {
+					gotHost = true
+				}
+			case EventRecv:
+				gotRecv = true
+			case EventClose:
+				gotClose = true
+			}
+		case <-deadline:
+			t.Fatalf("missing events: open=%v send=%v recv=%v close=%v host=%v", gotOpen, gotSend, gotRecv, gotClose, gotHost)
+		}
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run returned error on cancellation: %v", err)
+	}
+}
+
+func TestParseProcAddr(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+		ok   bool
+	}{
+		{"0100007F:0035", "127.0.0.1:53", true},
+		{"00000000000000000000000001000000:01BB", "[::1]:443", true},
+		{"0100007F", "", false},
+		{"zzzz:0035", "", false},
+	}
+	for _, tc := range tests {
+		got, ok := parseProcAddr(tc.in)
+		if ok != tc.ok {
+			t.Errorf("parseProcAddr(%q) ok=%v, want %v", tc.in, ok, tc.ok)
+			continue
+		}
+		if ok && got.String() != tc.want {
+			t.Errorf("parseProcAddr(%q) = %s, want %s", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestParseSocketInode(t *testing.T) {
+	if inode, ok := parseSocketInode("socket:[12345]"); !ok || inode != 12345 {
+		t.Fatalf("parseSocketInode = %d, %v", inode, ok)
+	}
+	if _, ok := parseSocketInode("pipe:[12345]"); ok {
+		t.Fatal("parseSocketInode accepted a pipe inode")
+	}
+}
