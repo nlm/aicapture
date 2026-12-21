@@ -30,3 +30,7 @@ func (s *storeSource) RecentOps(since time.Time, limit int) ([]store.OpEvent, er
 func (s *storeSource) LatestProbeOps() ([]store.OpEvent, error) {
 	return s.st.LatestProbeOps()
 }
+
+func (s *storeSource) ListExternalFlows(since time.Time, limit int) ([]store.ExternalFlow, error) {
+	return s.st.ListExternalFlows(since, limit)
+}

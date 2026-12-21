@@ -242,7 +242,7 @@ func (s *Supervisor) launch(ctx context.Context, r *runner, exits chan<- procExi
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		s.pumpStdout(ctx, proc, records)
+		s.pumpStdout(ctx, r.target.Name, proc, records)
 	}()
 	go func() {
 		defer wg.Done()
@@ -255,7 +255,7 @@ func (s *Supervisor) launch(ctx context.Context, r *runner, exits chan<- procExi
 	return nil
 }
 
-func (s *Supervisor) pumpStdout(ctx context.Context, proc Process, records chan<- ecapture.Record) {
+func (s *Supervisor) pumpStdout(ctx context.Context, probeName string, proc Process, records chan<- ecapture.Record) {
 	rc := proc.Stdout()
 	if rc == nil {
 		return
@@ -267,6 +267,7 @@ func (s *Supervisor) pumpStdout(ctx context.Context, proc Process, records chan<
 		if err != nil {
 			return
 		}
+		rec.Probe = probeName
 		if records == nil {
 			continue
 		}

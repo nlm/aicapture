@@ -13,6 +13,7 @@ import (
 
 type Record struct {
 	Time         time.Time
+	Probe        string
 	Proto        string
 	Direction    string
 	SrcIP        string

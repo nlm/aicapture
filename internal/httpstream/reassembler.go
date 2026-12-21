@@ -15,6 +15,7 @@ var http1Methods = []string{"GET ", "POST ", "PUT ", "HEAD ", "DELETE ", "PATCH 
 type connParser interface {
 	feed(direction string, data []byte, at time.Time, pid int64, pname string)
 	close(at time.Time)
+	setProbe(probe string)
 }
 
 type idleSweeper interface {
@@ -39,6 +40,7 @@ type deferredFeed struct {
 type connState struct {
 	parser       connParser
 	probe        []byte
+	probeName    string
 	pending      map[string]map[uint64]pendingChunk
 	next         map[string]uint64
 	lastActivity time.Time
@@ -88,6 +90,7 @@ func (r *Reassembler) Feed(rec ecapture.Record) {
 	}
 	s.pid = rec.PID
 	s.pname = rec.PName
+	s.probeName = rec.Probe
 	if rec.Time.After(s.lastActivity) {
 		s.lastActivity = rec.Time
 	}
@@ -159,6 +162,7 @@ func (r *Reassembler) deliver(connID string, s *connState, dir string, data []by
 		case parseUnparsed:
 			r.sink(Event{
 				Time:         at,
+				Probe:        s.probeName,
 				ExchangeID:   connID + "#0",
 				ConnectionID: connID,
 				StreamID:     "0",
@@ -172,6 +176,7 @@ func (r *Reassembler) deliver(connID string, s *connState, dir string, data []by
 			return false
 		case parseH2:
 			s.parser = newHTTP2Conn(connID, r.sink)
+			s.parser.setProbe(s.probeName)
 			payload := append([]byte(nil), s.probe[len(h2ClientPreface):]...)
 			s.probe = nil
 			if len(payload) > 0 {
@@ -179,6 +184,7 @@ func (r *Reassembler) deliver(connID string, s *connState, dir string, data []by
 			}
 		case parseH1:
 			s.parser = newHTTP1Conn(connID, r.sink)
+			s.parser.setProbe(s.probeName)
 			payload := append([]byte(nil), s.probe...)
 			s.probe = nil
 			s.parser.feed("request", payload, at, pid, pname)
@@ -235,6 +241,7 @@ func (r *Reassembler) closeConn(connID string, s *connState, at time.Time) {
 	if s.hadData {
 		r.sink(Event{
 			Time:         at,
+			Probe:        s.probeName,
 			ExchangeID:   connID + "#0",
 			ConnectionID: connID,
 			StreamID:     "0",

@@ -175,6 +175,28 @@ func TestResolvePathsDefaultsForDoctorEnv(t *testing.T) {
 	}
 }
 
+func TestDoctorMissingDBDirWithWritableParent(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.DBPath = filepath.Join(t.TempDir(), "missing-dir", "aicapture.db")
+	results := RunChecks(cfg, DoctorEnv{
+		UID:    0,
+		CapEff: ^uint64(0),
+		Stat:   os.Stat,
+		CheckEcap: func() CheckResult {
+			return CheckResult{Name: "ecapture", OK: true, Required: true}
+		},
+	})
+	for _, r := range results {
+		if r.Name == "db_dir" {
+			if !r.OK || !r.Required {
+				t.Fatalf("missing dir under writable parent should pass: %+v", r)
+			}
+			return
+		}
+	}
+	t.Fatalf("db_dir check missing: %+v", results)
+}
+
 func writeFakeEcapture(t *testing.T, name, body string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), name)

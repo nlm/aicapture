@@ -19,6 +19,10 @@ type probeOpsSource interface {
 	LatestProbeOps() ([]store.OpEvent, error)
 }
 
+type flowSource interface {
+	ListExternalFlows(time.Time, int) ([]store.ExternalFlow, error)
+}
+
 type Options struct {
 	DBPath string
 	Since  time.Duration
@@ -32,6 +36,7 @@ type dataMsg struct {
 	aggregates []store.AggregateRow
 	ops        []store.OpEvent
 	probeOps   []store.OpEvent
+	flows      []store.ExternalFlow
 	err        error
 }
 
@@ -42,6 +47,9 @@ type Model struct {
 	window     time.Duration
 	selected   int
 	showDetail bool
+	help       bool
+	width      int
+	height     int
 
 	filter      string
 	filtering   bool
@@ -53,6 +61,7 @@ type Model struct {
 	aggregates []store.AggregateRow
 	ops        []store.OpEvent
 	probeOps   []store.OpEvent
+	flows      []store.ExternalFlow
 	err        error
 	now        time.Time
 }
@@ -110,13 +119,18 @@ func (m Model) loadCmd() tea.Cmd {
 				probeOps = []store.OpEvent{}
 			}
 		}
+		var flows []store.ExternalFlow
+		var flowErr error
+		if src, ok := ds.(flowSource); ok {
+			flows, flowErr = src.ListExternalFlows(since, 500)
+		}
 		var firstErr error
-		for _, e := range []error{reqErr, aggErr, opsErr, probeErr} {
+		for _, e := range []error{reqErr, aggErr, opsErr, probeErr, flowErr} {
 			if firstErr == nil && e != nil {
 				firstErr = e
 			}
 		}
-		return dataMsg{requests: reqs, aggregates: aggs, ops: ops, probeOps: probeOps, err: firstErr}
+		return dataMsg{requests: reqs, aggregates: aggs, ops: ops, probeOps: probeOps, flows: flows, err: firstErr}
 	}
 }
 
@@ -128,6 +142,8 @@ func (m Model) itemCount() int {
 		return len(m.aggregates)
 	case 2:
 		return len(m.ops)
+	case 3:
+		return len(m.filteredFlows())
 	}
 	return 0
 }
@@ -162,6 +178,10 @@ func windowLabel(d time.Duration) string {
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		m.height = msg.Height
+		return m, nil
 	case tickMsg:
 		m.now = time.Time(msg)
 		if m.now.IsZero() {
@@ -176,6 +196,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.aggregates = msg.aggregates
 		m.ops = msg.ops
 		m.probeOps = msg.probeOps
+		m.flows = msg.flows
 		m.err = msg.err
 		return m, nil
 	case tea.KeyMsg:
@@ -186,8 +207,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.handleFilterKey(msg)
 		}
 		switch msg.String() {
-		case "q", "ctrl+c":
+		case "q", "ctrl+c", "f10":
 			return m, tea.Quit
+		case "?", "f1":
+			m.help = !m.help
+		case "esc":
+			m.help = false
+		case "c":
+			if m.filter != "" {
+				m.filter = ""
+				m.selected = 0
+				return m, m.loadCmd()
+			}
 		case "1":
 			m.tab = 0
 			m.selected = 0
@@ -200,8 +231,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.tab = 2
 			m.selected = 0
 			m.showDetail = false
-		case "tab":
-			m.tab = (m.tab + 1) % 3
+		case "4":
+			m.tab = 3
+			m.selected = 0
+			m.showDetail = false
+		case "tab", "f2":
+			m.tab = (m.tab + 1) % 4
 			m.selected = 0
 			m.showDetail = false
 		case "up", "k":
@@ -212,28 +247,28 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.selected+1 < m.itemCount() {
 				m.selected++
 			}
-		case "enter":
-			if m.tab == 0 {
+		case "enter", "f8":
+			if m.tab == 0 || m.tab == 3 {
 				m.showDetail = !m.showDetail
 			}
-		case "/":
+		case "/", "f4":
 			m.filtering = true
 			m.filterInput = m.filter
-		case "w":
+		case "w", "f6":
 			m.window = nextWindow(m.window)
 			m.selected = 0
 			m.now = m.currentNow()
 			return m, m.loadCmd()
-		case "s":
+		case "s", "f3":
 			m.sortField = (m.sortField + 1) % len(sortFields)
-		case "p":
+		case "p", "f7":
 			m.paused = !m.paused
 			if m.paused {
 				return m, nil
 			}
 			m.now = m.currentNow()
 			return m, tea.Batch(m.loadCmd(), tickCmd())
-		case "r":
+		case "r", "f5":
 			m.now = m.currentNow()
 			return m, m.loadCmd()
 		}

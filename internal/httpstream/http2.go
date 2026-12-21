@@ -44,6 +44,7 @@ type h2Stream struct {
 
 type http2Conn struct {
 	connID   string
+	probe    string
 	sink     Sink
 	reqBuf   []byte
 	respBuf  []byte
@@ -68,6 +69,8 @@ func newHTTP2Conn(connID string, sink Sink) *http2Conn {
 	}
 }
 
+func (c *http2Conn) setProbe(probe string) { c.probe = probe }
+
 func (c *http2Conn) getStream(id uint32) *h2Stream {
 	if st, ok := c.streams[id]; ok {
 		return st
@@ -81,6 +84,7 @@ func (c *http2Conn) getStream(id uint32) *h2Stream {
 func (c *http2Conn) emitStream(streamID uint32, kind EventKind, at time.Time, mod func(*Event)) {
 	ev := Event{
 		Time:         at,
+		Probe:        c.probe,
 		ExchangeID:   fmt.Sprintf("%s#%d", c.connID, streamID),
 		ConnectionID: c.connID,
 		StreamID:     strconv.FormatUint(uint64(streamID), 10),

@@ -20,6 +20,7 @@ type fakeDS struct {
 	requests   []metrics.Record
 	aggregates []store.AggregateRow
 	ops        []store.OpEvent
+	flows      []store.ExternalFlow
 	lastQuery  store.Query
 	listCalls  int
 }
@@ -43,6 +44,12 @@ func (f *fakeDS) RecentOps(since time.Time, limit int) ([]store.OpEvent, error) 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]store.OpEvent(nil), f.ops...), nil
+}
+
+func (f *fakeDS) ListExternalFlows(since time.Time, limit int) ([]store.ExternalFlow, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]store.ExternalFlow(nil), f.flows...), nil
 }
 
 func (f *fakeDS) calls() int {
@@ -383,6 +390,11 @@ func TestNavigationAndMiscKeys(t *testing.T) {
 	m = mm.(Model)
 	if m.tab != 2 {
 		t.Fatalf("tab cycle 2 = %d", m.tab)
+	}
+	mm, _ = m.Update(keyMsg("tab"))
+	m = mm.(Model)
+	if m.tab != 3 {
+		t.Fatalf("tab cycle 3 = %d", m.tab)
 	}
 	mm, _ = m.Update(keyMsg("tab"))
 	m = mm.(Model)

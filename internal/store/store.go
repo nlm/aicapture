@@ -56,6 +56,26 @@ type AggregateRow struct {
 	OutputTokens int64
 }
 
+type ExternalFlow struct {
+	FlowID       string
+	Probe        string
+	ConnectionID string
+	FirstSeen    time.Time
+	LastSeen     time.Time
+	PID          int64
+	PName        string
+	LocalAddr    string
+	RemoteAddr   string
+	Host         string
+	Protocol     string
+	BytesOut     int64
+	BytesIn      int64
+	Requests     int64
+	Errors       int64
+	Unparsed     bool
+	Closed       bool
+}
+
 const schema = `
 CREATE TABLE IF NOT EXISTS requests (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -110,6 +130,26 @@ CREATE TABLE IF NOT EXISTS ops_events (
 	count INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_ops_time ON ops_events(time);
+CREATE TABLE IF NOT EXISTS external_traffic (
+	flow_id TEXT PRIMARY KEY,
+	probe TEXT NOT NULL DEFAULT '',
+	connection_id TEXT NOT NULL DEFAULT '',
+	first_seen INTEGER NOT NULL DEFAULT 0,
+	last_seen INTEGER NOT NULL DEFAULT 0,
+	pid INTEGER NOT NULL DEFAULT 0,
+	pname TEXT NOT NULL DEFAULT '',
+	local_addr TEXT NOT NULL DEFAULT '',
+	remote_addr TEXT NOT NULL DEFAULT '',
+	host TEXT NOT NULL DEFAULT '',
+	protocol TEXT NOT NULL DEFAULT '',
+	bytes_out INTEGER NOT NULL DEFAULT 0,
+	bytes_in INTEGER NOT NULL DEFAULT 0,
+	requests INTEGER NOT NULL DEFAULT 0,
+	errors INTEGER NOT NULL DEFAULT 0,
+	unparsed INTEGER NOT NULL DEFAULT 0,
+	closed INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_external_traffic_last_seen ON external_traffic(last_seen);
 `
 
 const requestColumns = `exchange_id, connection_id, stream_id, protocol, started_at, finished,
@@ -214,6 +254,21 @@ func Open(path string) (*Store, error) {
 		fixDBFiles(path)
 	}
 	return &Store{db: db}, nil
+}
+
+func OpenOrInitReadOnly(path string) (*Store, error) {
+	if path != "" && path != ":memory:" && !strings.HasPrefix(path, "file:") {
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			st, err := Open(path)
+			if err != nil {
+				return nil, err
+			}
+			if err := st.Close(); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return OpenReadOnly(path)
 }
 
 func OpenReadOnly(path string) (*Store, error) {
@@ -452,6 +507,78 @@ func (s *Store) ListRequests(q Query) ([]metrics.Record, error) {
 	return out, rows.Err()
 }
 
+func (s *Store) SaveExternalFlow(f ExternalFlow) error {
+	_, err := s.db.Exec(`INSERT INTO external_traffic (
+		flow_id, probe, connection_id, first_seen, last_seen, pid, pname, local_addr, remote_addr,
+		host, protocol, bytes_out, bytes_in, requests, errors, unparsed, closed
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	ON CONFLICT(flow_id) DO UPDATE SET
+		probe = excluded.probe,
+		connection_id = excluded.connection_id,
+		first_seen = excluded.first_seen,
+		last_seen = excluded.last_seen,
+		pid = excluded.pid,
+		pname = excluded.pname,
+		local_addr = excluded.local_addr,
+		remote_addr = excluded.remote_addr,
+		host = excluded.host,
+		protocol = excluded.protocol,
+		bytes_out = excluded.bytes_out,
+		bytes_in = excluded.bytes_in,
+		requests = excluded.requests,
+		errors = excluded.errors,
+		unparsed = excluded.unparsed,
+		closed = excluded.closed`,
+		f.FlowID, f.Probe, f.ConnectionID, encodeTime(f.FirstSeen), encodeTime(f.LastSeen),
+		f.PID, f.PName, f.LocalAddr, f.RemoteAddr, f.Host, f.Protocol,
+		f.BytesOut, f.BytesIn, f.Requests, f.Errors, boolInt(f.Unparsed), boolInt(f.Closed),
+	)
+	if err != nil {
+		return fmt.Errorf("save external flow %s: %w", f.FlowID, err)
+	}
+	return nil
+}
+
+func (s *Store) ListExternalFlows(since time.Time, limit int) ([]ExternalFlow, error) {
+	query := `SELECT flow_id, probe, connection_id, first_seen, last_seen, pid, pname,
+		local_addr, remote_addr, host, protocol, bytes_out, bytes_in, requests, errors, unparsed, closed
+		FROM external_traffic`
+	var args []any
+	if !since.IsZero() {
+		query += ` WHERE last_seen >= ?`
+		args = append(args, encodeTime(since))
+	}
+	query += ` ORDER BY last_seen DESC, flow_id ASC`
+	if limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "no such table") {
+			return []ExternalFlow{}, nil
+		}
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ExternalFlow
+	for rows.Next() {
+		var f ExternalFlow
+		var firstSeen, lastSeen, unparsed, closed int64
+		if err := rows.Scan(&f.FlowID, &f.Probe, &f.ConnectionID, &firstSeen, &lastSeen,
+			&f.PID, &f.PName, &f.LocalAddr, &f.RemoteAddr, &f.Host, &f.Protocol,
+			&f.BytesOut, &f.BytesIn, &f.Requests, &f.Errors, &unparsed, &closed); err != nil {
+			return nil, err
+		}
+		f.FirstSeen = decodeTime(firstSeen)
+		f.LastSeen = decodeTime(lastSeen)
+		f.Unparsed = unparsed != 0
+		f.Closed = closed != 0
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) AddOp(ev OpEvent) error {
 	_, err := s.db.Exec(
 		`INSERT INTO ops_events (time, level, probe, code, message, count) VALUES (?, ?, ?, ?, ?, ?)`,
@@ -615,5 +742,10 @@ func (s *Store) Prune(now time.Time, retentionDays int) (int64, error) {
 		return n1, err
 	}
 	n2, _ := res2.RowsAffected()
-	return n1 + n2, nil
+	res3, err := s.db.Exec(`DELETE FROM external_traffic WHERE last_seen < ?`, cutoff)
+	if err != nil {
+		return n1 + n2, err
+	}
+	n3, _ := res3.RowsAffected()
+	return n1 + n2 + n3, nil
 }

@@ -39,6 +39,7 @@ type ResponseMeta struct {
 
 type Event struct {
 	Time         time.Time
+	Probe        string
 	ExchangeID   string
 	ConnectionID string
 	StreamID     string

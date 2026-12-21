@@ -126,6 +126,9 @@ func runCaptureCmd(args []string, stdout, stderr io.Writer) int {
 	sinkFlag := fs.String("sink", "", "capture sink: sqlite, langfuse, or json")
 	langfuseHost := fs.String("langfuse-host", "", "Langfuse host override (langfuse sink)")
 	_ = fs.Bool("foreground", true, "run in foreground")
+	verbose := fs.Bool("verbose", false, "print probe/ops diagnostics to stderr")
+	fs.BoolVar(verbose, "v", false, "shorthand for --verbose")
+	resetConnections := fs.Bool("reset-connections", false, "reset existing TLS connections of gotls binaries after probe startup")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -139,6 +142,12 @@ func runCaptureCmd(args []string, stdout, stderr io.Writer) int {
 	}
 	if cfg.Sink == "" {
 		cfg.Sink = config.SinkSQLite
+	}
+	if *verbose {
+		cfg.Verbose = true
+	}
+	if *resetConnections {
+		cfg.ResetConnections = true
 	}
 	if err := cfg.Validate(); err != nil {
 		fmt.Fprintf(stderr, "aicapture capture: %v\n", err)
@@ -233,6 +242,9 @@ func runCaptureLoop(ctx context.Context, cfg config.Config, st *store.Store, sup
 			if err := st.AddOp(ev); err != nil {
 				fmt.Fprintf(stderr, "store op error: %v\n", err)
 			}
+			if cfg.Verbose {
+				fmt.Fprintln(stderr, formatOpsLine(ev.Time, ev.Level, ev.Probe, ev.Code, ev.Message))
+			}
 		},
 		Logf: func(format string, args ...any) {
 			fmt.Fprintf(stderr, format+"\n", args...)
@@ -288,6 +300,9 @@ func runCaptureLoop(ctx context.Context, cfg config.Config, st *store.Store, sup
 			p.FlushOps(now)
 		case now := <-heartbeatTicker.C:
 			_ = st.AddOp(store.OpEvent{Time: now, Level: "info", Probe: "watch", Code: "heartbeat"})
+			if cfg.Verbose {
+				fmt.Fprintln(stderr, formatOpsLine(now, "info", "watch", "heartbeat", ""))
+			}
 		case now := <-pruneTicker.C:
 			if cfg.RetentionDays > 0 {
 				if _, err := st.Prune(now, cfg.RetentionDays); err != nil {

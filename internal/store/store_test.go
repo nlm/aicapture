@@ -23,6 +23,21 @@ func openTemp(t *testing.T) *Store {
 	return s
 }
 
+func TestOpenInMemory(t *testing.T) {
+	s, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Save(metrics.Record{ExchangeID: "mem1", StartedAt: time.Now(), Finished: true, Provider: "scaleway", Model: "m"}); err != nil {
+		t.Fatal(err)
+	}
+	reqs, err := s.ListRequests(Query{Since: time.Now().Add(-time.Hour), Limit: 10})
+	if err != nil || len(reqs) != 1 || reqs[0].ExchangeID != "mem1" {
+		t.Fatalf("memory store roundtrip: %+v err=%v", reqs, err)
+	}
+}
+
 func TestSaveUpsertAndList(t *testing.T) {
 	s := openTemp(t)
 	started := time.Date(2026, 12, 19, 10, 0, 0, 123456789, time.UTC)

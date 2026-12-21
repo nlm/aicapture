@@ -18,19 +18,60 @@ var (
 	titleStyle  = lipgloss.NewStyle().Bold(true)
 	failedStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
 	slowStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("11"))
+
+	brandStyle       = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39"))
+	tabActiveStyle   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("16")).Background(lipgloss.Color("39")).Padding(0, 1)
+	tabInactiveStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("245")).Padding(0, 1)
+	meterLabelStyle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("245"))
+	meterInfoStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("39"))
+	meterGoodStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("46"))
+	meterWarnStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("220"))
+	meterBadStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
+	meterEmptyStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("238"))
+	dimStyle         = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
+	headerStyle      = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("250"))
+	selectedStyle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("45"))
+	keyStyle         = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("16")).Background(lipgloss.Color("250"))
+	detailBoxStyle   = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("240")).Padding(0, 1)
+	helpBoxStyle     = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("39")).Padding(1, 2)
+	levelInfoStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("46"))
+	levelWarnStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("220"))
+	levelErrorStyle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("196"))
+)
+
+const (
+	minTermWidth  = 80
+	minTermHeight = 24
 )
 
 func (m Model) View() string {
+	if m.width > 0 && m.height > 0 && (m.width < minTermWidth || m.height < minTermHeight) {
+		return m.smallTerminalView()
+	}
 	var b strings.Builder
-	b.WriteString(titleStyle.Render(m.statusBar()))
+	b.WriteString(m.headerView())
 	b.WriteString("\n")
-	switch m.tab {
-	case 0:
-		b.WriteString(m.viewLive())
-	case 1:
-		b.WriteString(m.viewAggregate())
-	case 2:
-		b.WriteString(m.viewOps())
+	b.WriteString(m.uvMeterView())
+	b.WriteString("\n")
+	b.WriteString(m.uvTimelineView())
+	b.WriteString("\n")
+	if !m.help {
+		b.WriteString(m.uvDashboardView())
+		b.WriteString("\n")
+	}
+	if m.help {
+		b.WriteString(m.helpView())
+	} else {
+		switch m.tab {
+		case 0:
+			b.WriteString(m.viewLive())
+		case 1:
+			b.WriteString(m.viewAggregate())
+		case 2:
+			b.WriteString(m.viewOps())
+		case 3:
+			b.WriteString(m.viewAudit())
+		}
 	}
 	if m.err != nil {
 		b.WriteString("\nerror: " + m.err.Error())
@@ -38,11 +79,57 @@ func (m Model) View() string {
 	if m.filtering {
 		b.WriteString("\nfilter: " + m.filterInput + "_")
 	}
+	b.WriteString("\n")
+	b.WriteString(m.footerView())
+	return b.String()
+}
+
+func (m Model) smallTerminalView() string {
+	msg := []string{
+		"Terminal too small",
+		fmt.Sprintf("need %dx%d, have %dx%d", minTermWidth, minTermHeight, m.width, m.height),
+		"Resize the window, or press q / F10 to quit",
+	}
+	var b strings.Builder
+	top := (m.height - len(msg)) / 2
+	if top < 0 {
+		top = 0
+	}
+	for i := 0; i < top; i++ {
+		b.WriteString("\n")
+	}
+	for _, line := range msg {
+		pad := (m.width - lipgloss.Width(line)) / 2
+		if pad < 0 {
+			pad = 0
+		}
+		b.WriteString(strings.Repeat(" ", pad))
+		b.WriteString(brandStyle.Render(line))
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+func (m Model) headerView() string {
+	var b strings.Builder
+	b.WriteString(brandStyle.Render("aicapture"))
+	b.WriteString("  ")
+	tabs := []string{"1 Live", "2 Aggregate", "3 Ops", "4 Audit"}
+	for i, t := range tabs {
+		if i == m.tab {
+			b.WriteString(tabActiveStyle.Render(t))
+		} else {
+			b.WriteString(tabInactiveStyle.Render(t))
+		}
+		b.WriteString(" ")
+	}
+	b.WriteString("\n")
+	b.WriteString(titleStyle.Render(m.statusBar()))
 	return b.String()
 }
 
 func (m Model) statusBar() string {
-	tabName := []string{"Live", "Aggregate", "Ops"}[m.tab]
+	tabName := []string{"Live", "Aggregate", "Ops", "Audit"}[m.tab]
 	filter := m.filter
 	if filter == "" {
 		filter = "-"
@@ -122,6 +209,271 @@ func (m Model) probeStatuses() string {
 		parts = append(parts, name+"="+states[name])
 	}
 	return strings.Join(parts, ", ")
+}
+
+type requestSummary struct {
+	total, pending, errors, stream int
+	avgTTFT, avgTotal, avgTPS      float64
+	ttftN, totalN, tpsN            int
+	inTok, outTok                  int64
+}
+
+func (m Model) collectSummary() requestSummary {
+	var s requestSummary
+	var ttftSum, totalSum, tpsSum float64
+	for _, r := range m.requests {
+		s.total++
+		if !r.Finished {
+			s.pending++
+		}
+		if r.Stream {
+			s.stream++
+		}
+		if r.Error != "" || r.Status >= 400 {
+			s.errors++
+		}
+		if r.TTFTMS != nil {
+			ttftSum += *r.TTFTMS
+			s.ttftN++
+		}
+		if r.TotalMS != nil {
+			totalSum += *r.TotalMS
+			s.totalN++
+		}
+		if r.OutputTPS != nil {
+			tpsSum += *r.OutputTPS
+			s.tpsN++
+		}
+		if r.InputTokens != nil {
+			s.inTok += *r.InputTokens
+		}
+		if r.OutputTokens != nil {
+			s.outTok += *r.OutputTokens
+		} else if r.OutputTokensEstimated != nil {
+			s.outTok += *r.OutputTokensEstimated
+		}
+	}
+	if s.ttftN > 0 {
+		s.avgTTFT = ttftSum / float64(s.ttftN)
+	}
+	if s.totalN > 0 {
+		s.avgTotal = totalSum / float64(s.totalN)
+	}
+	if s.tpsN > 0 {
+		s.avgTPS = tpsSum / float64(s.tpsN)
+	}
+	return s
+}
+
+func compactInt(v int64) string {
+	abs := v
+	if abs < 0 {
+		abs = -abs
+	}
+	switch {
+	case abs >= 1<<30:
+		return fmt.Sprintf("%.1fG", float64(v)/float64(1<<30))
+	case abs >= 1<<20:
+		return fmt.Sprintf("%.1fM", float64(v)/float64(1<<20))
+	case abs >= 1000:
+		return fmt.Sprintf("%.1fk", float64(v)/1000)
+	default:
+		return strconv.FormatInt(v, 10)
+	}
+}
+
+func fmtAvgMS(ms float64, n int) string {
+	if n == 0 {
+		return "-"
+	}
+	if ms >= 1000 {
+		return fmt.Sprintf("%.2fs", ms/1000)
+	}
+	if ms >= 10 {
+		return fmt.Sprintf("%.0fms", ms)
+	}
+	return fmt.Sprintf("%.1fms", ms)
+}
+
+func clamp01(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
+func renderBar(frac float64, width int, fill lipgloss.Style) string {
+	if width <= 0 {
+		return ""
+	}
+	frac = clamp01(frac)
+	filled := int(math.Round(frac * float64(width)))
+	if frac > 0 && filled == 0 {
+		filled = 1
+	}
+	if filled > width {
+		filled = width
+	}
+	return fill.Render(strings.Repeat("█", filled)) + meterEmptyStyle.Render(strings.Repeat("░", width-filled))
+}
+
+func errorBarStyle(frac float64) lipgloss.Style {
+	switch {
+	case frac >= 0.2:
+		return meterBadStyle
+	case frac >= 0.05:
+		return meterWarnStyle
+	default:
+		return meterGoodStyle
+	}
+}
+
+func latencyBarStyle(ms, limit float64) lipgloss.Style {
+	frac := ms / limit
+	switch {
+	case frac >= 0.8:
+		return meterBadStyle
+	case frac >= 0.4:
+		return meterWarnStyle
+	default:
+		return meterGoodStyle
+	}
+}
+
+type procSummary struct {
+	name          string
+	count, errors int
+	inTok, outTok int64
+}
+
+func (m Model) processSummary(limit int) []procSummary {
+	byName := make(map[string]*procSummary)
+	for _, r := range m.requests {
+		name := r.PName
+		if name == "" {
+			name = "-"
+		}
+		p := byName[name]
+		if p == nil {
+			p = &procSummary{name: name}
+			byName[name] = p
+		}
+		p.count++
+		if r.Error != "" || r.Status >= 400 {
+			p.errors++
+		}
+		if r.InputTokens != nil {
+			p.inTok += *r.InputTokens
+		}
+		if r.OutputTokens != nil {
+			p.outTok += *r.OutputTokens
+		} else if r.OutputTokensEstimated != nil {
+			p.outTok += *r.OutputTokensEstimated
+		}
+	}
+	out := make([]procSummary, 0, len(byName))
+	for _, p := range byName {
+		out = append(out, *p)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].count != out[j].count {
+			return out[i].count > out[j].count
+		}
+		return out[i].name < out[j].name
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
+func fmtAvgTPS(v float64, n int) string {
+	if n == 0 {
+		return "-"
+	}
+	return strconv.FormatFloat(v, 'f', 1, 64) + " tok/s"
+}
+
+func sparkline(vals []int) string {
+	levels := []rune{'·', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'}
+	maxVal := 0
+	for _, v := range vals {
+		if v > maxVal {
+			maxVal = v
+		}
+	}
+	var b strings.Builder
+	for _, v := range vals {
+		if v <= 0 || maxVal <= 0 {
+			b.WriteRune(levels[0])
+			continue
+		}
+		level := 1 + int(float64(v)/float64(maxVal)*float64(len(levels)-2))
+		if level >= len(levels) {
+			level = len(levels) - 1
+		}
+		b.WriteRune(levels[level])
+	}
+	return b.String()
+}
+
+func (m Model) footerView() string {
+	hints := []struct{ key, label string }{
+		{"F1", "Help"}, {"F2", "Tabs"}, {"F3", "Sort"}, {"F4", "Filter"},
+		{"F5", "Refresh"}, {"F6", "Window"}, {"F7", "Pause"}, {"F8", "Detail"},
+		{"F10", "Quit"},
+	}
+	parts := make([]string, 0, len(hints))
+	for _, h := range hints {
+		parts = append(parts, keyStyle.Render(h.key)+" "+dimStyle.Render(h.label))
+	}
+	return strings.Join(parts, " ")
+}
+
+func (m Model) helpView() string {
+	lines := []string{
+		"Keys",
+		"1/2/3/4, Tab/F2   Switch Live / Aggregate / Ops / Audit",
+		"Up/Down j/k       Move selection",
+		"Enter / F8        Toggle request or flow detail",
+		"/ / F4            Filter by provider/model/process/host",
+		"c                 Clear filter",
+		"w / F6            Cycle time window",
+		"s / F3            Cycle aggregate sort",
+		"r / F5            Refresh now",
+		"p / F7            Pause/resume",
+		"? / F1            Toggle help",
+		"q / F10           Quit",
+	}
+	return helpBoxStyle.Render(strings.Join(lines, "\n"))
+}
+
+func (m Model) visibleRange(total int) (int, int) {
+	if total == 0 || m.height <= 0 {
+		return 0, total
+	}
+	chrome := 18
+	if m.showDetail {
+		chrome += 6
+	}
+	avail := m.height - chrome
+	if avail < 3 {
+		avail = 3
+	}
+	if total <= avail {
+		return 0, total
+	}
+	start := m.selected - avail/2
+	if start < 0 {
+		start = 0
+	}
+	if start+avail > total {
+		start = total - avail
+	}
+	return start, start + avail
 }
 
 func fmtMSPtr(p *float64) string {
@@ -225,17 +577,29 @@ func detailView(r metrics.Record) string {
 	return b.String()
 }
 
+func liveRowBar(r metrics.Record) string {
+	if r.TotalMS == nil {
+		return ""
+	}
+	return " " + renderBar(*r.TotalMS/10000, 6, latencyBarStyle(*r.TotalMS, 10000))
+}
+
 func (m Model) viewLive() string {
 	reqs := m.sortedRequests()
 	if len(reqs) == 0 {
 		return "no requests in window\n"
 	}
 	var b strings.Builder
-	b.WriteString("Time Provider/Model Process Mode Status TTFT TPS Total\n")
-	for i, r := range reqs {
-		line := formatLiveRow(r)
+	start, end := m.visibleRange(len(reqs))
+	if start > 0 || end < len(reqs) {
+		b.WriteString(dimStyle.Render(fmt.Sprintf("rows %d-%d of %d", start+1, end, len(reqs))) + "\n")
+	}
+	b.WriteString(headerStyle.Render("Time Provider/Model Process Mode Status TTFT TPS Total") + "\n")
+	for i := start; i < end; i++ {
+		r := reqs[i]
+		line := formatLiveRow(r) + liveRowBar(r)
 		if i == m.selected {
-			line = "> " + line
+			line = selectedStyle.Render("> ") + line
 		} else {
 			line = "  " + line
 		}
@@ -255,7 +619,7 @@ func (m Model) viewLive() string {
 			idx = len(reqs) - 1
 		}
 		b.WriteString("\n")
-		b.WriteString(detailView(reqs[idx]))
+		b.WriteString(detailBoxStyle.Render(strings.TrimSuffix(detailView(reqs[idx]), "\n")))
 	}
 	return b.String()
 }
@@ -304,13 +668,28 @@ func (m Model) sortedAggregates() []store.AggregateRow {
 
 func (m Model) viewAggregate() string {
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("Aggregate (sorted by %s)\n", sortFields[m.sortField]))
+	b.WriteString(headerStyle.Render(fmt.Sprintf("Aggregate (sorted by %s)", sortFields[m.sortField])) + "\n")
 	if len(m.aggregates) == 0 {
 		b.WriteString("no requests in window\n")
 		return b.String()
 	}
-	b.WriteString("Provider Model Stream Count Err% TTFT p50 TTFT p95 Total p50 Total p95 TPS p50\n")
-	for i, g := range m.sortedAggregates() {
+	rows := m.sortedAggregates()
+	start, end := m.visibleRange(len(rows))
+	if start > 0 || end < len(rows) {
+		b.WriteString(dimStyle.Render(fmt.Sprintf("rows %d-%d of %d", start+1, end, len(rows))) + "\n")
+	}
+	var maxTotal, maxTPS float64
+	for _, g := range rows {
+		if g.TotalP50 != nil && *g.TotalP50 > maxTotal {
+			maxTotal = *g.TotalP50
+		}
+		if g.TPSP50 != nil && *g.TPSP50 > maxTPS {
+			maxTPS = *g.TPSP50
+		}
+	}
+	b.WriteString(headerStyle.Render("Provider Model Stream Count Err% TTFT p50 TTFT p95 Total p50 Total p95 TPS p50 Bars") + "\n")
+	for i := start; i < end; i++ {
+		g := rows[i]
 		errPct := 0.0
 		if g.Count > 0 {
 			errPct = float64(g.Errors) / float64(g.Count) * 100
@@ -325,8 +704,23 @@ func (m Model) viewAggregate() string {
 			fmtMSPtr(g.TTFTP50), fmtMSPtr(g.TTFTP95),
 			fmtMSPtr(g.TotalP50), fmtMSPtr(g.TotalP95),
 			fmtNumPtr(g.TPSP50))
+		errFrac := 0.0
+		if g.Count > 0 {
+			errFrac = float64(g.Errors) / float64(g.Count)
+		}
+		line += " " + renderBar(errFrac, 6, errorBarStyle(errFrac))
+		if maxTotal > 0 && g.TotalP50 != nil {
+			line += " " + renderBar(*g.TotalP50/maxTotal, 8, meterWarnStyle)
+		} else {
+			line += " " + renderBar(0, 8, meterWarnStyle)
+		}
+		if maxTPS > 0 && g.TPSP50 != nil {
+			line += " " + renderBar(*g.TPSP50/maxTPS, 8, meterGoodStyle)
+		} else {
+			line += " " + renderBar(0, 8, meterGoodStyle)
+		}
 		if i == m.selected {
-			line = "> " + line
+			line = selectedStyle.Render("> ") + line
 		} else {
 			line = "  " + line
 		}
@@ -337,26 +731,170 @@ func (m Model) viewAggregate() string {
 
 func (m Model) viewOps() string {
 	var b strings.Builder
-	b.WriteString("Ops\n")
+	b.WriteString(headerStyle.Render("Ops") + "\n")
 	if len(m.ops) == 0 {
 		b.WriteString("no ops events\n")
 		return b.String()
 	}
 	ops := append([]store.OpEvent(nil), m.ops...)
 	sort.SliceStable(ops, func(i, j int) bool { return ops[i].Time.After(ops[j].Time) })
-	b.WriteString("Time Level Probe Code Message\n")
-	for i, op := range ops {
+	start, end := m.visibleRange(len(ops))
+	if start > 0 || end < len(ops) {
+		b.WriteString(dimStyle.Render(fmt.Sprintf("rows %d-%d of %d", start+1, end, len(ops))) + "\n")
+	}
+	b.WriteString(headerStyle.Render("Time Level Probe Code Message") + "\n")
+	for i := start; i < end; i++ {
+		op := ops[i]
 		ts := "-"
 		if !op.Time.IsZero() {
 			ts = op.Time.Local().Format("15:04:05")
 		}
-		line := fmt.Sprintf("%s %s %s %s %s", ts, op.Level, op.Probe, op.Code, op.Message)
+		levelStyle := levelInfoStyle
+		switch strings.ToLower(op.Level) {
+		case "warn", "warning":
+			levelStyle = levelWarnStyle
+		case "error", "fatal":
+			levelStyle = levelErrorStyle
+		}
+		line := fmt.Sprintf("%s %s %s %s %s", ts, levelStyle.Render(op.Level), op.Probe, op.Code, op.Message)
 		if i == m.selected {
-			line = "> " + line
+			line = selectedStyle.Render("> ") + line
 		} else {
 			line = "  " + line
 		}
 		b.WriteString(line + "\n")
+	}
+	return b.String()
+}
+
+func compactBytes(v int64) string {
+	abs := v
+	if abs < 0 {
+		abs = -abs
+	}
+	switch {
+	case abs >= 1<<30:
+		return fmt.Sprintf("%.1fG", float64(v)/float64(1<<30))
+	case abs >= 1<<20:
+		return fmt.Sprintf("%.1fM", float64(v)/float64(1<<20))
+	case abs >= 1<<10:
+		return fmt.Sprintf("%.1fK", float64(v)/1024)
+	default:
+		return fmt.Sprintf("%dB", v)
+	}
+}
+
+func (m Model) filteredFlows() []store.ExternalFlow {
+	flows := append([]store.ExternalFlow(nil), m.flows...)
+	if m.filter != "" {
+		needle := strings.ToLower(m.filter)
+		out := flows[:0]
+		for _, f := range flows {
+			hay := strings.ToLower(strings.Join([]string{
+				f.Host, f.RemoteAddr, f.LocalAddr, f.PName, f.Probe, f.ConnectionID,
+			}, " "))
+			if strings.Contains(hay, needle) {
+				out = append(out, f)
+			}
+		}
+		flows = out
+	}
+	sort.SliceStable(flows, func(i, j int) bool {
+		if !flows[i].LastSeen.Equal(flows[j].LastSeen) {
+			return flows[i].LastSeen.After(flows[j].LastSeen)
+		}
+		return flows[i].FlowID < flows[j].FlowID
+	})
+	return flows
+}
+
+func flowFlags(f store.ExternalFlow) string {
+	var flags []string
+	if f.Closed {
+		flags = append(flags, "closed")
+	} else {
+		flags = append(flags, "open")
+	}
+	if f.Unparsed {
+		flags = append(flags, "unparsed")
+	}
+	if f.Errors > 0 {
+		flags = append(flags, fmt.Sprintf("err=%d", f.Errors))
+	}
+	return strings.Join(flags, ",")
+}
+
+func flowHasIssue(f store.ExternalFlow) bool {
+	return f.Unparsed || f.Errors > 0
+}
+
+func flowDetailView(f store.ExternalFlow) string {
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("Flow: %s Probe: %s Protocol: %s\n", f.ConnectionID, f.Probe, f.Protocol))
+	b.WriteString(fmt.Sprintf("Local: %s Remote: %s Host: %s\n", f.LocalAddr, f.RemoteAddr, f.Host))
+	b.WriteString(fmt.Sprintf("Process: %s[%d]\n", f.PName, f.PID))
+	b.WriteString(fmt.Sprintf("first seen=%s last seen=%s\n", fmtTime(f.FirstSeen), fmtTime(f.LastSeen)))
+	b.WriteString(fmt.Sprintf("bytes out=%s in=%s requests=%d errors=%d unparsed=%v closed=%v\n",
+		compactBytes(f.BytesOut), compactBytes(f.BytesIn), f.Requests, f.Errors, f.Unparsed, f.Closed))
+	return b.String()
+}
+
+func (m Model) viewAudit() string {
+	flows := m.filteredFlows()
+	var b strings.Builder
+	b.WriteString(headerStyle.Render("External Traffic") + "\n")
+	if len(flows) == 0 {
+		b.WriteString("no external traffic flows in window\n")
+		return b.String()
+	}
+	start, end := m.visibleRange(len(flows))
+	if start > 0 || end < len(flows) {
+		b.WriteString(dimStyle.Render(fmt.Sprintf("rows %d-%d of %d", start+1, end, len(flows))) + "\n")
+	}
+	b.WriteString(headerStyle.Render("Last Process[PID] Remote Host Probe Out In Reqs Flags") + "\n")
+	for i := start; i < end; i++ {
+		f := flows[i]
+		process := "-"
+		if f.PName != "" {
+			process = fmt.Sprintf("%s[%d]", f.PName, f.PID)
+		} else if f.PID != 0 {
+			process = fmt.Sprintf("-[%d]", f.PID)
+		}
+		host := f.Host
+		if host == "" {
+			host = "-"
+		}
+		remote := f.RemoteAddr
+		if remote == "" {
+			remote = "-"
+		}
+		probe := f.Probe
+		if probe == "" {
+			probe = "-"
+		}
+		line := fmt.Sprintf("%s %s %s %s %s %s %s %d %s",
+			fmtTime(f.LastSeen), process, remote, host, probe,
+			compactBytes(f.BytesOut), compactBytes(f.BytesIn), f.Requests, flowFlags(f))
+		if i == m.selected {
+			line = selectedStyle.Render("> ") + line
+		} else {
+			line = "  " + line
+		}
+		if flowHasIssue(f) {
+			line = failedStyle.Render(line)
+		}
+		b.WriteString(line + "\n")
+	}
+	if m.showDetail {
+		idx := m.selected
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= len(flows) {
+			idx = len(flows) - 1
+		}
+		b.WriteString("\n")
+		b.WriteString(detailBoxStyle.Render(strings.TrimSuffix(flowDetailView(flows[idx]), "\n")))
 	}
 	return b.String()
 }

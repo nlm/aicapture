@@ -25,6 +25,7 @@ type Pipeline struct {
 	opts        Options
 	reassembler *httpstream.Reassembler
 	extractor   *metrics.Extractor
+	flows       *flowTracker
 	unparsed    map[string]int64
 }
 
@@ -41,15 +42,18 @@ func NewPipeline(st *store.Store, opts Options) *Pipeline {
 		extractor: metrics.NewExtractor(opts.Metrics),
 		unparsed:  make(map[string]int64),
 	}
+	p.flows = newFlowTracker(st, opts.Logf)
 	p.reassembler = httpstream.NewReassembler(p.handleEvent)
 	return p
 }
 
 func (p *Pipeline) HandleRecord(rec ecapture.Record) {
+	p.flows.ObserveRecord(rec)
 	p.reassembler.Feed(rec)
 }
 
 func (p *Pipeline) handleEvent(ev httpstream.Event) {
+	p.flows.ObserveEvent(ev)
 	if ev.Err != nil && errors.Is(ev.Err, httpstream.ErrUnparsed) {
 		p.unparsed[ev.Err.Error()]++
 		return
@@ -73,6 +77,7 @@ func (p *Pipeline) handleEvent(ev httpstream.Event) {
 
 func (p *Pipeline) Sweep(now time.Time) {
 	p.reassembler.Sweep(now, idleTimeout)
+	p.flows.Flush(now)
 }
 
 func (p *Pipeline) FlushOps(now time.Time) {
@@ -99,4 +104,5 @@ func (p *Pipeline) FlushOps(now time.Time) {
 
 func (p *Pipeline) Close() {
 	p.reassembler.Close()
+	p.flows.Flush(time.Now())
 }

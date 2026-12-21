@@ -139,7 +139,7 @@ func (x *Extractor) handleRequestHeaders(ev httpstream.Event) []Record {
 	st.method = ev.Request.Method
 	st.pid = ev.PID
 	st.pname = ev.PName
-	st.candidate = endpointMatches(ev.Request.Path, x.opt.EndpointPatterns)
+	st.candidate = endpointMatchesHost(ev.Request.Host, ev.Request.Path, x.opt.EndpointPatterns)
 	st.provider = providerFor(ev.Request.Host, x.opt.Providers)
 	st.endpoint = stripQuery(ev.Request.Path)
 	return nil
@@ -550,16 +550,82 @@ func stripQuery(path string) string {
 }
 
 func endpointMatches(path string, patterns []string) bool {
+	return endpointMatchesHost("", path, patterns)
+}
+
+func endpointMatchesHost(host, path string, patterns []string) bool {
 	p := stripQuery(path)
+	h := hostWithoutPort(host)
 	for _, pat := range patterns {
-		if pat != "" && strings.HasSuffix(p, pat) {
+		if pat == "" {
+			continue
+		}
+		if strings.HasPrefix(pat, "/") {
+			if pathPatternMatch(pat, p) {
+				return true
+			}
+			continue
+		}
+		pat = strings.TrimPrefix(strings.TrimPrefix(pat, "https://"), "http://")
+		phost, ppath := pat, ""
+		if idx := strings.IndexByte(pat, '/'); idx >= 0 {
+			phost, ppath = pat[:idx], pat[idx:]
+		}
+		if h == "" || !globMatch(strings.ToLower(hostWithoutPort(phost)), strings.ToLower(h)) {
+			continue
+		}
+		if ppath == "" || pathPatternMatch(ppath, p) {
 			return true
 		}
 	}
 	return false
 }
 
-func providerFor(host string, providers map[string]string) string {
+func pathPatternMatch(pattern, p string) bool {
+	if !strings.ContainsAny(pattern, "*?") {
+		return strings.HasSuffix(p, pattern)
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] == '/' && globMatch(pattern, p[i:]) {
+			return true
+		}
+	}
+	return false
+}
+
+func globMatch(pattern, s string) bool {
+	pi, si := 0, 0
+	star, match := -1, 0
+	for si < len(s) {
+		if pi < len(pattern) && (pattern[pi] == s[si] || (pattern[pi] == '?' && s[si] != '/')) {
+			pi++
+			si++
+			continue
+		}
+		if pi < len(pattern) && pattern[pi] == '*' {
+			star = pi
+			match = si
+			pi++
+			continue
+		}
+		if star >= 0 {
+			if s[match] == '/' {
+				return false
+			}
+			pi = star + 1
+			match++
+			si = match
+			continue
+		}
+		return false
+	}
+	for pi < len(pattern) && pattern[pi] == '*' {
+		pi++
+	}
+	return pi == len(pattern)
+}
+
+func hostWithoutPort(host string) string {
 	hostname := host
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		hostname = h
@@ -570,6 +636,11 @@ func providerFor(host string, providers map[string]string) string {
 			}
 		}
 	}
+	return hostname
+}
+
+func providerFor(host string, providers map[string]string) string {
+	hostname := hostWithoutPort(host)
 	if providers != nil {
 		if p, ok := providers[hostname]; ok {
 			return p

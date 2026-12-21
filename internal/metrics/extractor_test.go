@@ -337,6 +337,36 @@ func TestProviderAndEndpointHelpers(t *testing.T) {
 	if !endpointMatches("/prefix/v1/messages", []string{"/v1/messages"}) {
 		t.Fatal("suffix endpoint match failed")
 	}
+	if !endpointMatchesHost("api.scaleway.ai", "/c5ca/v1/chat/completions", []string{"api.scaleway.ai/v1/chat/completions"}) {
+		t.Fatal("host+path endpoint match failed")
+	}
+	if endpointMatchesHost("other.example", "/v1/chat/completions", []string{"api.scaleway.ai/v1/chat/completions"}) {
+		t.Fatal("host endpoint pattern must not match another host")
+	}
+	if !endpointMatchesHost("api.scaleway.ai:443", "/custom", []string{"https://api.scaleway.ai"}) {
+		t.Fatal("host-only endpoint match failed")
+	}
+	if !endpointMatchesHost("api.scaleway.ai", "/c5ca/v1/chat/completions", []string{"*.scaleway.ai/v1/*/completions"}) {
+		t.Fatal("wildcard endpoint match failed")
+	}
+	if endpointMatchesHost("api.other.ai", "/v1/chat/completions", []string{"*.scaleway.ai"}) {
+		t.Fatal("wildcard host must not match another domain")
+	}
+	if !endpointMatchesHost("api.scaleway.ai", "/prefix/v1/chat/completions", []string{"/v1/*/completions"}) {
+		t.Fatal("wildcard path suffix match failed")
+	}
+	if !endpointMatchesHost("api.scaleway.ai", "/v1/chat/completions", []string{"/v1/chat/completion?"}) {
+		t.Fatal("single-char wildcard match failed")
+	}
+	if endpointMatchesHost("api.scaleway.ai", "/v1/chat/completions", []string{"/v1/*"}) {
+		t.Fatal("* must not cross a slash")
+	}
+	if endpointMatchesHost("api.scaleway.ai", "/v1/chat/completions", []string{"/v1/chat?completions"}) {
+		t.Fatal("? must not match a slash")
+	}
+	if !endpointMatchesHost("api.scaleway.ai", "/v1/chat/completions", []string{"/v1/*/*"}) {
+		t.Fatal("multiple wildcard segments should match")
+	}
 }
 
 func TestComputeErrorPrecedence(t *testing.T) {

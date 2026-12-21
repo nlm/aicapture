@@ -124,6 +124,7 @@ type h1Exchange struct {
 
 type http1Conn struct {
 	connID    string
+	probe     string
 	sink      Sink
 	seq       int
 	reqBuf    []byte
@@ -139,9 +140,12 @@ func newHTTP1Conn(connID string, sink Sink) *http1Conn {
 	return &http1Conn{connID: connID, sink: sink}
 }
 
+func (c *http1Conn) setProbe(probe string) { c.probe = probe }
+
 func (c *http1Conn) emit(ex *h1Exchange, kind EventKind, at time.Time, mod func(*Event)) {
 	ev := Event{
 		Time:         at,
+		Probe:        c.probe,
 		ExchangeID:   ex.id,
 		ConnectionID: c.connID,
 		StreamID:     "0",
@@ -182,7 +186,7 @@ func (c *http1Conn) parseRequests(at time.Time) {
 			c.reqBuf = c.reqBuf[idx+4:]
 			req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(headerBytes)))
 			if err != nil {
-				ev := Event{Time: at, ExchangeID: c.connID + "#0", ConnectionID: c.connID, StreamID: "0", PID: c.pid, PName: c.pname, Kind: EventError, Err: fmt.Errorf("bad request: %w", err)}
+				ev := Event{Time: at, Probe: c.probe, ExchangeID: c.connID + "#0", ConnectionID: c.connID, StreamID: "0", PID: c.pid, PName: c.pname, Kind: EventError, Err: fmt.Errorf("bad request: %w", err)}
 				c.sink(ev)
 				return
 			}

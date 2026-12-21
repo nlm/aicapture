@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -70,8 +71,11 @@ func TestRunUsageVersionAndReportTable(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 	missing := filepath.Join(t.TempDir(), "missing.db")
-	if code := Run([]string{"report", "--since", "1h", "--db", missing}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "open read-only db") {
+	if code := Run([]string{"report", "--since", "1h", "--db", missing}, &stdout, &stderr); code != 0 {
 		t.Fatalf("missing db exit=%d stderr=%q", code, stderr.String())
+	}
+	if _, err := os.Stat(missing); err != nil {
+		t.Fatalf("missing db was not initialized: %v", err)
 	}
 
 	path := filepath.Join(t.TempDir(), "table.db")
@@ -95,6 +99,23 @@ func TestRunUsageVersionAndReportTable(t *testing.T) {
 	}
 }
 
+func TestTUILiveModeSelection(t *testing.T) {
+	t.Setenv("AICAPTURE_DB", "")
+	if !tuiLiveMode(false, "") {
+		t.Fatal("default TUI should be live in-memory")
+	}
+	if tuiLiveMode(true, "") {
+		t.Fatal("--attach must disable live mode")
+	}
+	if tuiLiveMode(false, "/tmp/x.db") {
+		t.Fatal("--db must disable live mode")
+	}
+	t.Setenv("AICAPTURE_DB", "/tmp/env.db")
+	if tuiLiveMode(false, "") {
+		t.Fatal("AICAPTURE_DB must disable live mode")
+	}
+}
+
 func TestTUICommandEarlyErrors(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	if code := Run([]string{"tui", "--since", "bad"}, &stdout, &stderr); code != 2 {
@@ -103,8 +124,12 @@ func TestTUICommandEarlyErrors(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing.db")
 	stdout.Reset()
 	stderr.Reset()
-	if code := Run([]string{"tui", "--db", missing}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "open read-only db") {
-		t.Fatalf("missing db exit=%d stderr=%q", code, stderr.String())
+	_ = Run([]string{"tui", "--db", missing}, &stdout, &stderr)
+	if strings.Contains(stderr.String(), "open read-only db") {
+		t.Fatalf("missing db should be initialized: %q", stderr.String())
+	}
+	if _, err := os.Stat(missing); err != nil {
+		t.Fatalf("missing db was not initialized: %v", err)
 	}
 }
 
