@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -157,13 +159,43 @@ func RunChecks(cfg config.Config, set *profiles.Set, env DoctorEnv) []CheckResul
 	}
 
 	if set != nil {
+		seenGotls := make(map[string]bool)
+		resolvedGotls := make(map[string]bool)
 		for _, p := range set.GoTLSBinaries() {
+			resolvedGotls[cleanedPath(p)] = true
 			name := "gotls:" + p
+			seenGotls[name] = true
 			if _, err := stat(p); err != nil {
 				results = append(results, CheckResult{Name: name, Required: false, OK: false, Detail: p + ": " + err.Error()})
 			} else {
 				results = append(results, CheckResult{Name: name, Required: false, OK: true, Detail: "exists"})
 			}
+		}
+		// Resolution discards configured GoTLS entries that do not resolve to
+		// existing files, so check configured enabled entries against the
+		// resolved set as well to keep missing binaries visible.
+		for _, entry := range configuredGoTLSEntries(cfg, set) {
+			candidates, entryErr := doctorGoTLSCandidates(entry, stat, env.LookPath)
+			covered := false
+			for _, candidate := range candidates {
+				if resolvedGotls[candidate] {
+					covered = true
+					break
+				}
+			}
+			if covered {
+				continue
+			}
+			name := "gotls:" + entry
+			if seenGotls[name] || seenGotls["gotls:"+cleanedPath(entry)] {
+				continue
+			}
+			seenGotls[name] = true
+			detail := entry + ": not in resolved Go TLS binaries"
+			if entryErr != nil {
+				detail = entry + ": " + entryErr.Error()
+			}
+			results = append(results, CheckResult{Name: name, Required: false, OK: false, Detail: detail})
 		}
 		if env.LookPath != nil {
 			for _, name := range set.Names() {
@@ -214,6 +246,89 @@ func RunChecks(cfg config.Config, set *profiles.Set, env DoctorEnv) []CheckResul
 		}
 	}
 	return results
+}
+
+func cleanedPath(path string) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(path)
+}
+
+func configuredGoTLSEntries(cfg config.Config, set *profiles.Set) []string {
+	var entries []string
+	if set != nil {
+		for _, name := range set.Names() {
+			r, ok := set.Get(name)
+			if !ok {
+				continue
+			}
+			for _, entry := range r.Profile.GoTLS {
+				if strings.TrimSpace(entry) != "" {
+					entries = append(entries, entry)
+				}
+			}
+		}
+		return entries
+	}
+	names := make([]string, 0, len(cfg.Profiles))
+	for name := range cfg.Profiles {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		p := cfg.Profiles[name]
+		if !p.IsEnabled() {
+			continue
+		}
+		for _, entry := range p.GoTLS {
+			if strings.TrimSpace(entry) != "" {
+				entries = append(entries, entry)
+			}
+		}
+	}
+	return entries
+}
+
+// doctorGoTLSCandidates mirrors profile GoTLS entry resolution closely enough
+// to tell whether a configured entry maps into the resolved binary set.
+func doctorGoTLSCandidates(entry string, stat func(string) (os.FileInfo, error), lookPath func(string) (string, error)) ([]string, error) {
+	if strings.ContainsAny(entry, "*?[") {
+		matches, err := filepath.Glob(entry)
+		if err != nil {
+			return nil, err
+		}
+		var candidates []string
+		for _, match := range matches {
+			if fi, err := stat(match); err == nil && !fi.IsDir() {
+				candidates = append(candidates, cleanedPath(match))
+			}
+		}
+		if len(candidates) == 0 {
+			return nil, fmt.Errorf("no matches")
+		}
+		return candidates, nil
+	}
+	candidates := []string{cleanedPath(entry)}
+	fi, statErr := stat(entry)
+	if statErr == nil {
+		if !fi.IsDir() {
+			return candidates, nil
+		}
+		statErr = fmt.Errorf("is a directory")
+	}
+	if lookPath != nil {
+		if path, err := lookPath(entry); err == nil && path != "" {
+			candidates = append(candidates, cleanedPath(path))
+			return candidates, nil
+		} else if err != nil {
+			statErr = err
+		}
+	}
+	if statErr == nil {
+		statErr = os.ErrNotExist
+	}
+	return candidates, statErr
 }
 
 func FormatChecks(results []CheckResult, w io.Writer) {

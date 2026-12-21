@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -297,6 +298,37 @@ func TestDoctorChecksProfileGoTLS(t *testing.T) {
 		UID:    0,
 		CapEff: ^uint64(0),
 		Stat:   os.Stat,
+		CheckEcap: func() CheckResult {
+			return CheckResult{Name: "ecapture", OK: true, Required: true}
+		},
+	})
+	for _, r := range results {
+		if r.Name == "gotls:"+missing {
+			if r.OK || r.Required || !strings.Contains(r.Detail, missing) {
+				t.Fatalf("gotls check = %+v", r)
+			}
+			return
+		}
+	}
+	t.Fatalf("gotls:%s check missing: %+v", missing, results)
+}
+
+func TestDoctorConfiguredMissingGoTLSFailsUnderRealLookup(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing-crush-gotls")
+	cfg := config.Defaults()
+	cfg.Profiles["crush"] = config.Profile{Executables: []string{"crush"}, GoTLS: []string{missing}}
+	set, err := profiles.Resolve(cfg, nil, profiles.DefaultLookup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := set.GoTLSBinaries(); len(got) != 0 {
+		t.Fatalf("resolution should discard missing gotls entry, got %v", got)
+	}
+	results := RunChecks(cfg, set, DoctorEnv{
+		UID:      0,
+		CapEff:   ^uint64(0),
+		Stat:     os.Stat,
+		LookPath: exec.LookPath,
 		CheckEcap: func() CheckResult {
 			return CheckResult{Name: "ecapture", OK: true, Required: true}
 		},
