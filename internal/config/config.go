@@ -28,8 +28,6 @@ type Config struct {
 	DBPath             string            `toml:"db_path"`
 	RetentionDays      int               `toml:"retention_days"`
 	EcapBin            string            `toml:"ecapture_bin"`
-	Verbose            bool              `toml:"verbose"`
-	ResetConnections   bool              `toml:"reset_connections"`
 	Sink               string            `toml:"sink"`
 	Langfuse           Langfuse          `toml:"langfuse"`
 }

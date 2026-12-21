@@ -146,23 +146,7 @@ func RunChecks(cfg config.Config, env DoctorEnv) []CheckResult {
 		if cfg.DBPath != "" {
 			dir := filepath.Dir(cfg.DBPath)
 			fi, err := stat(dir)
-			if err != nil && os.IsNotExist(err) {
-				parent := dir
-				for parent != "." && parent != string(filepath.Separator) {
-					parent = filepath.Dir(parent)
-					if parent == "." || parent == string(filepath.Separator) {
-						break
-					}
-					if _, perr := stat(parent); perr == nil {
-						break
-					}
-				}
-				if werr := checkDirRW(parent); werr != nil {
-					results = append(results, CheckResult{Name: "db_dir", Required: true, OK: false, Detail: dir + ": " + err.Error()})
-				} else {
-					results = append(results, CheckResult{Name: "db_dir", Required: true, OK: true, Detail: dir + " will be created under " + parent})
-				}
-			} else if err != nil {
+			if err != nil {
 				results = append(results, CheckResult{Name: "db_dir", Required: true, OK: false, Detail: err.Error()})
 			} else if !fi.IsDir() {
 				results = append(results, CheckResult{Name: "db_dir", Required: true, OK: false, Detail: dir + " is not a directory"})

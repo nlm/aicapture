@@ -1,15 +1,14 @@
 # aicapture
 
 `aicapture` is a Linux-local, out-of-data-path observer for HTTPS inference API
-calls made by AI agents such as Crush and Claude Code. It observes decrypted TLS
+calls made by AI agents such as Crush and Claude Code. It watches decrypted TLS
 traffic with eCapture and records per-request latency, streaming, token, and
 error metrics.
 
 - `aicapture capture` captures traffic and writes to the configured sink:
   SQLite (default), JSONL on stdout, or Langfuse.
-- `aicapture tui` is an interactive live dashboard. By default it runs capture
-  in-memory and needs no separate `capture` process or database file.
-- `aicapture report` prints scriptable tables or JSON from SQLite.
+- `aicapture tui` is an interactive read-only dashboard over SQLite.
+- `aicapture report` prints scriptable tables or JSON.
 - `aicapture doctor` checks prerequisites and configuration.
 
 ## Purpose and non-goals
@@ -81,11 +80,10 @@ filter = "tcp port 443"
 pid = 0
 cgroup_path = ""
 
-# SQLite database path. Empty uses the resolved default above unless --db or
-# AICAPTURE_DB is set. If this key is set and no flag/env override is given,
-# this path is used by the sqlite capture sink, report, doctor, and
-# `tui --attach`. Default `tui` runs live capture in memory and ignores this
-# path; the json and langfuse sinks also ignore it.
+# SQLite database path for the sqlite capture sink, report, doctor, and tui.
+# Empty uses the resolved default above unless --db or AICAPTURE_DB is set.
+# The json and langfuse sinks keep their store in memory and do not create a
+# database file.
 db_path = ""
 
 # Delete request and ops rows older than this many days (0 disables pruning).
@@ -94,26 +92,13 @@ retention_days = 30
 # Also recognize any POST JSON request whose body has a "model" string.
 detect_any_model_json = false
 
-# Print probe/ops diagnostics to stderr (same as capture --verbose).
-verbose = false
-
-# After a gotls probe starts, reset established port-443 sockets owned by that
-# gotls binary so it reconnects and gotls can decrypt it (same as
-# --reset-connections). Requires root/CAP_NET_ADMIN and may abort in-flight
-# requests.
-reset_connections = false
-
 # Capture sink: "sqlite" (default), "langfuse", or "json".
 # sqlite stores request rows in SQLite and prints compact request lines to stdout.
 # json writes one JSON object per line to stdout and diagnostics to stderr.
 # langfuse batches trace/generation events to the Langfuse ingestion API.
 sink = "sqlite"
 
-# Inference endpoints to observe. Entries starting with "/" match a path suffix;
-# entries like "api.example.com" or "api.example.com/v1/chat/completions" match
-# a host (optionally with a path suffix). Scheme prefixes and ports are ignored.
-# Glob wildcards are supported: * matches any non-/ sequence, ? matches one
-# non-/ character (for example "*.example.com/v1/*/completions").
+# Inference endpoint paths to observe.
 endpoint_patterns = [
   "/v1/chat/completions",
   "/v1/completions",
@@ -139,7 +124,7 @@ host = ""
 # Probe processes managed by the supervisor.
 [probes]
 tls = true        # OpenSSL/BoringSSL probe; required
-gotls = []        # Go binaries to inspect with `ecapture gotls`, e.g. ["/usr/bin/crush"]
+gotls = []        # Go binaries to inspect with `ecapture gotls`, e.g. ["/usr/local/bin/crush"]
 gnutls = false    # GnuTLS probe; optional
 ```
 
@@ -148,16 +133,6 @@ probes (`gotls`, `gnutls`) that are missing, unhookable, or fail to start are
 skipped with an ops event. Configured `gotls` binaries are re-checked every 10
 seconds; if the binary changes, the probe is restarted. Dead probes are retried
 with a 2 second backoff.
-
-**Go TLS (`gotls`) caveat:** `ecapture gotls` uses pcapng packet capture and
-needs the TLS handshake to decrypt a connection. Connections opened before the
-`gotls` probe starts, or long-lived keep-alive connections reused by an
-already-running Go process (for example Crush), may be missed until that process
-opens a new TLS connection (restarting the target process forces this). Pass
-`--reset-connections` to `capture` or `tui` (or set `reset_connections = true`)
-to reset matching established port-443 sockets owned by configured `gotls`
-binaries after their probe starts; this forces reconnects but aborts in-flight
-requests and requires root/`CAP_NET_ADMIN`.
 
 ## Deployment
 
@@ -193,10 +168,10 @@ The store creates the database directory with mode `0750` and the database file
 with mode `0640`. If a group named `aicapture` exists, the store also attempts
 to set group ownership on the directory, database, and `-wal`/`-shm` files so
 group members can read them. SQLite runs in WAL mode so the `sqlite` capture
-sink can write while `report` and `tui --attach` open the database read-only
-concurrently. With a dedicated
-user, keep the database group readable (for example group `aicapture`) so
-unprivileged users can run `aicapture report` and `aicapture tui --attach`.
+sink can write while `report` and `tui` open the database read-only
+concurrently. With a dedicated user, keep the database group readable (for
+example group `aicapture`) so unprivileged users can run `aicapture report` and
+`aicapture tui`.
 
 SQLite still needs a writable directory to create `-shm` while a WAL is active.
 While the `sqlite` capture sink is running, a read-only `report`/`tui` only
@@ -214,8 +189,6 @@ directory group-writable (for example `0770`), or keep `capture` running.
 ```bash
 sudo aicapture capture --config /etc/aicapture/config.toml
 aicapture capture --db /var/lib/aicapture/aicapture.db --foreground
-sudo aicapture capture --verbose   # or -v: startup info, probe logs, ops, heartbeats
-sudo aicapture capture --reset-connections   # reset existing :443 sockets of gotls binaries
 aicapture capture --sink json --config /etc/aicapture/config.toml
 sudo aicapture capture --sink langfuse --config /etc/aicapture/config.toml --langfuse-host https://cloud.langfuse.com
 ```
@@ -230,27 +203,21 @@ Flags:
 - `--langfuse-host URL`: override `LANGFUSE_HOST` and `[langfuse] host` for the
   `langfuse` sink. Precedence is flag, then environment, then config.
 - `--foreground`: run in the foreground (default true).
-- `--verbose` / `-v`: print startup summary, supervisor/pipeline ops events
-  (including eCapture probe logs), and heartbeat lines to stderr.
-- `--reset-connections`: reset existing port-443 sockets owned by configured
-  `gotls` binaries after probe startup.
 
 `capture` starts the configured probes and runs the record pipeline into the
-selected sink. With `--verbose`/`-v` (or `verbose = true` in config), startup
-summary, supervisor/pipeline ops events, and heartbeat lines go to stderr.
-Diagnostics and warnings always go to stderr so they never mix with sink output.
-It writes a heartbeat ops event every 10 seconds, unparsed-transport rollups
-every 60 seconds, sweeps idle connections every 30 seconds, and prunes old
-SQLite rows hourly. Startup checks `ecapture tls --help` for `--text-raw` and
-`--text-source`; a failed check emits a warning and an `ecapture_check` ops
+selected sink. Diagnostics and warnings go to stderr so they never mix with sink
+output. It writes a heartbeat ops event every 10 seconds, unparsed-transport
+rollups every 60 seconds, sweeps idle connections every 30 seconds, and prunes
+old SQLite rows hourly. Startup checks `ecapture tls --help` for `--text-raw`
+and `--text-source`; a failed check emits a warning and an `ecapture_check` ops
 event but the supervisor is still attempted.
 
 Sinks:
 
 - `sqlite` (default): writes request metrics and ops to SQLite at `db_path` /
   `--db` / `AICAPTURE_DB`, and prints a compact line for each completed request
-  to stdout. `aicapture report` and `aicapture tui --attach` remain SQLite-only;
-  live `aicapture tui` stays in-memory and writes no database.
+  to stdout. `aicapture report` and `aicapture tui` remain SQLite-only read-only
+  views and are unaffected by the other sink choices.
 - `json`: writes one compact JSON object per line to stdout using schema
   `aicapture.request.v1`; no SQLite database is used or created. Diagnostics go
   to stderr. The process ignores `SIGPIPE` and treats a closed stdout pipe as a
@@ -264,57 +231,28 @@ Sinks:
 ### `aicapture tui`
 
 ```bash
-aicapture tui                              # live capture, in-memory, no daemon needed
-aicapture tui --since 15m --config /etc/aicapture/config.toml
-aicapture tui --attach                     # read-only view of the configured SQLite database
 aicapture tui --db /var/lib/aicapture/aicapture.db --since 24h
 ```
 
-By default the TUI runs the configured probes and metric pipeline itself into an
-in-memory SQLite database, polling every second, so launching `aicapture tui`
-alone shows live agent traffic without starting `capture` or writing to disk. The
-htop-inspired header shows request/error/pending/stream/token meters, average
-latency and TPS gauges, per-process bars, an REQ/ERR/TOK activity sparkline, and
-an `EXT` external-traffic summary. Below it, the dashboard strip shows latency
-histograms (TTFT/total), top provider/model traffic, probe health, active
-requests, and recent errors; on wide terminals these sit in two columns, and on
-narrower terminals they collapse into a compact stack. These widgets are
-rendered as cell buffers with Charmbracelet's `ultraviolet`. The TUI enforces a
-minimum terminal size of **80x24** and shows a centered resize message below
-that, while still letting `q`/`F10` quit.
-Use `--attach` (or an explicit `--db`/`AICAPTURE_DB`) to open an existing
-SQLite database read-only instead. Pass `--reset-connections` in live mode to
-reset existing TLS sockets of `gotls` binaries after their probe starts. Tabs
-are **Live** (scrollable requests with latency bars and detail pane),
-**Aggregate** (provider/model latency table with error/TPS bars), **Ops**
-(colored probe/progress events), and **Audit** (external traffic flows for
-security auditing, with detail pane and filtering). The status bar shows
-capture heartbeat age, probe status, active tab, time window, and filter; the
-footer shows function-key shortcuts.
-
-The pipeline records every observed connection flow (not just recognized LLM
-exchanges) in the `external_traffic` table: process/PID, local and remote
-address, HTTP host or TLS SNI when visible, probe name, bytes out/in, request
-and error counts, and unparsed/closed flags. The **Audit** tab lists these flows
-newest first and flags errors or unparsed traffic. Scope is limited to traffic
-visible to the configured probes (TLS/gotls and the configured filter, usually
-port 443); DNS, QUIC, and plaintext traffic require additional probes/config.
+Read-only live dashboard polling SQLite every second. It needs no capture
+privileges. Tabs are **Live** (requests and detail pane), **Aggregate**
+(provider/model latency table), and **Ops** (probe/progress events). The status
+bar shows capture heartbeat age, probe status, active tab, time window, and
+filter.
 
 Keys:
 
 | Key | Action |
 | --- | --- |
-| `1` / `2` / `3` / `4`, `Tab` / `F2` | Switch Live / Aggregate / Ops / Audit tabs |
+| `1` / `2` / `3`, `Tab` | Switch Live / Aggregate / Ops tabs |
 | Up / Down, `j` / `k` | Move selection |
-| `Enter` / `F8` | Toggle detail pane on Live or Audit tab |
-| `/` / `F4` | Filter by provider/model/process or flow host/remote/process (`Enter` applies, `Esc` cancels) |
-| `c` | Clear the active filter |
-| `w` / `F6` | Cycle window `15m -> 1h -> 24h -> 7d` |
-| `s` / `F3` | Cycle aggregate sort `ttft_p95 -> total_p50 -> tps_p50 -> errors -> count` |
-| `p` / `F7` | Pause/resume live refresh |
-| `r` / `F5` | Reload now |
-| `?` / `F1` | Toggle help overlay |
-| `q` / `F10` | Quit |
+| `Enter` | Toggle detail pane on Live tab |
+| `/` | Filter by provider/model/process (`Enter` applies, `Esc` cancels) |
+| `w` | Cycle window `15m -> 1h -> 24h -> 7d` |
+| `s` | Cycle aggregate sort `ttft_p95 -> total_p50 -> tps_p50 -> errors -> count` |
+| `p` | Pause/resume live refresh |
+| `r` | Reload now |
+| `q` / `Ctrl+C` | Quit |
 
 ### `aicapture report`
 

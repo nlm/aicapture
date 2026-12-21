@@ -48,16 +48,6 @@ func TestFormatRequestLine(t *testing.T) {
 
 func int64Ptr(v int64) *int64 { return &v }
 
-func TestFormatOpsLine(t *testing.T) {
-	at := time.Date(2026, 12, 19, 10, 2, 3, 0, time.UTC)
-	line := formatOpsLine(at, "warn", "tls", "probe_log", "missing_connection_start")
-	for _, want := range []string{"10:02:03", "warn", "tls", "probe_log", "missing_connection_start"} {
-		if !strings.Contains(line, want) {
-			t.Fatalf("line %q missing %q", line, want)
-		}
-	}
-}
-
 func exchangeRecords(t0 time.Time) (ecapture.Record, ecapture.Record) {
 	reqBody := `{"model":"gpt-4o-mini","stream":true}`
 	req := fmt.Sprintf("POST /v1/chat/completions HTTP/1.1\r\nHost: api.openai.com\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(reqBody), reqBody)
