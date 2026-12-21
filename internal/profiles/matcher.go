@@ -1,0 +1,204 @@
+package profiles
+
+import (
+	"path/filepath"
+	"strings"
+
+	"aicapture/internal/config"
+)
+
+// ProcInfo is the subset of process metadata needed for attribution.
+type ProcInfo struct {
+	PID    int64
+	PPID   int64
+	Comm   string
+	Exe    string
+	Cgroup string
+}
+
+// ProcLookup looks up process metadata by PID.
+type ProcLookup interface {
+	Lookup(pid int64) (ProcInfo, bool)
+}
+
+type matcherRule struct {
+	name    string
+	profile config.Profile
+}
+
+// Matcher attributes processes to enabled profiles.
+type Matcher struct {
+	set    *Set
+	lookup ProcLookup
+	rules  []matcherRule
+}
+
+// NewMatcher builds a matcher over the enabled profiles in set.
+func NewMatcher(set *Set, lookup ProcLookup) *Matcher {
+	m := &Matcher{set: set, lookup: lookup}
+	if set == nil {
+		return m
+	}
+	for _, name := range set.Names() {
+		if r, ok := set.Get(name); ok {
+			m.rules = append(m.rules, matcherRule{name: name, profile: r.Profile})
+		}
+	}
+	return m
+}
+
+const (
+	rankBaseGlob  = 1
+	rankBaseExact = 2
+	rankPathGlob  = 3
+	rankPathExact = 4
+)
+
+type matchCandidate struct {
+	name        string
+	cgroupDepth int
+	execRank    int
+	matched     bool
+}
+
+func betterCandidate(a, b matchCandidate) bool {
+	if a.cgroupDepth != b.cgroupDepth {
+		return a.cgroupDepth > b.cgroupDepth
+	}
+	if a.execRank != b.execRank {
+		return a.execRank > b.execRank
+	}
+	return a.name < b.name
+}
+
+// Attribute returns the profile name matching pid or one of its ancestors, or
+// "" when the process is unattributed.
+func (m *Matcher) Attribute(pid int64, pname string) string {
+	if m == nil || len(m.rules) == 0 {
+		return ""
+	}
+	chain := m.processChain(pid, pname)
+	if len(chain) == 0 {
+		return ""
+	}
+	var best matchCandidate
+	for _, rule := range m.rules {
+		cand := matchCandidate{name: rule.name}
+		for _, proc := range chain {
+			if depth, ok := matchCgroup(rule.profile.Cgroup, proc.Cgroup); ok {
+				if !cand.matched || depth > cand.cgroupDepth {
+					cand.cgroupDepth = depth
+				}
+				cand.matched = true
+			}
+			for _, pattern := range rule.profile.Executables {
+				if rank, ok := matchExecutable(pattern, proc); ok {
+					if rank > cand.execRank {
+						cand.execRank = rank
+					}
+					cand.matched = true
+				}
+			}
+		}
+		if cand.matched && (!best.matched || betterCandidate(cand, best)) {
+			best = cand
+		}
+	}
+	if !best.matched {
+		return ""
+	}
+	return best.name
+}
+
+func (m *Matcher) processChain(pid int64, pname string) []ProcInfo {
+	synthetic := ProcInfo{PID: pid, Comm: pname}
+	if m.lookup == nil {
+		return []ProcInfo{synthetic}
+	}
+	chain := make([]ProcInfo, 0, 4)
+	visited := make(map[int64]bool)
+	cur := pid
+	for hops := 0; hops < 64; hops++ {
+		if cur <= 0 || visited[cur] {
+			break
+		}
+		visited[cur] = true
+		info, ok := m.lookup.Lookup(cur)
+		if !ok {
+			if hops == 0 {
+				chain = append(chain, synthetic)
+			}
+			break
+		}
+		chain = append(chain, info)
+		if info.PPID <= 0 || info.PPID == info.PID {
+			break
+		}
+		cur = info.PPID
+	}
+	if len(chain) == 0 {
+		chain = append(chain, synthetic)
+	}
+	return chain
+}
+
+func matchCgroup(selector, cgroup string) (int, bool) {
+	if selector == "" || cgroup == "" {
+		return 0, false
+	}
+	if selector != "/" {
+		selector = strings.TrimRight(selector, "/")
+	}
+	if selector == "" {
+		return 0, false
+	}
+	if cgroup != selector && !strings.HasPrefix(cgroup, selector+"/") {
+		return 0, false
+	}
+	depth := 0
+	for _, part := range strings.Split(selector, "/") {
+		if part != "" {
+			depth++
+		}
+	}
+	if depth == 0 {
+		depth = 1
+	}
+	return depth, true
+}
+
+func matchExecutable(pattern string, proc ProcInfo) (int, bool) {
+	if pattern == "" {
+		return 0, false
+	}
+	glob := hasGlobMeta(pattern)
+	if strings.Contains(pattern, "/") {
+		if proc.Exe == "" {
+			return 0, false
+		}
+		ok, err := filepath.Match(pattern, proc.Exe)
+		if err != nil || !ok {
+			return 0, false
+		}
+		if glob {
+			return rankPathGlob, true
+		}
+		return rankPathExact, true
+	}
+	rank := rankBaseExact
+	if glob {
+		rank = rankBaseGlob
+	}
+	if proc.Exe != "" {
+		base := filepath.Base(proc.Exe)
+		if ok, err := filepath.Match(pattern, base); err == nil && ok {
+			return rank, true
+		}
+	}
+	if proc.Comm != "" {
+		if ok, err := filepath.Match(pattern, proc.Comm); err == nil && ok {
+			return rank, true
+		}
+	}
+	return 0, false
+}
