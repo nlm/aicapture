@@ -12,11 +12,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"aicapture/internal/config"
 	"aicapture/internal/ecapture"
+	"aicapture/internal/langfuse"
 	"aicapture/internal/metrics"
 	"aicapture/internal/store"
 )
@@ -298,5 +302,164 @@ func TestDoctorLangfuseHostFlag(t *testing.T) {
 		if strings.Contains(out, secret) || strings.Contains(stderr.String(), secret) {
 			t.Fatalf("doctor output leaked key %q:\n%s\n%s", secret, out, stderr.String())
 		}
+	}
+}
+
+type epipeWriter struct {
+	once  sync.Once
+	wrote chan struct{}
+}
+
+func newEPIPEWriter() *epipeWriter {
+	return &epipeWriter{wrote: make(chan struct{})}
+}
+
+func (w *epipeWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() { close(w.wrote) })
+	return 0, syscall.EPIPE
+}
+
+type failingSink struct {
+	err error
+}
+
+func (failingSink) Emit(metrics.Record)           {}
+func (failingSink) Done() <-chan struct{}         { return nil }
+func (s failingSink) Close(context.Context) error { return s.err }
+
+func TestRunCaptureLoopJSONSinkEPIPEStopsCleanly(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	t0 := time.Now().Add(-time.Second)
+	reqRec, respRec := exchangeRecords(t0)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	writer := newEPIPEWriter()
+	var stderr bytes.Buffer
+	sink := newJSONSink(writer, &stderr)
+	fake := supervisorFn(func(runCtx context.Context, records chan<- ecapture.Record) error {
+		records <- reqRec
+		records <- respRec
+		<-runCtx.Done()
+		return nil
+	})
+	loopDone := make(chan error, 1)
+	go func() {
+		loopDone <- runCaptureLoop(ctx, config.Defaults(), st, fake, sink, &stderr)
+	}()
+	select {
+	case err := <-loopDone:
+		if err != nil {
+			t.Fatalf("runCaptureLoop = %v, want nil on EPIPE", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("runCaptureLoop did not stop after JSON sink EPIPE")
+	}
+	select {
+	case <-writer.wrote:
+	case <-time.After(time.Second):
+		t.Fatal("JSON sink never attempted a write")
+	}
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), time.Second)
+	defer closeCancel()
+	if err := sink.Close(closeCtx); !errors.Is(err, syscall.EPIPE) {
+		t.Fatalf("Close = %v, want EPIPE", err)
+	}
+}
+
+func TestCloseCaptureSinkEPIPEIsCleanExit(t *testing.T) {
+	var stderr bytes.Buffer
+	if code := closeCaptureSink(failingSink{err: syscall.EPIPE}, &stderr); code != 0 || stderr.Len() != 0 {
+		t.Fatalf("EPIPE close exit=%d stderr=%q", code, stderr.String())
+	}
+	if code := closeCaptureSink(failingSink{}, &stderr); code != 0 {
+		t.Fatalf("nil close exit=%d stderr=%q", code, stderr.String())
+	}
+	stderr.Reset()
+	if code := closeCaptureSink(failingSink{err: errors.New("boom")}, &stderr); code != 1 || !strings.Contains(stderr.String(), "boom") {
+		t.Fatalf("error close exit=%d stderr=%q", code, stderr.String())
+	}
+}
+
+func TestCaptureLoopLangfuseFailureReported(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startedOnce sync.Once
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		startedOnce.Do(func() { close(started) })
+		<-release
+		attempts.Add(1)
+		http.Error(w, "down", http.StatusBadGateway)
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	t0 := time.Now().Add(-time.Second)
+	reqRec, respRec := exchangeRecords(t0)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fake := supervisorFn(func(runCtx context.Context, records chan<- ecapture.Record) error {
+		records <- reqRec
+		records <- respRec
+		cancel()
+		<-runCtx.Done()
+		return nil
+	})
+	var stderr bytes.Buffer
+	sink, err := newLangfuseSinkWithConfig(config.LangfuseSettings{Host: srv.URL, PublicKey: "pk", SecretKey: "sk"}, st, &stderr, langfuse.Config{
+		BatchSize: 1, FlushInterval: time.Hour, MaxRetries: 2, RetryBackoff: time.Millisecond,
+		QueueSize: 4, RequestTimeout: time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	loopDone := make(chan error, 1)
+	go func() {
+		loopDone <- runCaptureLoop(ctx, config.Defaults(), st, fake, sink, &stderr)
+	}()
+	select {
+	case err := <-loopDone:
+		if err != nil {
+			t.Fatalf("runCaptureLoop = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("runCaptureLoop blocked while Langfuse request was hanging")
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("Langfuse request never started")
+	}
+	close(release)
+	if err := sink.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := attempts.Load(); got != 3 {
+		t.Fatalf("attempts = %d, want 3", got)
+	}
+	if !strings.Contains(stderr.String(), "langfuse export error") {
+		t.Fatalf("stderr missing export error: %q", stderr.String())
+	}
+	ops, err := st.RecentOps(time.Now().Add(-time.Hour), 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, op := range ops {
+		if op.Probe == "langfuse" && op.Code == "langfuse_export_error" && strings.Contains(op.Message, "langfuse export") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("missing langfuse export ops event: %+v", ops)
 	}
 }

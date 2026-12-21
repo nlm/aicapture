@@ -75,6 +75,10 @@ type langfuseSink struct {
 }
 
 func newLangfuseSink(settings config.LangfuseSettings, st *store.Store, stderr io.Writer) (captureSink, error) {
+	return newLangfuseSinkWithConfig(settings, st, stderr, langfuse.Config{})
+}
+
+func newLangfuseSinkWithConfig(settings config.LangfuseSettings, st *store.Store, stderr io.Writer, cfg langfuse.Config) (captureSink, error) {
 	onError := func(err error) {
 		if stderr != nil {
 			fmt.Fprintf(stderr, "langfuse export error: %v\n", err)
@@ -89,12 +93,11 @@ func newLangfuseSink(settings config.LangfuseSettings, st *store.Store, stderr i
 			})
 		}
 	}
-	client, err := langfuse.New(langfuse.Config{
-		Host:      settings.Host,
-		PublicKey: settings.PublicKey,
-		SecretKey: settings.SecretKey,
-		OnError:   onError,
-	})
+	cfg.Host = settings.Host
+	cfg.PublicKey = settings.PublicKey
+	cfg.SecretKey = settings.SecretKey
+	cfg.OnError = onError
+	client, err := langfuse.New(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -185,22 +188,29 @@ func runCaptureCmd(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	runErr := runCapture(ctx, cfg, st, sink, stderr)
-	closeCtx, cancel := context.WithTimeout(context.Background(), captureShutdownTimeout)
-	closeErr := sink.Close(closeCtx)
-	cancel()
+	closeCode := closeCaptureSink(sink, stderr)
 	if runErr != nil {
 		fmt.Fprintf(stderr, "aicapture capture: %v\n", runErr)
 		fmt.Fprintln(stderr, "run 'aicapture doctor' to diagnose capability and probe failures")
 		return 1
 	}
-	if closeErr != nil {
-		if errors.Is(closeErr, syscall.EPIPE) {
-			return 0
-		}
-		fmt.Fprintf(stderr, "aicapture capture: close sink: %v\n", closeErr)
-		return 1
+	return closeCode
+}
+
+func closeCaptureSink(sink captureSink, stderr io.Writer) int {
+	closeCtx, cancel := context.WithTimeout(context.Background(), captureShutdownTimeout)
+	defer cancel()
+	err := sink.Close(closeCtx)
+	if err == nil {
+		return 0
 	}
-	return 0
+	if errors.Is(err, syscall.EPIPE) {
+		return 0
+	}
+	if stderr != nil {
+		fmt.Fprintf(stderr, "aicapture capture: close sink: %v\n", err)
+	}
+	return 1
 }
 
 func runCaptureLoop(ctx context.Context, cfg config.Config, st *store.Store, sup SupervisorRunner, sink captureSink, stderr io.Writer) error {
