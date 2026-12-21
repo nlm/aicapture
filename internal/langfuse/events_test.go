@@ -167,9 +167,13 @@ func TestEventsMetadataIncludesAllOptionalMetrics(t *testing.T) {
 
 func TestEventsMetadataIncludesAgent(t *testing.T) {
 	r := metrics.Record{ExchangeID: "e", Agent: "claude", PName: "claude", Status: 200}
+	trace := Events(r)[0].Body.(TraceBody)
+	if trace.Metadata["agent"] != "claude" {
+		t.Fatalf("trace metadata agent = %v, want claude", trace.Metadata["agent"])
+	}
 	gen := Events(r)[1].Body.(GenerationBody)
 	if gen.Metadata["agent"] != "claude" {
-		t.Fatalf("metadata agent = %v, want claude", gen.Metadata["agent"])
+		t.Fatalf("generation metadata agent = %v, want claude", gen.Metadata["agent"])
 	}
 }
 

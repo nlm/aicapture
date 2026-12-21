@@ -22,9 +22,10 @@ type IngestionEvent struct {
 }
 
 type TraceBody struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Timestamp string `json:"timestamp"`
+	ID        string         `json:"id"`
+	Name      string         `json:"name"`
+	Timestamp string         `json:"timestamp"`
+	Metadata  map[string]any `json:"metadata,omitempty"`
 }
 
 type GenerationBody struct {
@@ -135,6 +136,7 @@ func Events(r metrics.Record) []IngestionEvent {
 			ID:        traceID,
 			Name:      TraceName,
 			Timestamp: startStr,
+			Metadata:  map[string]any{"agent": r.Agent},
 		},
 	}
 
