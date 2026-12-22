@@ -20,7 +20,6 @@ import (
 	"aicapture/internal/config"
 	"aicapture/internal/flowspy"
 	"aicapture/internal/live"
-	"aicapture/internal/probes"
 	"aicapture/internal/profiles"
 	"aicapture/internal/tui"
 )
@@ -219,76 +218,6 @@ func (tuiTrafficSink) Done() <-chan struct{} { return nil }
 
 func (tuiTrafficSink) Close(context.Context) error { return nil }
 
-type engineStatusBoard struct {
-	mu      sync.Mutex
-	store   *live.Store
-	probes  []live.EngineStatus
-	flow    *live.EngineStatus
-	extra   map[string]live.EngineStatus
-	extraOp []string
-}
-
-func newEngineStatusBoard(store *live.Store) *engineStatusBoard {
-	return &engineStatusBoard{store: store, extra: make(map[string]live.EngineStatus)}
-}
-
-func (b *engineStatusBoard) publishLocked() {
-	if b.store == nil {
-		return
-	}
-	out := make([]live.EngineStatus, 0, len(b.probes)+len(b.extraOp)+1)
-	out = append(out, b.probes...)
-	for _, name := range b.extraOp {
-		out = append(out, b.extra[name])
-	}
-	if b.flow != nil {
-		out = append(out, *b.flow)
-	}
-	b.store.SetEngineStatuses(out)
-}
-
-func (b *engineStatusBoard) SetProbes(statuses []probes.Status) {
-	converted := make([]live.EngineStatus, 0, len(statuses))
-	for _, st := range statuses {
-		state := "ok"
-		detail := ""
-		switch {
-		case st.Skipped:
-			state = "disabled"
-			detail = st.LastError
-		case st.LastError != "":
-			state = "error"
-			detail = st.LastError
-		case !st.Running:
-			state = "error"
-			detail = "not running"
-		}
-		converted = append(converted, live.EngineStatus{Name: st.Name, State: state, Detail: detail})
-	}
-	b.mu.Lock()
-	b.probes = converted
-	b.publishLocked()
-	b.mu.Unlock()
-}
-
-func (b *engineStatusBoard) SetFlow(state, detail string) {
-	b.mu.Lock()
-	status := live.EngineStatus{Name: "flow", State: state, Detail: detail}
-	b.flow = &status
-	b.publishLocked()
-	b.mu.Unlock()
-}
-
-func (b *engineStatusBoard) SetExtra(name, state, detail string) {
-	b.mu.Lock()
-	if _, ok := b.extra[name]; !ok {
-		b.extraOp = append(b.extraOp, name)
-	}
-	b.extra[name] = live.EngineStatus{Name: name, State: state, Detail: detail}
-	b.publishLocked()
-	b.mu.Unlock()
-}
-
 func runTUICmd(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("tui", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -320,7 +249,7 @@ func runTUICmd(args []string, stdout, stderr io.Writer) int {
 		cfg.ResetConnections = true
 	}
 	liveStore := live.New(live.Options{MaxAge: 24 * time.Hour})
-	board := newEngineStatusBoard(liveStore)
+	status := newStatusState(liveStore)
 	flowEnabled := mode != tuiModeInference
 	captureEnabled := mode != tuiModeTraffic
 
@@ -328,13 +257,17 @@ func runTUICmd(args []string, stdout, stderr io.Writer) int {
 	if flowEnabled {
 		collector = newTrafficCollector(set, matcher, tuiTrafficSink{store: liveStore})
 	} else {
-		board.SetFlow("disabled", "traffic capture disabled by --mode inference")
+		status.SetFlow("disabled", "disabled by mode")
+	}
+	if !captureEnabled {
+		status.SetProbes(nil)
+		status.SetExtra("inference", "disabled", "disabled by mode")
 	}
 
 	hooks := captureHooks{
 		OnUpdate: liveStore.Save,
 		OnOps:    func(ev live.OpEvent) { liveStore.AddOp(ev) },
-		OnStatus: board.SetProbes,
+		OnStatus: status.SetProbes,
 		OnInference: func(pid int64, remote netip.AddrPort, agent string) {
 			if collector != nil {
 				collector.MarkInference(pid, remote, agent)
@@ -344,13 +277,31 @@ func runTUICmd(args []string, stdout, stderr io.Writer) int {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
+	publishProfiles := func() {
+		liveStore.SetProfileStatuses(profileStatusesWithOps(set, matcher, liveStore.LatestProbeOps()))
+	}
+	publishProfiles()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				publishProfiles()
+			}
+		}
+	}()
 	if captureEnabled {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			if err := runCapture(ctx, cfg, set, matcher, discardSink{}, hooks, io.Discard); err != nil {
 				liveStore.AddOp(live.OpEvent{Time: time.Now(), Level: "error", Probe: "watch", Code: "capture_error", Message: err.Error()})
-				board.SetExtra("inference", "error", err.Error())
+				status.SetExtra("inference", "error", err.Error())
 			}
 		}()
 	}
@@ -361,13 +312,19 @@ func runTUICmd(args []string, stdout, stderr io.Writer) int {
 			src, err := flowSourceFactory()
 			if err != nil {
 				emitFlowOp(hooks.OnOps, io.Discard, "error", "collector_error", err.Error())
-				board.SetFlow("error", err.Error())
+				status.SetFlow("error", err.Error())
 				return
 			}
 			emitFlowOp(hooks.OnOps, io.Discard, "info", "collector_started", "flow collector started")
-			board.SetFlow("ok", "flow collector started")
+			status.SetFlow("ok", "flow collector started")
 			if err := runFlowSource(ctx, src, collector, matcher, hooks.OnOps, io.Discard); err != nil {
-				board.SetFlow("error", err.Error())
+				if ctx.Err() == nil {
+					status.SetFlow("error", err.Error())
+				}
+				return
+			}
+			if ctx.Err() == nil {
+				status.SetFlow("stopped", "flow collector stopped")
 			}
 		}()
 	}

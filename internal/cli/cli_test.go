@@ -216,7 +216,7 @@ func TestPrepareTUIMatcherScopesCurrentProcess(t *testing.T) {
 
 func TestEngineStatusBoard(t *testing.T) {
 	st := live.New(live.Options{})
-	board := newEngineStatusBoard(st)
+	board := newStatusState(st)
 	board.SetProbes([]probes.Status{
 		{Name: "tls", Running: true},
 		{Name: "gnutls", Skipped: true, LastError: "not built"},
@@ -227,7 +227,7 @@ func TestEngineStatusBoard(t *testing.T) {
 	for _, s := range statuses {
 		byName[s.Name] = s
 	}
-	if byName["tls"].State != "ok" || byName["gnutls"].State != "disabled" || byName["gnutls"].Detail != "not built" {
+	if byName["tls"].State != "running" || byName["gnutls"].State != "skipped" || byName["gnutls"].Detail != "not built" {
 		t.Fatalf("probe statuses = %+v", statuses)
 	}
 	if byName["flow"].State != "ok" || byName["flow"].Detail != "flow collector started" {
@@ -242,7 +242,7 @@ func TestEngineStatusBoard(t *testing.T) {
 	if byName["flow"].State != "error" || byName["flow"].Detail != "BTF missing" {
 		t.Fatalf("flow error status = %+v", statuses)
 	}
-	if byName["tls"].State != "ok" {
+	if byName["tls"].State != "running" {
 		t.Fatalf("probe statuses lost after flow update: %+v", statuses)
 	}
 }
