@@ -52,6 +52,7 @@ type bpfSource struct {
 	running   bool
 	scope     map[int64]struct{}
 	refreshCh chan struct{}
+	wakeCh    chan struct{}
 	stopCh    chan struct{}
 	status    BPFStatus
 
@@ -80,6 +81,7 @@ func newBPFSource(btfPath string) (Source, error) {
 		objs:      objs,
 		scope:     make(map[int64]struct{}),
 		refreshCh: make(chan struct{}, 1),
+		wakeCh:    make(chan struct{}, 1),
 		stopCh:    make(chan struct{}),
 		status:    BPFStatus{Loaded: true},
 		seeded:    make(map[seedKey]seededSocket),
@@ -184,6 +186,18 @@ func (s *bpfSource) SetScope(pids []int64) error {
 	default:
 	}
 	return nil
+}
+
+// Wake reports scope-affecting wake events from the kernel (exec/exit).
+func (s *bpfSource) Wake() <-chan struct{} {
+	return s.wakeCh
+}
+
+func (s *bpfSource) notifyWake() {
+	select {
+	case s.wakeCh <- struct{}{}:
+	default:
+	}
 }
 
 func (s *bpfSource) scopeSnapshot() []int64 {
@@ -385,6 +399,7 @@ func (s *bpfSource) Run(ctx context.Context, emit func(SocketEvent)) error {
 				continue
 			}
 			if wake {
+				s.notifyWake()
 				s.seedSockets(emit, true)
 				continue
 			}
@@ -496,7 +511,7 @@ func addrFromBPF(family uint32, b [16]uint8) (netip.Addr, bool) {
 	case 2:
 		return netip.AddrFrom4([4]byte{b[0], b[1], b[2], b[3]}), true
 	case 10:
-		return netip.AddrFrom16([16]byte(b)), true
+		return netip.AddrFrom16([16]byte(b)).Unmap(), true
 	default:
 		return netip.Addr{}, false
 	}
@@ -728,7 +743,7 @@ func parseProcAddr(s string) (netip.AddrPort, bool) {
 			b[off], b[off+3] = b[off+3], b[off]
 			b[off+1], b[off+2] = b[off+2], b[off+1]
 		}
-		return netip.AddrPortFrom(netip.AddrFrom16(b), uint16(port)), true
+		return netip.AddrPortFrom(netip.AddrFrom16(b).Unmap(), uint16(port)), true
 	default:
 		return netip.AddrPort{}, false
 	}

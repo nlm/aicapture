@@ -513,7 +513,7 @@ func TestTrafficSinkFlowInput(t *testing.T) {
 		t.Fatal(err)
 	}
 	matcher := profiles.NewMatcher(set, fakeProcLookup{procs: map[int64]profiles.ProcInfo{
-		42: {PID: 42, PPID: 1, Comm: "crush", Exe: "/usr/local/bin/crush"},
+		42: {PID: 42, PPID: 1, Comm: "crush", Exe: "/usr/local/bin/crush", Cgroup: "/user.slice/agent.scope"},
 	}})
 
 	var stdout, stderr bytes.Buffer
@@ -534,7 +534,8 @@ func TestTrafficSinkFlowInput(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[0]), &obj); err != nil {
 		t.Fatalf("stdout line not JSON: %v: %q", err, lines[0])
 	}
-	if obj["schema"] != "aicapture.traffic.v1" || obj["agent"] != "crush" || obj["bytes_out"] != float64(123) {
+	if obj["schema"] != "aicapture.traffic.v1" || obj["agent"] != "crush" || obj["bytes_out"] != float64(123) ||
+		obj["cgroup"] != "/user.slice/agent.scope" {
 		t.Fatalf("traffic record = %v", obj)
 	}
 	if len(src.scopes) == 0 {

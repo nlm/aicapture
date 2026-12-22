@@ -26,6 +26,7 @@ type SocketEvent struct {
 	Protocol   string
 	LocalAddr  netip.AddrPort
 	RemoteAddr netip.AddrPort
+	Cgroup     string
 	Bytes      int64
 	Payload    []byte
 }
@@ -35,4 +36,11 @@ type Source interface {
 	Run(ctx context.Context, emit func(SocketEvent)) error
 	SetScope(pids []int64) error
 	Close() error
+}
+
+// WakeNotifier is optionally implemented by Sources that can signal when scope
+// membership may have changed (for example exec/exit wake events), letting the
+// Collector refresh process scope immediately instead of waiting for its tick.
+type WakeNotifier interface {
+	Wake() <-chan struct{}
 }

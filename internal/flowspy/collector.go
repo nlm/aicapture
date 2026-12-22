@@ -23,6 +23,7 @@ const (
 type CollectorConfig struct {
 	Attribute    func(pid int64, comm string) string
 	ProvidersFor func(agent string) (map[string]string, []string)
+	CgroupFor    func(pid int64) string
 	Now          func() time.Time
 	IdleTimeout  time.Duration
 	EmitInterval time.Duration
@@ -120,6 +121,23 @@ func (c *Collector) emitAll(flows []live.Flow) {
 	}
 }
 
+func normalizeAddrPort(ap netip.AddrPort) netip.AddrPort {
+	if !ap.IsValid() {
+		return ap
+	}
+	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+}
+
+func (c *Collector) cgroupFor(ev SocketEvent) string {
+	if ev.Cgroup != "" {
+		return ev.Cgroup
+	}
+	if c.cfg.CgroupFor != nil {
+		return c.cfg.CgroupFor(ev.PID)
+	}
+	return ""
+}
+
 func (c *Collector) emitLocked(key flowKey, fs *flowState, at time.Time, out *[]live.Flow) {
 	c.emitted[key] = at
 	*out = append(*out, cloneFlow(fs.flow))
@@ -141,6 +159,8 @@ func (c *Collector) handleEventLocked(ev SocketEvent, out *[]live.Flow) {
 		// created.
 		return
 	}
+	ev.LocalAddr = normalizeAddrPort(ev.LocalAddr)
+	ev.RemoteAddr = normalizeAddrPort(ev.RemoteAddr)
 	proto := strings.ToLower(strings.TrimSpace(ev.Protocol))
 	now := c.cfg.Now()
 	evTime := ev.Time
@@ -182,6 +202,7 @@ func (c *Collector) handleEventLocked(ev SocketEvent, out *[]live.Flow) {
 				Agent:          agent,
 				PID:            ev.PID,
 				Comm:           ev.Comm,
+				Cgroup:         c.cgroupFor(ev),
 				Protocol:       proto,
 				LocalAddr:      ev.LocalAddr.String(),
 				RemoteAddr:     ev.RemoteAddr.String(),
@@ -197,6 +218,12 @@ func (c *Collector) handleEventLocked(ev SocketEvent, out *[]live.Flow) {
 	}
 
 	changed := false
+	if fs.flow.Cgroup == "" {
+		if cg := c.cgroupFor(ev); cg != "" {
+			fs.flow.Cgroup = cg
+			changed = true
+		}
+	}
 	if fs.flow.Comm == "" && ev.Comm != "" {
 		fs.flow.Comm = ev.Comm
 		changed = true
@@ -412,6 +439,7 @@ func (c *Collector) handleDNSLocked(agent string, ev SocketEvent, now time.Time,
 // MarkInference records an inference stream for (pid, remote) and re-emits any
 // active matching flow as decoded inference.
 func (c *Collector) MarkInference(pid int64, remote netip.AddrPort, agent string) {
+	remote = normalizeAddrPort(remote)
 	c.mu.Lock()
 	markKey := inferenceKey{pid: pid, remote: remote}
 	if agent != "" {
@@ -511,12 +539,21 @@ func (c *Collector) Run(ctx context.Context, src Source, scope func() []int64) e
 		return err
 	}
 
+	var wake <-chan struct{}
+	if wn, ok := src.(WakeNotifier); ok {
+		wake = wn.Wake()
+	}
+
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-wake:
+			if err := applyScope(); err != nil {
+				return err
+			}
 		case ev, ok := <-events:
 			if !ok {
 				err := <-done

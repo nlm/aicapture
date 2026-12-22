@@ -34,6 +34,14 @@ type Matcher struct {
 	rules  []matcherRule
 }
 
+// ProcInfo returns process metadata for pid from the matcher's lookup.
+func (m *Matcher) ProcInfo(pid int64) (ProcInfo, bool) {
+	if m == nil || m.lookup == nil || pid <= 0 {
+		return ProcInfo{}, false
+	}
+	return m.lookup.Lookup(pid)
+}
+
 // NewMatcher builds a matcher over the enabled profiles in set.
 func NewMatcher(set *Set, lookup ProcLookup) *Matcher {
 	m := &Matcher{set: set, lookup: lookup}

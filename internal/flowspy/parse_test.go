@@ -96,6 +96,41 @@ func buildClientHello(serverName string) []byte {
 	return rec
 }
 
+func buildLargeClientHello(serverName string, paddingLen int) []byte {
+	sni := []byte(serverName)
+	entry := []byte{0}
+	entry = binary.BigEndian.AppendUint16(entry, uint16(len(sni)))
+	entry = append(entry, sni...)
+	nameList := binary.BigEndian.AppendUint16(nil, uint16(len(entry)))
+	nameList = append(nameList, entry...)
+	sniExt := binary.BigEndian.AppendUint16(nil, 0)
+	sniExt = binary.BigEndian.AppendUint16(sniExt, uint16(len(nameList)))
+	sniExt = append(sniExt, nameList...)
+	padExt := binary.BigEndian.AppendUint16(nil, 0x0015)
+	padExt = binary.BigEndian.AppendUint16(padExt, uint16(paddingLen))
+	padExt = append(padExt, make([]byte, paddingLen)...)
+	exts := binary.BigEndian.AppendUint16(nil, uint16(len(sniExt)+len(padExt)))
+	exts = append(exts, sniExt...)
+	exts = append(exts, padExt...)
+
+	body := []byte{0x03, 0x03}
+	body = append(body, make([]byte, 32)...)
+	body = append(body, 0)
+	body = binary.BigEndian.AppendUint16(body, 2)
+	body = append(body, 0x13, 0x01)
+	body = append(body, 1, 0)
+	body = append(body, exts...)
+
+	hs := []byte{0x01}
+	hs = append(hs, byte(len(body)>>16), byte(len(body)>>8), byte(len(body)))
+	hs = append(hs, body...)
+
+	rec := []byte{0x16, 0x03, 0x01}
+	rec = binary.BigEndian.AppendUint16(rec, uint16(len(hs)))
+	rec = append(rec, hs...)
+	return rec
+}
+
 func TestParseDNSQueryAndAnswer(t *testing.T) {
 	q := buildDNSQuery("api.anthropic.com")
 	name, ok := ParseDNSQuery(q)
@@ -212,9 +247,35 @@ func TestParseTLSSNIVariants(t *testing.T) {
 	if sni, ok := ParseTLSSNI(multiHandshake); !ok || sni != "api.openai.com" {
 		t.Fatalf("multi handshake sni = %q %v", sni, ok)
 	}
-	for _, bad := range [][]byte{nil, {}, {0x17, 0x03, 0x03, 0, 1, 0}, ch[:10], ch[:len(ch)-1]} {
+	for _, bad := range [][]byte{nil, {}, {0x17, 0x03, 0x03, 0, 1, 0}, ch[:10], ch[:40]} {
 		if sni, ok := ParseTLSSNI(bad); ok {
 			t.Fatalf("malformed accepted: %q from %v", sni, bad)
+		}
+	}
+}
+
+func TestParseTLSSNITruncatedLargeClientHello(t *testing.T) {
+	ch := buildLargeClientHello("api.openai.com", 1400)
+	if len(ch) <= payloadCap {
+		t.Fatalf("test ClientHello too small: %d", len(ch))
+	}
+	if sni, ok := ParseTLSSNI(ch); !ok || sni != "api.openai.com" {
+		t.Fatalf("full large sni = %q %v", sni, ok)
+	}
+	// BPF copies only the first 1024 bytes while the record header still
+	// advertises the full ClientHello length.
+	if sni, ok := ParseTLSSNI(ch[:payloadCap]); !ok || sni != "api.openai.com" {
+		t.Fatalf("truncated record sni = %q %v", sni, ok)
+	}
+	// A bare handshake message truncated at the same bound.
+	hs := ch[5:]
+	if sni, ok := ParseTLSSNI(hs[:payloadCap]); !ok || sni != "api.openai.com" {
+		t.Fatalf("truncated handshake sni = %q %v", sni, ok)
+	}
+	// Truncation before the SNI extension is still a parse failure.
+	for _, cut := range []int{30, 50, 58} {
+		if sni, ok := ParseTLSSNI(ch[:cut]); ok {
+			t.Fatalf("truncated-before-SNI accepted at %d: %q", cut, sni)
 		}
 	}
 }

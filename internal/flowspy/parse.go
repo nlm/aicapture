@@ -182,7 +182,10 @@ func skipDNSName(msg []byte, off int) (int, string, bool) {
 // ParseTLSSNI extracts the lowercase server_name host from a TLS ClientHello.
 // It accepts a TLS record stream (including a ClientHello split across
 // records) or a bare handshake message, and skips non-ClientHello handshake
-// messages that precede it.
+// messages that precede it. Bounded/truncated captures are tolerated: when a
+// record length exceeds the available bytes, the available handshake bytes are
+// parsed so an early SNI is still recovered. Truncation before the SNI still
+// fails.
 func ParseTLSSNI(payload []byte) (string, bool) {
 	if len(payload) == 0 {
 		return "", false
@@ -192,16 +195,21 @@ func ParseTLSSNI(payload []byte) (string, bool) {
 	case 0x16:
 		for off := 0; off < len(payload); {
 			if off+5 > len(payload) {
-				return "", false
+				break
 			}
 			typ := payload[off]
 			length := int(binary.BigEndian.Uint16(payload[off+3 : off+5]))
 			off += 5
-			if off+length > len(payload) {
-				return "", false
+			end := off + length
+			truncated := end > len(payload)
+			if truncated {
+				end = len(payload)
 			}
 			if typ == 0x16 {
-				handshake = append(handshake, payload[off:off+length]...)
+				handshake = append(handshake, payload[off:end]...)
+			}
+			if truncated {
+				break
 			}
 			off += length
 		}
@@ -217,14 +225,19 @@ func ParseTLSSNI(payload []byte) (string, bool) {
 		typ := handshake[off]
 		hlen := int(handshake[off+1])<<16 | int(handshake[off+2])<<8 | int(handshake[off+3])
 		off += 4
-		if off+hlen > len(handshake) {
-			return "", false
+		end := off + hlen
+		truncated := end > len(handshake)
+		if truncated {
+			end = len(handshake)
 		}
-		msg := handshake[off : off+hlen]
-		off += hlen
+		msg := handshake[off:end]
 		if typ == 0x01 {
 			return parseClientHelloSNI(msg)
 		}
+		if truncated {
+			return "", false
+		}
+		off += hlen
 	}
 	return "", false
 }
@@ -268,21 +281,25 @@ func parseClientHelloSNI(msg []byte) (string, bool) {
 	}
 	extLen := int(binary.BigEndian.Uint16(msg[off : off+2]))
 	off += 2
-	if off+extLen > len(msg) {
-		return "", false
-	}
 	end := off + extLen
+	if end > len(msg) {
+		end = len(msg)
+	}
 	for off+4 <= end {
 		etype := binary.BigEndian.Uint16(msg[off : off+2])
 		elen := int(binary.BigEndian.Uint16(msg[off+2 : off+4]))
 		off += 4
-		if off+elen > end {
+		extEnd := off + elen
+		if extEnd > end {
+			if etype == 0 {
+				return parseSNIExtension(msg[off:end])
+			}
 			return "", false
 		}
 		if etype == 0 {
-			return parseSNIExtension(msg[off : off+elen])
+			return parseSNIExtension(msg[off:extEnd])
 		}
-		off += elen
+		off = extEnd
 	}
 	return "", false
 }
@@ -292,11 +309,14 @@ func parseSNIExtension(data []byte) (string, bool) {
 		return "", false
 	}
 	listLen := int(binary.BigEndian.Uint16(data[:2]))
-	if listLen == 0 || 2+listLen > len(data) {
+	if listLen == 0 {
 		return "", false
 	}
-	p := 2
 	end := 2 + listLen
+	if end > len(data) {
+		end = len(data)
+	}
+	p := 2
 	for p+3 <= end {
 		nameType := data[p]
 		nameLen := int(binary.BigEndian.Uint16(data[p+1 : p+3]))

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -274,6 +275,23 @@ func closeCaptureSink(sink sinkCloser, stderr io.Writer) int {
 }
 
 func newTrafficCollector(set *profiles.Set, matcher *profiles.Matcher, sink trafficSink) *flowspy.Collector {
+	var cgroupMu sync.Mutex
+	cgroupCache := make(map[int64]string)
+	cgroupFor := func(pid int64) string {
+		cgroupMu.Lock()
+		defer cgroupMu.Unlock()
+		if cg, ok := cgroupCache[pid]; ok {
+			return cg
+		}
+		cg := ""
+		if matcher != nil {
+			if info, ok := matcher.ProcInfo(pid); ok {
+				cg = info.Cgroup
+			}
+		}
+		cgroupCache[pid] = cg
+		return cg
+	}
 	cfg := flowspy.CollectorConfig{
 		Attribute: func(pid int64, comm string) string {
 			if matcher == nil {
@@ -287,6 +305,7 @@ func newTrafficCollector(set *profiles.Set, matcher *profiles.Matcher, sink traf
 			}
 			return set.EffectiveProviders(agent), set.EffectiveEndpoints(agent)
 		},
+		CgroupFor: cgroupFor,
 	}
 	return flowspy.NewCollector(cfg, func(f live.Flow) {
 		if sink != nil {

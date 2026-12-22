@@ -385,3 +385,105 @@ func TestCollectorRunProcessesEventsAndRefreshesScope(t *testing.T) {
 		t.Fatal("Run did not return after cancel")
 	}
 }
+
+func TestCollectorPopulatesCgroup(t *testing.T) {
+	now := time.Unix(9000, 0)
+	var flows []live.Flow
+	c := NewCollector(CollectorConfig{
+		Attribute: func(int64, string) string { return "crush" },
+		CgroupFor: func(pid int64) string {
+			if pid == 7 {
+				return "/user.slice/agent.scope"
+			}
+			return ""
+		},
+		Now: func() time.Time { return now },
+	}, func(f live.Flow) { flows = append(flows, f) })
+	c.HandleEvent(SocketEvent{Kind: EventSend, Time: now, PID: 7, Comm: "crush", Protocol: "tcp",
+		LocalAddr:  netip.MustParseAddrPort("10.0.0.2:50070"),
+		RemoteAddr: netip.MustParseAddrPort("1.2.3.4:443"), Bytes: 1})
+	if len(flows) != 1 || flows[0].Cgroup != "/user.slice/agent.scope" {
+		t.Fatalf("flow cgroup = %+v", flows)
+	}
+}
+
+func TestCollectorCorrelatesIPv4MappedAddresses(t *testing.T) {
+	now := time.Unix(9100, 0)
+	var flows []live.Flow
+	c := NewCollector(CollectorConfig{
+		Attribute: func(int64, string) string { return "crush" },
+		Now:       func() time.Time { return now },
+	}, func(f live.Flow) { flows = append(flows, f) })
+	plainRemote := netip.MustParseAddrPort("1.2.3.4:443")
+	mappedRemote := netip.MustParseAddrPort("[::ffff:1.2.3.4]:443")
+	mappedLocal := netip.MustParseAddrPort("[::ffff:10.0.0.2]:50080")
+	c.MarkInference(7, plainRemote, "crush")
+	c.HandleEvent(SocketEvent{Kind: EventSend, Time: now, PID: 7, Comm: "crush", Protocol: "tcp",
+		LocalAddr: mappedLocal, RemoteAddr: mappedRemote, Bytes: 9})
+	if len(flows) != 1 {
+		t.Fatalf("flows = %+v", flows)
+	}
+	f := flows[0]
+	if f.RemoteAddr != "1.2.3.4:443" || f.LocalAddr != "10.0.0.2:50080" ||
+		f.Classification != live.ClassInference || !f.InferenceDecoded {
+		t.Fatalf("mapped flow = %+v", f)
+	}
+	if f.FlowID != "crush|7|tcp|10.0.0.2:50080>1.2.3.4:443" {
+		t.Fatalf("mapped flow id = %q", f.FlowID)
+	}
+	// A mapped mark must also match a plain event.
+	c.MarkInference(8, mappedRemote, "crush")
+	c.HandleEvent(SocketEvent{Kind: EventSend, Time: now, PID: 8, Comm: "crush", Protocol: "tcp",
+		LocalAddr: netip.MustParseAddrPort("10.0.0.2:50081"), RemoteAddr: plainRemote, Bytes: 1})
+	last := flows[len(flows)-1]
+	if last.PID != 8 || last.Classification != live.ClassInference || !last.InferenceDecoded {
+		t.Fatalf("plain event for mapped mark = %+v", last)
+	}
+}
+
+type fakeWakeSource struct {
+	*fakeSource
+	wake chan struct{}
+}
+
+func (f *fakeWakeSource) Wake() <-chan struct{} { return f.wake }
+
+func TestCollectorRunWakeTriggersImmediateScopeRefresh(t *testing.T) {
+	c := NewCollector(CollectorConfig{
+		Attribute: func(int64, string) string { return "crush" },
+		Now:       time.Now,
+	}, nil)
+	base := &fakeSource{block: true}
+	src := &fakeWakeSource{fakeSource: base, wake: make(chan struct{}, 1)}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- c.Run(ctx, src, func() []int64 { return []int64{7} })
+	}()
+	waitForScopes := func(want int, limit time.Duration) {
+		deadline := time.Now().Add(limit)
+		for base.scopeCount() < want {
+			if time.Now().After(deadline) {
+				t.Fatalf("scope refreshes = %d, want %d", base.scopeCount(), want)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	waitForScopes(1, time.Second)
+	start := time.Now()
+	src.wake <- struct{}{}
+	waitForScopes(2, 750*time.Millisecond)
+	if elapsed := time.Since(start); elapsed >= 900*time.Millisecond {
+		t.Fatalf("wake refresh took %v, expected immediate refresh before 1s tick", elapsed)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run returned %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+}

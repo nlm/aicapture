@@ -43,10 +43,13 @@ typedef __u32 __be32;
 #define PAYLOAD_CAP 1024
 
 /* iov_iter layouts: 6.3+ (iter_type/__iov/__ubuf_iovec) vs pre-6.3
- * (type/iov), which also shifted the ITER_IOVEC enum value. */
+ * (type/iov), which also shifted the ITER_IOVEC enum value. In the legacy
+ * layout bit 0 of type carries the data direction (write/source sets it), so
+ * it must be masked off when checking the iterator kind. */
 #define ITER_UBUF 0
 #define ITER_IOVEC 1
 #define ITER_IOVEC_LEGACY 0
+#define ITER_LEGACY_DIR 1
 
 /* __builtin_preserve_field_info() kind (enum bpf_field_info_kind). */
 #define BPF_FIELD_EXISTS 2
@@ -544,7 +547,7 @@ static __always_inline int iter_user_iov_legacy(struct msghdr *msg, __u64 skip,
  *  - kernel 6.3+: u8 iter_type, iov_offset, union { __ubuf_iovec; __iov; },
  *    nr_segs; ITER_UBUF=0, ITER_IOVEC=1.
  *  - kernel 5.8-6.2: u8 type, iov_offset, const struct iovec *iov, nr_segs;
- *    ITER_IOVEC=0.
+ *    ITER_IOVEC=0 with bit 0 carrying direction (write/source = 1).
  * Field-existence checks select the layout and guard each layout-specific
  * field so the unused branch is dead and its CO-RE relocations are pruned.
  */
@@ -593,7 +596,7 @@ static __always_inline int iter_user_region(struct msghdr *msg,
 				      __builtin_preserve_access_index(&msg->msg_iter.type));
 		bpf_probe_read_kernel(&iov_offset, 8,
 				      __builtin_preserve_access_index(&msg->msg_iter.iov_offset));
-		if (type != ITER_IOVEC_LEGACY)
+		if ((type & ~ITER_LEGACY_DIR) != ITER_IOVEC_LEGACY)
 			return 0;
 		if (!bpf_core_field_exists(msg->msg_iter.iov))
 			return 0;
