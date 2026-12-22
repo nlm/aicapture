@@ -148,6 +148,11 @@ verbose = false
 # requests.
 reset_connections = false
 
+# Opt-in: capture request/response payload bodies in the TUI's in-memory live
+# store (same as tui --capture-payloads). Headers are never captured, and
+# payloads are never written to JSONL or sent to Langfuse. Off by default.
+capture_payloads = false
+
 # Also recognize any POST JSON request whose body has a "model" string.
 detect_any_model_json = false
 
@@ -462,7 +467,7 @@ day suffix (`d`), and `w`/`F6` cycles `15m` -> `1h` -> `24h`.
 
 Flags: `--config PATH`, `--profile NAME` (repeatable or comma-separated),
 `--mode all|inference|traffic` (default `all`), `--since DURATION` (default
-`15m`), and `--reset-connections`.
+`15m`), `--reset-connections`, and `--capture-payloads`.
 
 The TUI is a btop-inspired full-screen interface with a persistent frame:
 
@@ -504,9 +509,12 @@ Views:
   than duplicated here.
 - **Requests**: newest-first live request list (time, agent,
   provider/model, stream marker, status, TTFT, total, tokens, error marker)
-  with selection, filtering, and a detail pane showing identity, endpoint,
-  timing waterfall (headers, TTFT, generation, total), gaps p50/p95/max,
-  tokens (reported vs estimated), and status/error.
+  with selection, filtering, and an Enter-opened request detail view showing
+  identity, endpoint, timing waterfall (headers, TTFT, generation, total), gaps
+  p50/p95/max, tokens (reported vs estimated), and status/error. With
+  `--capture-payloads` (or `capture_payloads = true`) the detail view also
+  shows the request and response payload bodies, captured in memory only and
+  never headers or exported to sinks.
 - **Traffic**: newest-first audit flow list (time, agent, host or IP:port,
   protocol, classification, bytes in/out, new marker) with filtering and a
   side summary (top endpoints, per-agent bytes, and an undecoded-inference

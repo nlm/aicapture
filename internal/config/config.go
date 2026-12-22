@@ -27,6 +27,7 @@ type Config struct {
 	EcapBin            string             `toml:"ecapture_bin"`
 	Verbose            bool               `toml:"verbose"`
 	ResetConnections   bool               `toml:"reset_connections"`
+	CapturePayloads    bool               `toml:"capture_payloads"`
 	Sink               string             `toml:"sink"`
 	Langfuse           Langfuse           `toml:"langfuse"`
 }

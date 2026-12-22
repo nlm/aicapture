@@ -227,6 +227,7 @@ func runTUICmd(args []string, stdout, stderr io.Writer) int {
 	modeFlag := fs.String("mode", tuiModeAll, "tui mode: all, inference, or traffic")
 	sinceStr := fs.String("since", "15m", "initial time window")
 	resetConnections := fs.Bool("reset-connections", false, "reset existing TLS connections of gotls binaries after probe startup")
+	capturePayloads := fs.Bool("capture-payloads", false, "capture request/response payloads in memory for the request detail view")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -247,6 +248,9 @@ func runTUICmd(args []string, stdout, stderr io.Writer) int {
 	}
 	if *resetConnections {
 		cfg.ResetConnections = true
+	}
+	if *capturePayloads {
+		cfg.CapturePayloads = true
 	}
 	liveStore := live.New(live.Options{MaxAge: 24 * time.Hour})
 	status := newStatusState(liveStore)
@@ -332,7 +336,7 @@ func runTUICmd(args []string, stdout, stderr io.Writer) int {
 		cancel()
 		wg.Wait()
 	}()
-	model := tui.NewModel(tui.NewLiveSource(liveStore), tui.Options{Since: since, Mode: mode})
+	model := tui.NewModel(tui.NewLiveSource(liveStore), tui.Options{Since: since, Mode: mode, CapturePayloads: cfg.CapturePayloads})
 	if _, err := tea.NewProgram(model, tea.WithAltScreen()).Run(); err != nil {
 		fmt.Fprintf(stderr, "aicapture tui: %v\n", err)
 		return 1

@@ -191,7 +191,7 @@ func (p *Pipeline) extractorFor(agent string) *metrics.Extractor {
 }
 
 func zeroOptions(opt metrics.Options) bool {
-	return len(opt.Providers) == 0 && len(opt.EndpointPatterns) == 0 && !opt.DetectAnyModelJSON
+	return len(opt.Providers) == 0 && len(opt.EndpointPatterns) == 0 && !opt.DetectAnyModelJSON && !opt.CapturePayloads
 }
 
 func (p *Pipeline) Sweep(now time.Time) {

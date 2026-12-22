@@ -516,3 +516,48 @@ func TestPipelineUnattributedZeroPIDExchange(t *testing.T) {
 		t.Fatalf("agent cache leaked after exchange: %+v", p.exchangeAgent)
 	}
 }
+
+func TestPipelinePropagatesCapturePayloads(t *testing.T) {
+	reqBody := `{"model":"claude-sonnet-4","stream":false}`
+	respBody := `{"id":"x","choices":[{"message":{"content":"hello"}}],"usage":{"prompt_tokens":4,"completion_tokens":2}}`
+	cases := []struct {
+		name string
+		opts Options
+	}{
+		{
+			name: "metrics",
+			opts: Options{Metrics: metrics.Options{CapturePayloads: true, EndpointPatterns: []string{"/v1/messages"}}},
+		},
+		{
+			name: "metricsFor",
+			opts: Options{
+				Metrics:   metrics.Options{EndpointPatterns: []string{"/v1/messages"}},
+				Attribute: func(int64, string) string { return "claude" },
+				MetricsFor: func(string) metrics.Options {
+					return metrics.Options{CapturePayloads: true, EndpointPatterns: []string{"/v1/messages"}}
+				},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var final metrics.Record
+			opts := tc.opts
+			opts.OnRecord = func(r metrics.Record) { final = r }
+			p := NewPipeline(opts)
+			feedExchange(t, p, "api.anthropic.com", "/v1/messages", 42, "claude")
+			if string(final.RequestPayload) != reqBody {
+				t.Fatalf("request payload = %q, want %q", final.RequestPayload, reqBody)
+			}
+			if string(final.ResponsePayload) != respBody {
+				t.Fatalf("response payload = %q, want %q", final.ResponsePayload, respBody)
+			}
+		})
+	}
+}
+
+func TestZeroOptionsIncludesCapturePayloads(t *testing.T) {
+	if zeroOptions(metrics.Options{CapturePayloads: true}) {
+		t.Fatal("zeroOptions must treat CapturePayloads as non-zero")
+	}
+}

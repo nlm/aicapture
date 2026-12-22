@@ -31,9 +31,10 @@ type statusSource interface {
 }
 
 type Options struct {
-	Since time.Duration
-	Now   func() time.Time
-	Mode  string
+	Since           time.Duration
+	Now             func() time.Time
+	Mode            string
+	CapturePayloads bool
 }
 
 type tickMsg time.Time

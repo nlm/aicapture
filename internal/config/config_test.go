@@ -286,3 +286,25 @@ func TestLoadCoreDefersSinkValidation(t *testing.T) {
 		t.Fatalf("Load = %v, want invalid sink error", err)
 	}
 }
+
+func TestCapturePayloadsConfig(t *testing.T) {
+	if Defaults().CapturePayloads {
+		t.Fatal("CapturePayloads must default to false")
+	}
+	path := writeTemp(t, "capture_payloads = true\n")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.CapturePayloads {
+		t.Fatal("capture_payloads = true was not loaded")
+	}
+	empty := writeTemp(t, "")
+	cfg, err = Load(empty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.CapturePayloads {
+		t.Fatal("empty config enabled capture payloads")
+	}
+}

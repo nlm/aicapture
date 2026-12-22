@@ -471,6 +471,7 @@ func runCaptureLoop(ctx context.Context, cfg config.Config, set *profiles.Set, m
 			Providers:          providers,
 			EndpointPatterns:   endpoints,
 			DetectAnyModelJSON: cfg.DetectAnyModelJSON,
+			CapturePayloads:    cfg.CapturePayloads,
 		}
 	}
 	attribute := func(pid int64, pname string) string {
@@ -484,6 +485,7 @@ func runCaptureLoop(ctx context.Context, cfg config.Config, set *profiles.Set, m
 			Providers:          cfg.Providers,
 			EndpointPatterns:   cfg.EndpointPatterns,
 			DetectAnyModelJSON: cfg.DetectAnyModelJSON,
+			CapturePayloads:    cfg.CapturePayloads,
 		},
 		Attribute:  attribute,
 		MetricsFor: metricsFor,
