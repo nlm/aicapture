@@ -6,6 +6,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/charmbracelet/lipgloss"
 )
 
 // overviewMillis formats a millisecond value using the shared duration
@@ -71,6 +73,8 @@ func (m Model) viewOverview() string {
 	for i := range sections {
 		sections[i].min = minLines(sections[i].lines)
 	}
+	// Keep pulse graphs intact; trim table rows before graph rows.
+	sections[1].min = len(sections[1].lines)
 	budget := m.contentHeight()
 	total := len(title) + len(meters)
 	for _, sec := range sections {
@@ -239,17 +243,112 @@ func (m Model) ttftBuckets(now time.Time, width int) []int {
 	return out
 }
 
-func (m Model) overviewPulseView(now time.Time) string {
-	graphWidth := 24
-	if m.width > 0 {
-		graphWidth = m.width / 3
-		if graphWidth < 12 {
-			graphWidth = 12
-		}
-		if graphWidth > 40 {
-			graphWidth = 40
+func (m Model) pulseGraphWidth() int {
+	if m.width <= 0 {
+		return 24
+	}
+	width := m.width - 6
+	if width < 12 {
+		width = 12
+	}
+	return width
+}
+
+func (m Model) pulseGraphRows() int {
+	switch {
+	case m.height >= 34:
+		return 3
+	case m.height >= 28:
+		return 2
+	default:
+		return 1
+	}
+}
+
+func styleGraphRune(r rune, style lipgloss.Style) string {
+	switch r {
+	case ' ':
+		return " "
+	case '·':
+		return meterEmptyStyle.Render(string(r))
+	default:
+		return style.Render(string(r))
+	}
+}
+
+// pulseGraphLines renders a colored single-row sparkline or multi-row area plot.
+func pulseGraphLines(vals []int, width, rows int, style lipgloss.Style) []string {
+	if rows < 1 {
+		rows = 1
+	}
+	if width < 1 {
+		width = 1
+	}
+	if len(vals) < width {
+		padded := make([]int, width)
+		copy(padded, vals)
+		vals = padded
+	}
+	maxVal := 0
+	for _, v := range vals[:width] {
+		if v > maxVal {
+			maxVal = v
 		}
 	}
+	lines := make([]string, rows)
+	if rows == 1 {
+		levels := []rune{'·', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'}
+		var b strings.Builder
+		for i := 0; i < width; i++ {
+			v := vals[i]
+			if v <= 0 || maxVal <= 0 {
+				b.WriteString(styleGraphRune('·', style))
+				continue
+			}
+			level := 1 + int(float64(v)/float64(maxVal)*float64(len(levels)-2))
+			if level >= len(levels) {
+				level = len(levels) - 1
+			}
+			b.WriteString(styleGraphRune(levels[level], style))
+		}
+		lines[0] = b.String()
+		return lines
+	}
+	blockLevels := []rune{' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'}
+	for r := 0; r < rows; r++ {
+		var b strings.Builder
+		for i := 0; i < width; i++ {
+			v := vals[i]
+			units := 0
+			if v > 0 && maxVal > 0 {
+				units = int(math.Round(float64(v) / float64(maxVal) * float64(rows*8)))
+				if units < 1 {
+					units = 1
+				}
+				if units > rows*8 {
+					units = rows * 8
+				}
+			}
+			level := units - (rows-1-r)*8
+			if level < 0 {
+				level = 0
+			}
+			if level > 8 {
+				level = 8
+			}
+			if level == 0 && r == rows-1 && v <= 0 {
+				b.WriteString(styleGraphRune('·', style))
+				continue
+			}
+			b.WriteString(styleGraphRune(blockLevels[level], style))
+		}
+		lines[r] = b.String()
+	}
+	return lines
+}
+
+func (m Model) overviewPulseView(now time.Time) string {
+	graphWidth := m.pulseGraphWidth()
 	pulseModel := m
 	if pulseModel.now.IsZero() {
 		pulseModel.now = now
@@ -261,14 +360,23 @@ func (m Model) overviewPulseView(now time.Time) string {
 	rows := []struct {
 		label string
 		vals  []int
+		style lipgloss.Style
 	}{
-		{"REQ", reqs},
-		{"ERR", errs},
-		{"TOK", toks},
-		{"TTFT", ttfts},
+		{"REQ", reqs, graphReqStyle},
+		{"ERR", errs, graphErrStyle},
+		{"TOK", toks, graphTokStyle},
+		{"TTFT", ttfts, graphTTFTStyle},
 	}
+	rowsPerGraph := m.pulseGraphRows()
 	for _, row := range rows {
-		b.WriteString(fmt.Sprintf("%-5s %s\n", row.label, sparkline(row.vals)))
+		graphLines := pulseGraphLines(row.vals, graphWidth, rowsPerGraph, row.style)
+		for i, line := range graphLines {
+			label := ""
+			if i == 0 {
+				label = row.label
+			}
+			b.WriteString(fmt.Sprintf("%-5s %s\n", label, line))
+		}
 	}
 	return b.String()
 }

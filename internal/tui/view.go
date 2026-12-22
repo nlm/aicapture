@@ -35,7 +35,19 @@ var (
 	levelInfoStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("46"))
 	levelWarnStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("220"))
 	levelErrorStyle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("196"))
+
+	graphReqStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("39"))
+	graphErrStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
+	graphTokStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("46"))
+	graphTTFTStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("220"))
 )
+
+var histBucketStyles = []lipgloss.Style{
+	meterGoodStyle,
+	meterInfoStyle,
+	meterWarnStyle,
+	meterBadStyle,
+}
 
 const (
 	minTermWidth  = 80

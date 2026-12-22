@@ -176,8 +176,28 @@ func inferenceHistogramLine(label string, vals []float64, width int) string {
 			maxCount = c
 		}
 	}
+	prefix := fmt.Sprintf("%-5s hist ", label)
+	countLabels := make([]string, len(buckets))
+	fixed := lipgloss.Width(prefix)
+	for i, bucket := range buckets {
+		countLabels[i] = formatCount(int64(counts[i]))
+		if i > 0 {
+			fixed += 3
+		}
+		fixed += lipgloss.Width(bucket.label) + 2 + lipgloss.Width(countLabels[i])
+	}
+	barWidth := 8
+	if width > 0 {
+		barWidth = (width - fixed) / len(buckets)
+		if barWidth > 12 {
+			barWidth = 12
+		}
+		if barWidth < 2 {
+			barWidth = 2
+		}
+	}
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("%-5s hist ", label))
+	b.WriteString(prefix)
 	for i, bucket := range buckets {
 		if i > 0 {
 			b.WriteString(" | ")
@@ -186,11 +206,15 @@ func inferenceHistogramLine(label string, vals []float64, width int) string {
 		if maxCount > 0 {
 			frac = float64(counts[i]) / float64(maxCount)
 		}
+		barStyle := meterInfoStyle
+		if i < len(histBucketStyles) {
+			barStyle = histBucketStyles[i]
+		}
 		b.WriteString(bucket.label)
 		b.WriteByte(' ')
-		b.WriteString(renderBar(frac, 3, meterInfoStyle))
+		b.WriteString(renderBar(frac, barWidth, barStyle))
 		b.WriteByte(' ')
-		b.WriteString(formatCount(int64(counts[i])))
+		b.WriteString(countLabels[i])
 	}
 	line := b.String()
 	if width > 0 {

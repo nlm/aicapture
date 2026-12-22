@@ -493,13 +493,15 @@ Views:
 
 - **Overview**: global meters (requests, errors, streams, pending, bytes,
   tokens, TTFT, TPS), per-agent rows (matched, active requests, req/min,
-  tok/s, TTFT p50, error %, traffic/min), request/error/token/TTFT sparklines,
+  tok/s, TTFT p50, error %, traffic/min), colored request/error/token/TTFT
+  sparklines (full-width, expanding to multi-row area plots on tall terminals),
   top providers/models, top external endpoints, and a capture health strip.
 - **Inference**: sortable aggregate table per agent/provider/model/stream with
   count, err%, TTFT p50/p95, total p50/p95, TPS p50, tokens in/out, and (on
-  wide terminals) error, latency, and throughput bars, plus compact TTFT and
-  total latency histograms. Top providers/models and top external endpoints
-  are shown on Overview rather than duplicated here.
+  wide terminals) error, latency, and throughput bars, plus colored TTFT and
+  total latency histograms with wider severity-colored bars. Top
+  providers/models and top external endpoints are shown on Overview rather
+  than duplicated here.
 - **Requests**: newest-first live request list (time, agent,
   provider/model, stream marker, status, TTFT, total, tokens, error marker)
   with selection, filtering, and a detail pane showing identity, endpoint,
