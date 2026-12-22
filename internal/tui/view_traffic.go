@@ -51,9 +51,10 @@ func trafficIsNew(f live.Flow, sessionStart time.Time) bool {
 }
 
 // trafficColumnWidths allocates fixed cell widths for the traffic table. The
-// class column keeps enough room for "inference (undecoded)" on typical
-// terminals; narrower widths shrink the widest columns first while keeping a
-// compact floor.
+// comfortable layout keeps the full "inference (undecoded)" label and common
+// byte pairs intact at 80 columns; wider terminals give spare room to byte
+// counts, endpoints, and agent names with reasonable caps. Narrower widths
+// shrink flexible columns back toward compact floors.
 func trafficColumnWidths(width int) [trafficColumnCount]int {
 	if width <= 0 {
 		width = 120
@@ -63,27 +64,47 @@ func trafficColumnWidths(width int) [trafficColumnCount]int {
 	if usable < trafficColumnCount {
 		usable = trafficColumnCount
 	}
-	widths := [trafficColumnCount]int{8, 8, 20, 4, 21, 9, 3}
-	mins := [trafficColumnCount]int{8, 4, 6, 1, 8, 5, 3}
+	// clock, agent, endpoint, proto, class, in/out, new
+	comfort := [trafficColumnCount]int{8, 6, 17, 4, 21, 15, 3}
 	sum := 0
-	for _, w := range widths {
+	for _, w := range comfort {
 		sum += w
 	}
-	for sum > usable {
-		idx := -1
-		for i := range widths {
-			if widths[i] <= mins[i] {
-				continue
+	if usable > sum {
+		caps := [trafficColumnCount]int{8, 14, 48, 5, 21, 18, 3}
+		growthOrder := [...]int{5, 2, 1, 4, 3}
+		widths := comfort
+		extra := usable - sum
+		for _, idx := range growthOrder {
+			if extra <= 0 {
+				break
 			}
-			if idx == -1 || widths[i] > widths[idx] {
-				idx = i
+			add := caps[idx] - widths[idx]
+			if add > extra {
+				add = extra
+			}
+			if add > 0 {
+				widths[idx] += add
+				extra -= add
 			}
 		}
-		if idx == -1 {
+		return widths
+	}
+	hard := [trafficColumnCount]int{8, 4, 6, 3, 8, 5, 3}
+	shrinkOrder := [...]int{2, 1, 4, 5, 3}
+	widths := comfort
+	for sum > usable {
+		progressed := false
+		for _, idx := range shrinkOrder {
+			for sum > usable && widths[idx] > hard[idx] {
+				widths[idx]--
+				sum--
+				progressed = true
+			}
+		}
+		if !progressed {
 			break
 		}
-		widths[idx]--
-		sum--
 	}
 	return widths
 }
@@ -326,7 +347,7 @@ func (m Model) viewTraffic() string {
 		baseWidth = 120
 	}
 	const summaryWidth = 34
-	sideBySide := baseWidth >= 100
+	sideBySide := baseWidth >= 120
 	listWidth := baseWidth
 	if sideBySide {
 		listWidth = baseWidth - summaryWidth - 2
@@ -342,16 +363,15 @@ func (m Model) viewTraffic() string {
 	list.WriteString("  " + headerStyle.Render(joinTrafficCells(header, widths)) + "\n")
 	for i := start; i < end; i++ {
 		f := flows[i]
-		line := joinTrafficCells(trafficRowCells(f, m.sessionStart), widths)
-		if i == selected {
-			line = selectedStyle.Render("> ") + line
-		} else {
-			line = "  " + line
-		}
+		cells := joinTrafficCells(trafficRowCells(f, m.sessionStart), widths)
 		if f.Classification == live.ClassInference && !f.InferenceDecoded {
-			line = meterWarnStyle.Render(line)
+			cells = meterWarnStyle.Render(cells)
 		}
-		list.WriteString(line + "\n")
+		prefix := "  "
+		if i == selected {
+			prefix = selectedStyle.Render("> ")
+		}
+		list.WriteString(prefix + cells + "\n")
 	}
 
 	summary := m.trafficSummaryView(flows, summaryWidth)
@@ -364,8 +384,23 @@ func (m Model) viewTraffic() string {
 	}
 	if m.showDetail {
 		idx := selected
+		detail := m.trafficDetailView(flows[idx])
+		if w := baseWidth - 4; w > 0 {
+			detail = clipTrafficDetailLines(detail, w)
+		}
 		b.WriteString("\n")
-		b.WriteString(detailBoxStyle.Render(strings.TrimSuffix(m.trafficDetailView(flows[idx]), "\n")))
+		b.WriteString(detailBoxStyle.Render(strings.TrimSuffix(detail, "\n")))
 	}
 	return b.String()
+}
+
+func clipTrafficDetailLines(s string, width int) string {
+	if width <= 0 {
+		return s
+	}
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
+		lines[i] = truncateRequestCell(line, width)
+	}
+	return strings.Join(lines, "\n")
 }

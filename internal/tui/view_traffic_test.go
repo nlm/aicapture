@@ -118,3 +118,30 @@ func TestTrafficViewNarrowFitsWidth(t *testing.T) {
 		}
 	}
 }
+
+func TestTrafficViewShowsFullClassAndBytesAtCommonWidths(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	for _, width := range []int{100, 120, 160} {
+		m := NewModel(&fakeSource{}, Options{Now: func() time.Time { return now }, Since: 15 * time.Minute})
+		m.sessionStart = now.Add(-2 * time.Minute)
+		m.width, m.height = width, 40
+		m.flows = []live.Flow{{
+			FlowID: "f1", Agent: "crush", Comm: "crush", PID: 7, Protocol: "tcp",
+			RemoteAddr: "160.79.104.10:443", Host: "api.anthropic.com", HostSource: "sni",
+			FirstSeen: now.Add(-time.Minute), LastSeen: now.Add(-time.Second),
+			BytesIn: 12698, BytesOut: 1229,
+			Classification: live.ClassInference, InferenceDecoded: false,
+		}}
+		out := m.viewTraffic()
+		for _, want := range []string{"inference (undecoded)", "12.4KiB/1.2KiB"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("width %d traffic view missing intact %q:\n%s", width, want, out)
+			}
+		}
+		for _, line := range strings.Split(out, "\n") {
+			if w := lipgloss.Width(line); w > width {
+				t.Fatalf("width %d line width %d exceeds terminal: %q", width, w, line)
+			}
+		}
+	}
+}
