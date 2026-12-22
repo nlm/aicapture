@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/lipgloss"
 
@@ -44,50 +45,211 @@ func inferenceErrorFrac(g live.AggregateRow) float64 {
 	return float64(g.Errors) / float64(g.Count)
 }
 
-func inferenceDetailView(g live.AggregateRow) string {
-	agent := g.Agent
-	if agent == "" {
-		agent = "-"
+const inferenceColumnCount = 12
+
+// inferenceColumnWidths allocates fixed cell widths for the inference table.
+// Numeric columns (Count/Err%/TTFT/Total/TPS/Tokens) keep their full values at
+// 80-100 columns while Agent/Provider/Model shrink and truncate as needed.
+func inferenceColumnWidths(width int) [inferenceColumnCount]int {
+	if width <= 0 {
+		width = 120
 	}
-	provider := g.Provider
-	if provider == "" {
-		provider = "-"
+	const prefix, separators = 2, inferenceColumnCount - 1
+	usable := width - prefix - separators
+	if usable < inferenceColumnCount {
+		usable = inferenceColumnCount
 	}
-	model := g.Model
-	if model == "" {
-		model = "-"
+	// S, Count, Err%, TTFT50, TTFT95, Tot50, Tot95, TPS50, Tokens
+	fixedSum := 1 + 5 + 5 + 7 + 7 + 7 + 7 + 11 + 9
+	names := usable - fixedSum
+	if names < 3 {
+		names = 3
 	}
-	stream := "nonstream"
-	if g.Stream {
-		stream = "stream"
+	var agent, provider, model int
+	if names >= 20 {
+		extra := names - 20
+		agent = 5 + extra/3
+		provider = 9 + extra/3
+		model = names - agent - provider
+		if agent > 16 {
+			model += agent - 16
+			agent = 16
+		}
+		if provider > 16 {
+			model += provider - 16
+			provider = 16
+		}
+	} else {
+		agent = names * 5 / 20
+		provider = names * 9 / 20
+		if agent < 1 {
+			agent = 1
+		}
+		if provider < 1 {
+			provider = 1
+		}
+		model = names - agent - provider
+		if model < 1 {
+			model = 1
+		}
+	}
+	return [inferenceColumnCount]int{
+		agent, provider, model, // Agent, Provider, Model
+		1, 5, 5, // S, Count, Err%
+		7, 7, // TTFT p50, TTFT p95
+		7, 7, // Total p50, Total p95
+		11, // TPS p50
+		9,  // Tokens in/out
+	}
+}
+
+func inferencePadCell(s string, width int) string {
+	s = truncateRequestCell(s, width)
+	if w := lipgloss.Width(s); w < width {
+		return s + strings.Repeat(" ", width-w)
+	}
+	return s
+}
+
+func joinInferenceCells(cells []string, widths [inferenceColumnCount]int) string {
+	var b strings.Builder
+	for i, c := range cells {
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+		if i < len(widths) {
+			b.WriteString(inferencePadCell(c, widths[i]))
+		} else {
+			b.WriteString(c)
+		}
+	}
+	return strings.TrimRight(b.String(), " ")
+}
+
+func (m Model) inferenceLatencyValues() ([]float64, []float64) {
+	needle := strings.ToLower(m.filter)
+	var ttft, total []float64
+	for _, r := range m.requests {
+		if needle != "" {
+			hay := strings.ToLower(strings.Join([]string{r.Agent, r.Provider, r.Model}, " "))
+			if !strings.Contains(hay, needle) {
+				continue
+			}
+		}
+		if r.TTFTMS != nil && finiteFloat(*r.TTFTMS) && *r.TTFTMS >= 0 {
+			ttft = append(ttft, *r.TTFTMS)
+		}
+		if r.TotalMS != nil && finiteFloat(*r.TotalMS) && *r.TotalMS >= 0 {
+			total = append(total, *r.TotalMS)
+		}
+	}
+	return ttft, total
+}
+
+// inferenceHistogramLine renders a compact one-line latency histogram using
+// shared duration labels and bar rendering.
+func inferenceHistogramLine(label string, vals []float64, width int) string {
+	type bucket struct {
+		hi    float64
+		label string
+	}
+	buckets := []bucket{
+		{50, "<" + formatDuration(50*time.Millisecond)},
+		{250, formatDuration(50*time.Millisecond) + "-" + formatDuration(250*time.Millisecond)},
+		{1000, formatDuration(250*time.Millisecond) + "-" + formatDuration(time.Second)},
+		{0, "1s+"},
+	}
+	counts := make([]int, len(buckets))
+	for _, v := range vals {
+		idx := len(buckets) - 1
+		for i := 0; i < len(buckets)-1; i++ {
+			if v < buckets[i].hi {
+				idx = i
+				break
+			}
+		}
+		counts[idx]++
+	}
+	maxCount := 0
+	for _, c := range counts {
+		if c > maxCount {
+			maxCount = c
+		}
 	}
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("Agent: %s Provider: %s Model: %s Stream: %s\n", agent, provider, model, stream))
-	b.WriteString(fmt.Sprintf("Count: %s Errors: %s (%s)\n",
-		formatCount(g.Count), formatCount(g.Errors), formatPercent(inferenceErrorFrac(g))))
-	b.WriteString(fmt.Sprintf("TTFT p50=%s p95=%s Total p50=%s p95=%s TPS p50=%s\n",
-		inferenceMillis(g.TTFTP50), inferenceMillis(g.TTFTP95),
-		inferenceMillis(g.TotalP50), inferenceMillis(g.TotalP95),
-		inferenceRate(g.TPSP50)))
-	b.WriteString(fmt.Sprintf("Tokens in=%s out=%s\n", formatCount(g.InputTokens), formatCount(g.OutputTokens)))
-	return b.String()
+	b.WriteString(fmt.Sprintf("%-5s hist ", label))
+	for i, bucket := range buckets {
+		if i > 0 {
+			b.WriteString(" | ")
+		}
+		frac := 0.0
+		if maxCount > 0 {
+			frac = float64(counts[i]) / float64(maxCount)
+		}
+		b.WriteString(bucket.label)
+		b.WriteByte(' ')
+		b.WriteString(renderBar(frac, 3, meterInfoStyle))
+		b.WriteByte(' ')
+		b.WriteString(formatCount(int64(counts[i])))
+	}
+	line := b.String()
+	if width > 0 {
+		line = clipLineToWidth(line, width)
+	}
+	return line
 }
 
 // viewInference renders the rebuilt inference analytics view: aggregate rows
 // per agent/provider/model with shared compact formatting, sorting by the
-// active sort field, selection, and optional detail.
+// active sort field, selection, and TTFT/total latency histograms. Top
+// provider/model and endpoint panels live on the Overview view.
 func (m Model) viewInference() string {
-	var b strings.Builder
-	b.WriteString(headerStyle.Render(fmt.Sprintf("Inference (sorted by %s)", sortFields[m.sortField])) + "\n")
 	rows := m.sortedAggregates()
+	title := headerStyle.Render(fmt.Sprintf("Inference (sorted by %s)", sortFields[m.sortField]))
 	if len(rows) == 0 {
-		b.WriteString(dimStyle.Render("no inference requests in window") + "\n")
-		return b.String()
+		return title + "\n" + dimStyle.Render("no inference requests in window") + "\n"
 	}
-	start, end := m.visibleRange(len(rows))
-	if start > 0 || end < len(rows) {
-		b.WriteString(dimStyle.Render(fmt.Sprintf("rows %d-%d of %d", start+1, end, len(rows))) + "\n")
+	width := m.width
+	if width <= 0 {
+		width = 120
 	}
+	showBars := width >= 120
+	tableWidth := width
+	const barsWidth = 1 + 6 + 1 + 8 + 1 + 8 // leading space plus three bars
+	if showBars {
+		tableWidth = width - barsWidth - 1
+	}
+	widths := inferenceColumnWidths(tableWidth)
+	ttftVals, totalVals := m.inferenceLatencyValues()
+	histLines := []string{
+		inferenceHistogramLine("TTFT", ttftVals, width),
+		inferenceHistogramLine("Total", totalVals, width),
+	}
+
+	budget := m.contentHeight()
+	fixed := 2 + len(histLines) // title + column header + histograms
+	avail := budget - fixed
+	if avail < 1 {
+		avail = 1
+	}
+	start, end := m.visibleRangeFor(len(rows), avail)
+	rangeLine := start > 0 || end < len(rows)
+	if rangeLine && avail > 1 {
+		avail--
+		start, end = m.visibleRangeFor(len(rows), avail)
+	}
+	if rangeLine && avail <= 1 {
+		rangeLine = false
+	}
+
+	headerCells := []string{"Agent", "Provider", "Model", "S", "Count", "Err%", "TTFT50", "TTFT95", "Total50", "Total95", "TPS50", "Tokens"}
+	var lines []string
+	lines = append(lines, title)
+	if rangeLine {
+		lines = append(lines, dimStyle.Render(fmt.Sprintf("rows %d-%d of %d", start+1, end, len(rows))))
+	}
+	lines = append(lines, "  "+headerStyle.Render(joinInferenceCells(headerCells, widths)))
+
 	var maxTotal, maxTPS float64
 	for _, g := range rows {
 		if g.TotalP50 != nil && finiteFloat(*g.TotalP50) && *g.TotalP50 > maxTotal {
@@ -97,17 +259,12 @@ func (m Model) viewInference() string {
 			maxTPS = *g.TPSP50
 		}
 	}
-	header := "Agent Provider Model Stream Count Err% TTFT p50 TTFT p95 Total p50 Total p95 TPS p50 Tokens in/out Bars"
-	if m.width > 2 {
-		header = truncateRequestCell(header, m.width-2)
-	}
-	b.WriteString(headerStyle.Render(header) + "\n")
 	for i := start; i < end; i++ {
 		g := rows[i]
 		errFrac := inferenceErrorFrac(g)
-		stream := "nonstream"
+		stream := "-"
 		if g.Stream {
-			stream = "stream"
+			stream = "S"
 		}
 		agent := g.Agent
 		if agent == "" {
@@ -121,51 +278,40 @@ func (m Model) viewInference() string {
 		if model == "" {
 			model = "-"
 		}
-		line := fmt.Sprintf("%s %s %s %s %s %s %s %s %s %s %s %s",
+		cells := []string{
 			agent, provider, model, stream,
 			formatCount(g.Count),
 			formatPercent(errFrac),
 			inferenceMillis(g.TTFTP50), inferenceMillis(g.TTFTP95),
 			inferenceMillis(g.TotalP50), inferenceMillis(g.TotalP95),
 			inferenceRate(g.TPSP50),
-			inferenceTokens(g))
-		bars := " " + renderBar(errFrac, 6, errorBarStyle(errFrac))
-		if maxTotal > 0 && g.TotalP50 != nil && finiteFloat(*g.TotalP50) && *g.TotalP50 > 0 {
-			bars += " " + renderBar(*g.TotalP50/maxTotal, 8, meterWarnStyle)
-		} else {
-			bars += " " + renderBar(0, 8, meterWarnStyle)
+			inferenceTokens(g),
 		}
-		if maxTPS > 0 && g.TPSP50 != nil && finiteFloat(*g.TPSP50) && *g.TPSP50 > 0 {
-			bars += " " + renderBar(*g.TPSP50/maxTPS, 8, meterGoodStyle)
-		} else {
-			bars += " " + renderBar(0, 8, meterGoodStyle)
-		}
-		if m.width > 0 && lipgloss.Width(line)+lipgloss.Width(bars)+2 > m.width {
-			line = truncateRequestCell(line, m.width-2)
-		} else {
-			line += bars
+		line := joinInferenceCells(cells, widths)
+		if showBars {
+			bars := renderBar(errFrac, 6, errorBarStyle(errFrac))
+			if maxTotal > 0 && g.TotalP50 != nil && finiteFloat(*g.TotalP50) && *g.TotalP50 > 0 {
+				bars += " " + renderBar(*g.TotalP50/maxTotal, 8, meterWarnStyle)
+			} else {
+				bars += " " + renderBar(0, 8, meterWarnStyle)
+			}
+			if maxTPS > 0 && g.TPSP50 != nil && finiteFloat(*g.TPSP50) && *g.TPSP50 > 0 {
+				bars += " " + renderBar(*g.TPSP50/maxTPS, 8, meterGoodStyle)
+			} else {
+				bars += " " + renderBar(0, 8, meterGoodStyle)
+			}
+			line += " " + bars
 		}
 		if i == m.selected {
 			line = selectedStyle.Render("> ") + line
 		} else {
 			line = "  " + line
 		}
-		b.WriteString(line + "\n")
+		lines = append(lines, line)
 	}
-	if m.showDetail {
-		idx := m.selected
-		if idx < 0 {
-			idx = 0
-		}
-		if idx >= len(rows) {
-			idx = len(rows) - 1
-		}
-		b.WriteString("\n")
-		detail := strings.TrimSuffix(inferenceDetailView(rows[idx]), "\n")
-		if w := m.width - 4; w > 0 {
-			detail = clipDetailLines(detail, w)
-		}
-		b.WriteString(detailBoxStyle.Render(detail))
+	lines = append(lines, histLines...)
+	for i := range lines {
+		lines[i] = clipLineToWidth(lines[i], width)
 	}
-	return b.String()
+	return strings.Join(lines, "\n") + "\n"
 }

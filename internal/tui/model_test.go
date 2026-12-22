@@ -409,8 +409,8 @@ func TestFilterMode(t *testing.T) {
 	if m.filter != "claude" || m.filtering {
 		t.Fatalf("filter=%q filtering=%v", m.filter, m.filtering)
 	}
-	if ds.query().Filter != "claude" {
-		t.Fatalf("query Filter = %q", ds.query().Filter)
+	if ds.query().Filter != "" {
+		t.Fatalf("TUI must filter client-side; query Filter = %q", ds.query().Filter)
 	}
 	if !strings.Contains(m.View(), "filter claude") {
 		t.Fatalf("status bar missing filter:\n%s", m.View())

@@ -49,16 +49,17 @@ type dataMsg struct {
 }
 
 type Model struct {
-	ds         DataSource
-	opts       Options
-	mode       string
-	view       ViewKind
-	window     time.Duration
-	selected   int
-	showDetail bool
-	help       bool
-	width      int
-	height     int
+	ds          DataSource
+	opts        Options
+	mode        string
+	view        ViewKind
+	window      time.Duration
+	selected    int
+	selectedKey string
+	showDetail  bool
+	help        bool
+	width       int
+	height      int
 
 	filter      string
 	filtering   bool
@@ -139,12 +140,13 @@ func (m Model) loadCmd() tea.Cmd {
 	ds := m.ds
 	now := m.now
 	since := now.Add(-m.window)
-	filter := m.filter
 	return func() tea.Msg {
 		if ds == nil {
 			return dataMsg{}
 		}
-		reqs := ds.ListRequests(live.Query{Since: since, Filter: filter, Limit: 500})
+		// Filtering is applied solely by the per-view helpers so every live
+		// layer matches the same fields (including Host/Endpoint/Method/Error).
+		reqs := ds.ListRequests(live.Query{Since: since, Limit: 500})
 		aggs := ds.Aggregates(live.Query{Since: since, OnlyFinished: true})
 		ops := ds.RecentOps(now.Add(-24*time.Hour), 200)
 		probeOps := ops
@@ -156,7 +158,7 @@ func (m Model) loadCmd() tea.Cmd {
 		}
 		var flows []live.Flow
 		if src, ok := ds.(flowSource); ok {
-			flows = src.ListFlows(live.Query{Since: since, Filter: filter, Limit: 500})
+			flows = src.ListFlows(live.Query{Since: since, Limit: 500})
 		}
 		var profiles []live.ProfileStatus
 		var engines []live.EngineStatus
@@ -171,10 +173,70 @@ func (m Model) loadCmd() tea.Cmd {
 	}
 }
 
+// selectionKeyAt returns a stable key for the selected row in views that
+// support selection by identity (Requests by ExchangeID, Traffic by FlowID).
+func (m Model) selectionKeyAt(idx int) string {
+	switch m.view {
+	case ViewRequests:
+		reqs := m.visibleRequests()
+		if idx >= 0 && idx < len(reqs) && reqs[idx].ExchangeID != "" {
+			return "req:" + reqs[idx].ExchangeID
+		}
+	case ViewTraffic:
+		flows := m.visibleFlows()
+		if idx >= 0 && idx < len(flows) && flows[idx].FlowID != "" {
+			return "flow:" + flows[idx].FlowID
+		}
+	}
+	return ""
+}
+
+func (m Model) selectionKeyIndex(key string) (int, bool) {
+	if key == "" {
+		return 0, false
+	}
+	switch m.view {
+	case ViewRequests:
+		for i, r := range m.visibleRequests() {
+			if r.ExchangeID != "" && "req:"+r.ExchangeID == key {
+				return i, true
+			}
+		}
+	case ViewTraffic:
+		for i, f := range m.visibleFlows() {
+			if f.FlowID != "" && "flow:"+f.FlowID == key {
+				return i, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// syncSelectionKey records the stable key of the current selection after a
+// cursor movement.
+func (m Model) syncSelectionKey() Model {
+	m.selectedKey = m.selectionKeyAt(m.selected)
+	return m
+}
+
+// clampSelection keeps the selection on the same record when newer data is
+// inserted at the top (or the list is re-sorted), falling back to a valid
+// clamped index when the keyed record disappears.
 func (m Model) clampSelection() Model {
-	if m.selected < 0 || m.selected >= m.itemCount() {
+	count := m.itemCount()
+	if count <= 0 {
+		m.selected = 0
+		m.selectedKey = ""
+		return m
+	}
+	if idx, ok := m.selectionKeyIndex(m.selectedKey); ok {
+		m.selected = idx
+		return m
+	}
+	if m.selected < 0 || m.selected >= count {
 		m.selected = 0
 	}
+	m.selectedKey = m.selectionKeyAt(m.selected)
 	return m
 }
 
@@ -187,7 +249,7 @@ func (m Model) itemCount() int {
 	case ViewTraffic:
 		return len(m.visibleFlows())
 	case ViewCapture:
-		return len(m.ops)
+		return len(m.visibleCaptureOps())
 	default:
 		return 0
 	}
@@ -220,19 +282,6 @@ func recordGenerationSeconds(r metrics.Record) float64 {
 		return (*r.TotalMS - *r.TTFTMS) / 1000
 	}
 	return 0
-}
-
-func medianFloat64(vals []float64) float64 {
-	if len(vals) == 0 {
-		return 0
-	}
-	sorted := append([]float64(nil), vals...)
-	sort.Float64s(sorted)
-	mid := len(sorted) / 2
-	if len(sorted)%2 == 0 {
-		return (sorted[mid-1] + sorted[mid]) / 2
-	}
-	return sorted[mid]
 }
 
 // agentSummaries aggregates inference and traffic activity per agent profile
@@ -271,7 +320,9 @@ func (m Model) agentSummaries(now time.Time) []agentSummary {
 			continue
 		}
 		a := get(p.Name)
-		a.matched = p.Enabled
+		if p.Enabled && len(p.MatchedPIDs) > 0 {
+			a.matched = true
+		}
 	}
 	oneMinuteAgo := now.Add(-time.Minute)
 	for _, r := range m.requests {
@@ -324,7 +375,7 @@ func (m Model) agentSummaries(now time.Time) []agentSummary {
 			s.TokPerSec = a.outTokens / a.genSeconds
 		}
 		if len(a.ttfts) > 0 {
-			p50 := medianFloat64(a.ttfts)
+			p50 := metrics.Percentile(a.ttfts, 50)
 			s.TTFTP50 = &p50
 		}
 		if a.finished > 0 {
@@ -377,6 +428,7 @@ func (m Model) switchView(v ViewKind) (tea.Model, tea.Cmd) {
 	hadFilter := m.filter != ""
 	m.view = v
 	m.selected = 0
+	m.selectedKey = ""
 	m.showDetail = false
 	m.filter = ""
 	m.filterInput = ""
@@ -438,6 +490,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.filter != "" {
 				m.filter = ""
 				m.selected = 0
+				m.selectedKey = ""
 				return m, m.loadCmd()
 			}
 		case "1":
@@ -458,15 +511,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.selected > 0 {
 				m.selected--
 			}
+			m = m.syncSelectionKey()
 		case "down", "j":
 			if m.selected+1 < m.itemCount() {
 				m.selected++
 			}
+			m = m.syncSelectionKey()
 		case "pgup":
 			m.selected -= 10
 			if m.selected < 0 {
 				m.selected = 0
 			}
+			m = m.syncSelectionKey()
 		case "pgdown":
 			m.selected += 10
 			if max := m.itemCount() - 1; m.selected > max {
@@ -475,6 +531,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.selected < 0 {
 				m.selected = 0
 			}
+			m = m.syncSelectionKey()
 		case "enter", "f8":
 			if (m.view == ViewRequests || m.view == ViewTraffic) && (m.showDetail || m.itemCount() > 0) {
 				m.showDetail = !m.showDetail
@@ -485,12 +542,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "w", "f6":
 			m.window = nextWindow(m.window)
 			m.selected = 0
+			m.selectedKey = ""
 			m.now = m.currentNow()
 			m = m.clampSelection()
 			return m, m.loadCmd()
 		case "s", "f3":
-			m.sortField = (m.sortField + 1) % len(sortFields)
-			m = m.clampSelection()
+			if m.view == ViewInference {
+				m.sortField = (m.sortField + 1) % len(sortFields)
+				m.selected = 0
+				m.selectedKey = ""
+			}
 		case "p", "f7":
 			m.paused = !m.paused
 			if m.paused {
@@ -512,6 +573,7 @@ func (m Model) handleFilterKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.filter = m.filterInput
 		m.filtering = false
 		m.selected = 0
+		m.selectedKey = ""
 		return m, m.loadCmd()
 	case tea.KeyEsc:
 		m.filterInput = m.filter

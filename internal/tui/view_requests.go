@@ -44,9 +44,12 @@ func requestOrDash(s string) string {
 }
 
 func requestSanitize(s string) string {
-	s = strings.ReplaceAll(s, "\r", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
-	return s
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
 }
 
 func requestHasError(r metrics.Record) bool {
@@ -267,8 +270,21 @@ func (m Model) viewRequests() string {
 	if m.selected < 0 || m.selected >= len(reqs) {
 		m.selected = 0
 	}
-	start, end := m.visibleRange(len(reqs))
-	if start > 0 || end < len(reqs) {
+	budget := m.contentHeight()
+	fixed := 2 // title + column header
+	if m.showDetail {
+		fixed += 8 // detail pane plus its box borders
+	}
+	avail := budget - fixed
+	if avail < 1 {
+		avail = 1
+	}
+	start, end := m.visibleRangeFor(len(reqs), avail)
+	rangeLine := start > 0 || end < len(reqs)
+	if rangeLine && avail > 1 {
+		start, end = m.visibleRangeFor(len(reqs), avail-1)
+	}
+	if rangeLine {
 		b.WriteString(dimStyle.Render(fmt.Sprintf("rows %d-%d of %d", start+1, end, len(reqs))) + "\n")
 	}
 	widths := requestColumnWidths(m.width)

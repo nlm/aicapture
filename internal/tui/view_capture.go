@@ -32,11 +32,34 @@ func captureSortedOps(ops []live.OpEvent) []live.OpEvent {
 func captureUnparsedOps(ops []live.OpEvent) int {
 	n := 0
 	for _, op := range ops {
-		if strings.EqualFold(op.Code, "unparsed") {
+		if !strings.EqualFold(op.Code, "unparsed") {
+			continue
+		}
+		if op.Count > 0 {
+			n += int(op.Count)
+		} else {
 			n++
 		}
 	}
 	return n
+}
+
+// visibleCaptureOps returns the newest-first ops log filtered by the active
+// filter across level, probe, code, and message.
+func (m Model) visibleCaptureOps() []live.OpEvent {
+	ops := captureSortedOps(m.ops)
+	if m.filter == "" {
+		return ops
+	}
+	needle := strings.ToLower(m.filter)
+	out := make([]live.OpEvent, 0, len(ops))
+	for _, op := range ops {
+		hay := strings.ToLower(strings.Join([]string{op.Level, op.Probe, op.Code, op.Message}, " "))
+		if strings.Contains(hay, needle) {
+			out = append(out, op)
+		}
+	}
+	return out
 }
 
 func captureUnattributedRequests(reqs []metrics.Record) int {
@@ -50,18 +73,18 @@ func captureUnattributedRequests(reqs []metrics.Record) int {
 }
 
 func captureProfileLine(p live.ProfileStatus) string {
-	name := captureOrDash(p.Name)
+	name := captureOrDash(requestSanitize(p.Name))
 	state := "disabled"
 	if p.Enabled {
 		state = "enabled"
 	}
 	execs := "-"
 	if len(p.Executables) > 0 {
-		execs = strings.Join(p.Executables, ",")
+		execs = requestSanitize(strings.Join(p.Executables, ","))
 	}
 	gotls := "-"
 	if len(p.GoTLS) > 0 {
-		gotls = strings.Join(p.GoTLS, ",")
+		gotls = requestSanitize(strings.Join(p.GoTLS, ","))
 	}
 	pids := "no matching processes"
 	if len(p.MatchedPIDs) > 0 {
@@ -167,29 +190,30 @@ func captureOpLine(op live.OpEvent, selected bool, width int) string {
 // viewCapture renders the capture health view: configured profiles with
 // matching/probe state, engine status badges, summary counters for unparsed
 // ops and unattributed requests, and the selectable newest-first ops log.
+// Profile/engine rows are capped by the frame height budget so the ops log and
+// footer always remain visible.
 func (m Model) viewCapture() string {
 	width := m.width
 	if width <= 0 {
 		width = 120
 	}
-	var b strings.Builder
-	b.WriteString(headerStyle.Render("Capture") + "\n")
+	budget := m.contentHeight()
+	lines := []string{headerStyle.Render("Capture")}
 
-	b.WriteString(headerStyle.Render("Profiles") + "\n")
+	profileBody := make([]string, 0, len(m.profiles))
 	if len(m.profiles) == 0 {
-		b.WriteString(dimStyle.Render("no profiles configured") + "\n")
+		profileBody = append(profileBody, dimStyle.Render("no profiles configured"))
 	} else {
 		for _, p := range m.profiles {
-			b.WriteString("  " + captureClip(captureProfileLine(p), width-2) + "\n")
+			profileBody = append(profileBody, "  "+captureClip(captureProfileLine(p), width-2))
 		}
 	}
-
-	b.WriteString(headerStyle.Render("Engines") + "\n")
+	engineBody := make([]string, 0, len(m.engines))
 	if len(m.engines) == 0 {
-		b.WriteString(dimStyle.Render("no engine status reported") + "\n")
+		engineBody = append(engineBody, dimStyle.Render("no engine status reported"))
 	} else {
 		for _, e := range m.engines {
-			b.WriteString("  " + captureEngineLine(e, width-2) + "\n")
+			engineBody = append(engineBody, "  "+captureEngineLine(e, width-2))
 		}
 	}
 
@@ -201,25 +225,90 @@ func (m Model) viewCapture() string {
 	if width > 0 {
 		summary = truncateRequestCell(summary, width)
 	}
-	b.WriteString(summary + "\n")
+	ops := m.visibleCaptureOps()
 
-	b.WriteString(headerStyle.Render("Ops (newest first)") + "\n")
-	ops := captureSortedOps(m.ops)
+	// Reserve rows for the summary and ops log before capping profiles/engines.
+	coreFixed := 1 /*title*/ + 1 /*profiles header*/ + 1 /*engines header*/ + 1 /*summary*/ + 1 /*ops header*/
+	opsReserve := len(ops)
+	if opsReserve > 4 {
+		opsReserve = 4
+	}
+	opsSlack := 0
+	if len(ops) > 0 {
+		opsSlack = 1 // possible rows range indicator
+	}
+	maxProfileEngine := budget - coreFixed - opsReserve - opsSlack
 	if len(ops) == 0 {
-		b.WriteString(dimStyle.Render("no ops events yet") + "\n")
-		return b.String()
+		maxProfileEngine = budget - coreFixed - 1 /*ops placeholder*/
 	}
-	selected := m.selected
-	if selected < 0 || selected >= len(ops) {
-		selected = 0
+	if maxProfileEngine < 2 {
+		maxProfileEngine = 2
 	}
-	start, end := m.visibleRange(len(ops))
-	if start > 0 || end < len(ops) {
-		b.WriteString(dimStyle.Render(fmt.Sprintf("rows %d-%d of %d", start+1, end, len(ops))) + "\n")
+	maxProfile := maxProfileEngine / 2
+	if maxProfile < 1 {
+		maxProfile = 1
 	}
-	b.WriteString("  " + headerStyle.Render("Time Level Probe Code Message") + "\n")
-	for i := start; i < end; i++ {
-		b.WriteString(captureOpLine(ops[i], i == selected, width) + "\n")
+	maxEngine := maxProfileEngine - maxProfile
+	if maxEngine < 1 {
+		maxEngine = 1
 	}
-	return b.String()
+
+	capBody := func(body []string, max int) []string {
+		if max < 1 {
+			max = 1
+		}
+		if len(body) <= max {
+			return body
+		}
+		if max == 1 {
+			return body[:1]
+		}
+		more := len(body) - (max - 1)
+		out := append([]string(nil), body[:max-1]...)
+		out = append(out, dimStyle.Render(fmt.Sprintf("  ... +%d more", more)))
+		return out
+	}
+	profileBody = capBody(profileBody, maxProfile)
+	engineBody = capBody(engineBody, maxEngine)
+
+	lines = append(lines, headerStyle.Render("Profiles"))
+	lines = append(lines, profileBody...)
+	lines = append(lines, headerStyle.Render("Engines"))
+	lines = append(lines, engineBody...)
+	lines = append(lines, summary)
+	lines = append(lines, headerStyle.Render("Ops (newest first)"))
+	if len(ops) == 0 {
+		if len(m.ops) == 0 {
+			lines = append(lines, dimStyle.Render("no ops events yet"))
+		} else {
+			lines = append(lines, dimStyle.Render("no ops match filter"))
+		}
+	} else {
+		selected := m.selected
+		if selected < 0 || selected >= len(ops) {
+			selected = 0
+		}
+		avail := budget - (len(lines) + 1) // reserve column header
+		if avail < 1 {
+			avail = 1
+		}
+		start, end := m.visibleRangeFor(len(ops), avail)
+		rangeLine := start > 0 || end < len(ops)
+		// If a range line is needed, it consumes a row and we may need to
+		// recompute the visible window.
+		if rangeLine && avail > 1 {
+			start, end = m.visibleRangeFor(len(ops), avail-1)
+		}
+		if rangeLine {
+			lines = append(lines, dimStyle.Render(fmt.Sprintf("rows %d-%d of %d", start+1, end, len(ops))))
+		}
+		lines = append(lines, "  "+headerStyle.Render("Time Level Probe Code Message"))
+		for i := start; i < end; i++ {
+			lines = append(lines, captureOpLine(ops[i], i == selected, width))
+		}
+	}
+	for i := range lines {
+		lines[i] = clipLineToWidth(lines[i], width)
+	}
+	return strings.Join(lines, "\n") + "\n"
 }

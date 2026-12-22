@@ -22,8 +22,6 @@ func engineStatuses(statuses []probes.Status) []live.EngineStatus {
 			state = "running"
 		case st.Skipped:
 			state = "skipped"
-		case st.LastError != "":
-			state = "stopped"
 		}
 		out = append(out, live.EngineStatus{Name: st.Name, State: state, Detail: st.LastError})
 	}
@@ -61,6 +59,10 @@ func profileStatusesWithOps(set *profiles.Set, matcher *profiles.Matcher, ops []
 	}
 	names := set.Names()
 	out := make([]live.ProfileStatus, 0, len(names))
+	var matchedByProfile map[string][]int
+	if matcher != nil {
+		matchedByProfile = matcher.MatchedPIDsByProfile()
+	}
 	for _, name := range names {
 		resolved, ok := set.Get(name)
 		if !ok {
@@ -69,7 +71,7 @@ func profileStatusesWithOps(set *profiles.Set, matcher *profiles.Matcher, ops []
 		prof := resolved.Profile
 		var matched []int
 		if matcher != nil {
-			matched = matcher.MatchedPIDs(name)
+			matched = matchedByProfile[name]
 		}
 		state, lastErr := profileProbeState(prof, ops)
 		out = append(out, live.ProfileStatus{

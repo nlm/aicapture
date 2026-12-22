@@ -65,7 +65,7 @@ func TestCaptureViewSummaryProbesAndSelection(t *testing.T) {
 	for _, want := range []string{
 		"claude", "disabled", "/opt/claude/*", "no matching processes",
 		"down", "binary missing", "tls", "gotls:/usr/bin/crush", "gnutls",
-		"unparsed: 2", "unattributed: 2", "tls=ok", "> ",
+		"unparsed: 4", "unattributed: 2", "tls=ok", "> ",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("capture view missing %q:\n%s", want, out)

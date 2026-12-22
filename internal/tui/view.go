@@ -48,38 +48,138 @@ func (m Model) View() string {
 	if m.tooSmall() {
 		return m.smallTerminalView()
 	}
-	var b strings.Builder
-	b.WriteString(m.topBarView())
-	b.WriteString("\n")
-	b.WriteString(m.statusStripView())
-	b.WriteString("\n")
+	top := m.topBarView()
+	status := m.statusStripView()
+	var content string
 	if m.help {
-		b.WriteString(m.helpView())
+		content = m.helpView()
 	} else if !m.modeAllows(m.view) {
-		b.WriteString(disabledView(fmt.Sprintf("%s view is disabled in %s mode", m.view, m.mode)))
+		content = disabledView(fmt.Sprintf("%s view is disabled in %s mode", m.view, m.mode))
 	} else {
 		switch m.view {
 		case ViewOverview:
-			b.WriteString(m.viewOverview())
+			content = m.viewOverview()
 		case ViewInference:
-			b.WriteString(m.viewInference())
+			content = m.viewInference()
 		case ViewRequests:
-			b.WriteString(m.viewRequests())
+			content = m.viewRequests()
 		case ViewTraffic:
-			b.WriteString(m.viewTraffic())
+			content = m.viewTraffic()
 		case ViewCapture:
-			b.WriteString(m.viewCapture())
+			content = m.viewCapture()
 		}
 	}
+	var extras []string
 	if m.err != nil {
-		b.WriteString("\nerror: " + m.err.Error())
+		extras = append(extras, "error: "+m.err.Error())
 	}
 	if m.filtering {
-		b.WriteString("\nfilter: " + m.filterInput + "_")
+		extras = append(extras, "filter: "+m.filterInput+"_")
 	}
-	b.WriteString("\n")
-	b.WriteString(m.footerView())
-	return b.String()
+	content = strings.TrimRight(content, "\n")
+	return m.fitFrame(top, status, content, extras, m.footerView())
+}
+
+// lineCount returns the number of terminal lines occupied by s.
+func lineCount(s string) int {
+	if s == "" {
+		return 0
+	}
+	return strings.Count(s, "\n") + 1
+}
+
+// clipLineToWidth hard-clips a rendered line to width, stripping styling only
+// when a safety fallback is required.
+func clipLineToWidth(s string, width int) string {
+	if width <= 0 || lipgloss.Width(s) <= width {
+		return s
+	}
+	return truncateRequestCell(stripANSI(s), width)
+}
+
+// contentHeight returns the number of rows available to the active content
+// area after the real top bar, status strip, footer, and transient error or
+// filter lines are accounted for.
+func (m Model) contentHeight() int {
+	if m.height <= 0 {
+		return 10000
+	}
+	chrome := lineCount(m.topBarView()) + lineCount(m.statusStripView()) + 1
+	if m.err != nil {
+		chrome++
+	}
+	if m.filtering {
+		chrome++
+	}
+	avail := m.height - chrome
+	if avail < 1 {
+		avail = 1
+	}
+	return avail
+}
+
+// fitFrame clips every line to the terminal width and enforces the height
+// budget, preserving the top bar/status strip and footer ahead of content.
+func (m Model) fitFrame(top, status, content string, extras []string, footer string) string {
+	split := func(s string) []string {
+		if s == "" {
+			return nil
+		}
+		lines := strings.Split(s, "\n")
+		if m.width > 0 {
+			for i := range lines {
+				lines[i] = clipLineToWidth(lines[i], m.width)
+			}
+		}
+		return lines
+	}
+	header := append(split(top), split(status)...)
+	contentLines := split(content)
+	footerLines := split(footer)
+	extraLines := make([]string, 0, len(extras))
+	for _, e := range extras {
+		if m.width > 0 {
+			e = clipLineToWidth(e, m.width)
+		}
+		extraLines = append(extraLines, e)
+	}
+	if m.height <= 0 {
+		all := make([]string, 0, len(header)+len(contentLines)+len(extraLines)+len(footerLines))
+		all = append(all, header...)
+		all = append(all, contentLines...)
+		all = append(all, extraLines...)
+		all = append(all, footerLines...)
+		return strings.Join(all, "\n")
+	}
+	// Preserve top bar, status strip, and footer; trim extras and content from
+	// the tail if the frame still exceeds the terminal height.
+	maxHeader := m.height - len(footerLines)
+	if maxHeader < 0 {
+		maxHeader = 0
+	}
+	if len(header) > maxHeader {
+		header = header[:maxHeader]
+	}
+	remaining := m.height - len(header) - len(footerLines)
+	if remaining < 0 {
+		remaining = 0
+	}
+	if len(extraLines) > remaining {
+		extraLines = extraLines[:remaining]
+	}
+	remaining -= len(extraLines)
+	if remaining < 0 {
+		remaining = 0
+	}
+	if len(contentLines) > remaining {
+		contentLines = contentLines[:remaining]
+	}
+	all := make([]string, 0, len(header)+len(contentLines)+len(extraLines)+len(footerLines))
+	all = append(all, header...)
+	all = append(all, contentLines...)
+	all = append(all, extraLines...)
+	all = append(all, footerLines...)
+	return strings.Join(all, "\n")
 }
 
 // tooSmall reports whether the terminal is below the 80x24 minimum. A terminal
@@ -127,38 +227,8 @@ func (m Model) clockLabel() string {
 	return now.Local().Format("15:04:05")
 }
 
-// modeFromEngines infers a mode badge from reported engine statuses when the
-// model has no explicit mode set (for example a directly constructed Model).
-func (m Model) modeFromEngines() string {
-	if len(m.engines) == 0 {
-		return "all"
-	}
-	hasFlow, hasInference := false, false
-	for _, e := range m.engines {
-		if strings.EqualFold(strings.TrimSpace(e.Name), "flow") {
-			hasFlow = true
-		} else {
-			hasInference = true
-		}
-	}
-	switch {
-	case hasFlow && hasInference:
-		return "all"
-	case hasFlow:
-		return "traffic"
-	case hasInference:
-		return "inference"
-	default:
-		return "all"
-	}
-}
-
 func (m Model) modeBadge() string {
-	mode := m.mode
-	if mode == "" {
-		mode = m.modeFromEngines()
-	}
-	return "mode:" + normalizeMode(mode)
+	return "mode:" + normalizeMode(m.mode)
 }
 
 func (m Model) topBarView() string {
@@ -188,8 +258,22 @@ func (m Model) topBarView() string {
 	if lw+1+rw <= m.width {
 		return left + strings.Repeat(" ", m.width-lw-rw) + right
 	}
+	// Tight terminals compact the right-hand spacing before wrapping so the
+	// frame stays on one line whenever possible (for example 80 columns).
+	compactRight := strings.Join(rightParts, " ")
+	crw := lipgloss.Width(compactRight)
+	if lw+1+crw <= m.width {
+		return left + strings.Repeat(" ", m.width-lw-crw) + compactRight
+	}
 	// Narrow terminals collapse the clock and badges onto a second line
 	// rather than dropping them.
+	if lw <= m.width && crw <= m.width {
+		pad := m.width - crw
+		if pad < 0 {
+			pad = 0
+		}
+		return left + "\n" + strings.Repeat(" ", pad) + compactRight
+	}
 	if lw <= m.width && rw <= m.width {
 		pad := m.width - rw
 		if pad < 0 {
@@ -208,21 +292,24 @@ func (m Model) statusStripView() string {
 	if filter == "" {
 		filter = "-"
 	}
+	profiles := m.profileStrip()
+	// Window and filter are prioritized ahead of engine detail and watch age
+	// so they stay visible at 80-100 columns.
 	rest := strings.Join([]string{
-		"engines: " + m.engineHealthStrip(),
-		"watch: " + m.watchAge(),
 		"window " + windowLabel(m.window),
 		"filter " + filter,
+		"watch: " + m.watchAge(),
+		"engines: " + m.engineHealthStrip(),
 	}, "  ")
-	profiles := m.profileStrip()
 	full := profiles + "  " + rest
 	if m.width <= 0 || lipgloss.Width(full) <= m.width {
 		return headerStyle.Render(full)
 	}
-	// Collapse to two compact strips on narrow terminals instead of dropping
-	// engine or window information.
-	return headerStyle.Render(truncateRequestCell(profiles, m.width)) + "\n" +
-		headerStyle.Render(truncateRequestCell(rest, m.width))
+	// Collapse to two lines: profiles on the first, prioritized status tokens
+	// (window, filter, watch, compact engines) on the second.
+	line1 := truncateRequestCell(profiles, m.width)
+	line2 := truncateRequestCell(rest, m.width)
+	return headerStyle.Render(line1) + "\n" + headerStyle.Render(line2)
 }
 
 func (m Model) profileStrip() string {
@@ -234,7 +321,7 @@ func (m Model) profileStrip() string {
 		if !p.Enabled {
 			continue
 		}
-		name := p.Name
+		name := requestSanitize(p.Name)
 		if name == "" {
 			name = "-"
 		}
@@ -243,7 +330,7 @@ func (m Model) profileStrip() string {
 			mark = "*"
 		}
 		token := name + mark
-		if p.ProbeState != "" {
+		if p.ProbeState != "" && !strings.EqualFold(p.ProbeState, "configured") {
 			token += ":" + requestSanitize(p.ProbeState)
 		}
 		parts = append(parts, token)
@@ -259,8 +346,13 @@ func (m Model) engineHealthStrip() string {
 		return m.probeStatuses()
 	}
 	parts := make([]string, 0, len(m.engines))
+	gotlsN := 0
 	for _, e := range m.engines {
 		name := e.Name
+		if strings.HasPrefix(name, "gotls:") {
+			gotlsN++
+			name = fmt.Sprintf("gotls:%d", gotlsN)
+		}
 		if name == "" {
 			name = "-"
 		}
@@ -458,7 +550,6 @@ func (m Model) footerView() string {
 		hints = append(hints, struct{ key, label string }{"w", "window"}, struct{ key, label string }{"p", "pause"}, struct{ key, label string }{"r", "refresh"})
 	case ViewInference:
 		hints = append(hints,
-			struct{ key, label string }{"enter", "detail"},
 			struct{ key, label string }{"s", "sort"},
 			struct{ key, label string }{"/", "filter"},
 			struct{ key, label string }{"w", "window"},
@@ -475,7 +566,6 @@ func (m Model) footerView() string {
 	case ViewTraffic:
 		hints = append(hints,
 			struct{ key, label string }{"enter", "detail"},
-			struct{ key, label string }{"s", "sort"},
 			struct{ key, label string }{"/", "filter"},
 			struct{ key, label string }{"c", "clear"},
 			struct{ key, label string }{"w", "window"},
@@ -526,6 +616,42 @@ func (m Model) helpView() string {
 		"Esc               Close help overlay",
 		"q / F10 / Ctrl+C  Quit",
 	}
+	if m.width > 0 {
+		contentWidth := m.width - 6
+		if contentWidth < 1 {
+			contentWidth = 1
+		}
+		for i, line := range lines {
+			lines[i] = truncateRequestCell(line, contentWidth)
+		}
+	}
+	if m.height > 0 {
+		// The box adds a border and one row of vertical padding on each side.
+		maxLines := m.contentHeight() - 4
+		if maxLines < 1 {
+			maxLines = 1
+		}
+		if len(lines) > maxLines {
+			// Drop the blank spacer first, then trim from the middle while
+			// keeping the first title and final quit line visible.
+			compacted := make([]string, 0, len(lines))
+			for _, line := range lines {
+				if line != "" {
+					compacted = append(compacted, line)
+				}
+			}
+			lines = compacted
+		}
+		if len(lines) > maxLines {
+			if maxLines == 1 {
+				lines = lines[:1]
+			} else {
+				kept := append([]string(nil), lines[:maxLines-1]...)
+				kept = append(kept, lines[len(lines)-1])
+				lines = kept
+			}
+		}
+	}
 	return helpBoxStyle.Render(strings.Join(lines, "\n"))
 }
 
@@ -533,18 +659,52 @@ func (m Model) visibleRange(total int) (int, int) {
 	if total == 0 || m.height <= 0 {
 		return 0, total
 	}
-	chrome := 18
-	if m.showDetail {
-		chrome += 6
+	// Estimate reserved rows from the actual frame; per-view callers use
+	// visibleRangeFor with their precise fixed-line budget.
+	avail := m.contentHeight()
+	switch m.view {
+	case ViewRequests:
+		avail -= 1 + 1 + 1 // title, header, range line
+		if m.showDetail {
+			avail -= 10
+		}
+	case ViewTraffic:
+		avail -= 1 + 1 + 1
+		if m.showDetail {
+			avail -= 10
+		}
+		if m.width < 120 {
+			avail -= 4
+		}
+	case ViewInference:
+		avail -= 1 + 1 + 2 + 1
+	case ViewCapture:
+		avail -= 8
 	}
-	avail := m.height - chrome
 	if avail < 3 {
 		avail = 3
+	}
+	return m.visibleRangeFor(total, avail)
+}
+
+func (m Model) visibleRangeFor(total, avail int) (int, int) {
+	if total == 0 {
+		return 0, 0
+	}
+	if avail < 1 {
+		avail = 1
 	}
 	if total <= avail {
 		return 0, total
 	}
-	start := m.selected - avail/2
+	selected := m.selected
+	if selected < 0 {
+		selected = 0
+	}
+	if selected >= total {
+		selected = total - 1
+	}
+	start := selected - avail/2
 	if start < 0 {
 		start = 0
 	}

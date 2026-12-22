@@ -330,11 +330,9 @@ func (m Model) trafficSummaryView(flows []live.Flow, width int) string {
 // summary of top endpoints, per-agent bytes, and undecoded inference warnings.
 func (m Model) viewTraffic() string {
 	flows := m.visibleFlows()
-	var b strings.Builder
-	b.WriteString(headerStyle.Render("Traffic") + "\n")
 	if len(flows) == 0 {
-		b.WriteString(dimStyle.Render("no external traffic in window") + "\n")
-		return b.String()
+		return headerStyle.Render("Traffic") + "\n" +
+			dimStyle.Render("no external traffic in window") + "\n"
 	}
 	selected := m.selected
 	if selected < 0 || selected >= len(flows) {
@@ -354,9 +352,73 @@ func (m Model) viewTraffic() string {
 	}
 	widths := trafficColumnWidths(listWidth)
 
+	detail := ""
+	detailReserve := 0
+	if m.showDetail {
+		detail = m.trafficDetailView(flows[selected])
+		if w := baseWidth - 4; w > 0 {
+			detail = clipDetailLines(detail, w)
+		}
+		detail = detailBoxStyle.Render(strings.TrimSuffix(detail, "\n"))
+		detailReserve = lineCount(detail) + 1 // box plus separating blank line
+	}
+
+	budget := m.contentHeight()
+	contentAvail := budget - 1 - detailReserve // title line
+	if contentAvail < 2 {
+		contentAvail = 2
+	}
+
+	summaryWidthArg := summaryWidth
+	if !sideBySide {
+		summaryWidthArg = baseWidth
+	}
+	summaryLines := splitRenderedLines(m.trafficSummaryView(flows, summaryWidthArg))
+	if sideBySide {
+		if len(summaryLines) > contentAvail {
+			summaryLines = summaryLines[:contentAvail]
+		}
+	} else {
+		summaryLimit := contentAvail / 2
+		if summaryLimit < 3 {
+			summaryLimit = 3
+		}
+		if summaryLimit > len(summaryLines) {
+			summaryLimit = len(summaryLines)
+		}
+		if contentAvail-summaryLimit < 3 {
+			summaryLimit = contentAvail - 3
+			if summaryLimit < 0 {
+				summaryLimit = 0
+			}
+		}
+		summaryLines = summaryLines[:summaryLimit]
+	}
+	listAvail := contentAvail
+	if !sideBySide {
+		listAvail = contentAvail - len(summaryLines)
+		if listAvail < 2 {
+			listAvail = 2
+		}
+	}
+
+	rowsAvail := listAvail - 1 // column header
+	if rowsAvail < 1 {
+		rowsAvail = 1
+	}
+	start, end := m.visibleRangeFor(len(flows), rowsAvail)
+	rangeLine := start > 0 || end < len(flows)
+	if rangeLine && rowsAvail > 1 {
+		rowsAvail--
+		start, end = m.visibleRangeFor(len(flows), rowsAvail)
+	}
+	if rangeLine && rowsAvail <= 1 {
+		// Keep the row rather than the range indicator when only one row fits.
+		rangeLine = false
+	}
+
 	var list strings.Builder
-	start, end := m.visibleRange(len(flows))
-	if start > 0 || end < len(flows) {
+	if rangeLine {
 		list.WriteString(dimStyle.Render(fmt.Sprintf("rows %d-%d of %d", start+1, end, len(flows))) + "\n")
 	}
 	header := []string{"Time", "Agent", "Endpoint", "Proto", "Class", "In/Out", "New"}
@@ -374,24 +436,27 @@ func (m Model) viewTraffic() string {
 		list.WriteString(prefix + cells + "\n")
 	}
 
-	summary := m.trafficSummaryView(flows, summaryWidth)
+	summary := strings.Join(summaryLines, "\n")
+	var out strings.Builder
+	out.WriteString(headerStyle.Render("Traffic") + "\n")
 	if sideBySide {
-		b.WriteString(combineColumns(strings.TrimSuffix(list.String(), "\n"), strings.TrimSuffix(summary, "\n"), 2))
-		b.WriteString("\n")
+		combined := combineColumns(strings.TrimSuffix(list.String(), "\n"), summary, 2)
+		out.WriteString(combined + "\n")
 	} else {
-		b.WriteString(list.String())
-		b.WriteString(summary)
-	}
-	if m.showDetail {
-		idx := selected
-		detail := m.trafficDetailView(flows[idx])
-		if w := baseWidth - 4; w > 0 {
-			detail = clipDetailLines(detail, w)
+		out.WriteString(list.String())
+		if summary != "" {
+			out.WriteString(summary + "\n")
 		}
-		b.WriteString("\n")
-		b.WriteString(detailBoxStyle.Render(strings.TrimSuffix(detail, "\n")))
 	}
-	return b.String()
+	if m.showDetail && detail != "" {
+		out.WriteString("\n")
+		out.WriteString(detail)
+	}
+	lines := splitRenderedLines(out.String())
+	for i := range lines {
+		lines[i] = clipLineToWidth(lines[i], baseWidth)
+	}
+	return strings.Join(lines, "\n") + "\n"
 }
 
 func clipDetailLines(s string, width int) string {

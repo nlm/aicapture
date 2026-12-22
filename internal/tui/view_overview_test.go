@@ -71,8 +71,8 @@ func TestAgentSummariesMetrics(t *testing.T) {
 	}
 	if crush.TTFTP50 == nil {
 		t.Fatal("p50 TTFT is nil")
-	} else if want := (ttftA + ttftB) / 2; math.Abs(*crush.TTFTP50-want) > 1e-9 {
-		t.Fatalf("p50 TTFT = %v, want %v", *crush.TTFTP50, want)
+	} else if want := metrics.Percentile([]float64{ttftA, ttftB}, 50); math.Abs(*crush.TTFTP50-want) > 1e-9 {
+		t.Fatalf("p50 TTFT = %v, want nearest-rank %v", *crush.TTFTP50, want)
 	}
 	if math.Abs(crush.ErrorPct-1.0/3.0) > 1e-9 {
 		t.Fatalf("error pct = %v, want 1/3", crush.ErrorPct)

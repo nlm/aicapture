@@ -261,6 +261,20 @@ func (m *Matcher) ScopePIDs() []int64 {
 	return out
 }
 
+// MatchedPIDsByProfile returns sorted PIDs attributed to each profile from a
+// single process enumeration, so status ticks take one consistent snapshot.
+func (m *Matcher) MatchedPIDsByProfile() map[string][]int {
+	scoped := m.scopedProcs()
+	if len(scoped) == 0 {
+		return nil
+	}
+	out := make(map[string][]int)
+	for _, sp := range scoped {
+		out[sp.profile] = append(out[sp.profile], int(sp.pid))
+	}
+	return out
+}
+
 // MatchedPIDs returns sorted PIDs attributed to the named profile.
 func (m *Matcher) MatchedPIDs(profile string) []int {
 	if profile == "" {

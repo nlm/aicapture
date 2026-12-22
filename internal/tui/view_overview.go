@@ -15,10 +15,26 @@ func overviewMillis(ms float64) string {
 		return formatDuration(0)
 	}
 	maxMillis := float64(math.MaxInt64) / float64(time.Millisecond)
-	if ms > maxMillis {
-		ms = maxMillis
+	if ms >= maxMillis {
+		// Cap deterministically at the largest representable duration so the
+		// float-to-Duration conversion can never wrap negative.
+		return formatDuration(maxDuration)
 	}
-	return formatDuration(time.Duration(ms * float64(time.Millisecond)))
+	d := time.Duration(ms * float64(time.Millisecond))
+	if d <= 0 {
+		return formatDuration(maxDuration)
+	}
+	return formatDuration(d)
+}
+
+const maxDuration = time.Duration(math.MaxInt64)
+
+func splitRenderedLines(s string) []string {
+	s = strings.TrimRight(s, "\n")
+	if s == "" {
+		return nil
+	}
+	return strings.Split(s, "\n")
 }
 
 // viewOverview renders the btop-style pulse: global meters, per-agent rows,
@@ -29,20 +45,77 @@ func (m Model) viewOverview() string {
 	if now.IsZero() {
 		now = m.currentNow()
 	}
-	var b strings.Builder
-	b.WriteString(headerStyle.Render("Overview") + "\n")
-	b.WriteString(m.overviewMetersView())
-	b.WriteString("\n")
-	b.WriteString(m.overviewAgentsView(now))
-	b.WriteString("\n")
-	b.WriteString(m.overviewPulseView(now))
-	b.WriteString("\n")
-	b.WriteString(m.overviewTopProvidersView())
-	b.WriteString("\n")
-	b.WriteString(m.overviewTopEndpointsView())
-	b.WriteString("\n")
-	b.WriteString(m.overviewCaptureHealthView())
-	return b.String()
+	title := []string{headerStyle.Render("Overview")}
+	meters := splitRenderedLines(m.overviewMetersView())
+	type overviewSection struct {
+		lines []string
+		min   int
+	}
+	minLines := func(lines []string) int {
+		if len(lines) == 0 {
+			return 0
+		}
+		min := len(lines)
+		if min > 3 {
+			min = 3
+		}
+		return min
+	}
+	sections := []overviewSection{
+		{lines: splitRenderedLines(m.overviewAgentsView(now))},
+		{lines: splitRenderedLines(m.overviewPulseView(now))},
+		{lines: splitRenderedLines(m.overviewTopProvidersView())},
+		{lines: splitRenderedLines(m.overviewTopEndpointsView())},
+		{lines: splitRenderedLines(m.overviewCaptureHealthView())},
+	}
+	for i := range sections {
+		sections[i].min = minLines(sections[i].lines)
+	}
+	budget := m.contentHeight()
+	total := len(title) + len(meters)
+	for _, sec := range sections {
+		total += len(sec.lines)
+	}
+	// Keep all sections visible where possible, shrinking rows from the
+	// lowest-priority tables first, then dropping optional sections if the
+	// terminal is extremely short.
+	trimOrder := []int{3, 2, 0, 1, 4} // endpoints, providers, agents, pulse, capture
+	for total > budget {
+		progressed := false
+		for _, idx := range trimOrder {
+			if len(sections[idx].lines) > sections[idx].min {
+				sections[idx].lines = sections[idx].lines[:len(sections[idx].lines)-1]
+				total--
+				progressed = true
+				break
+			}
+		}
+		if progressed {
+			continue
+		}
+		dropped := false
+		for _, idx := range []int{3, 2, 1, 4, 0} {
+			if len(sections[idx].lines) > 0 {
+				total -= len(sections[idx].lines)
+				sections[idx].lines = nil
+				dropped = true
+				break
+			}
+		}
+		if !dropped {
+			break
+		}
+	}
+	lines := make([]string, 0, total)
+	lines = append(lines, title...)
+	lines = append(lines, meters...)
+	for _, sec := range sections {
+		lines = append(lines, sec.lines...)
+	}
+	for i := range lines {
+		lines[i] = clipLineToWidth(lines[i], m.width)
+	}
+	return strings.Join(lines, "\n") + "\n"
 }
 
 func (m Model) overviewMetersView() string {
@@ -377,11 +450,11 @@ func (m Model) overviewCaptureHealthView() string {
 				state = "enabled"
 			}
 			detail := fmt.Sprintf("%s %s pids=%s", name, state, formatCount(int64(len(p.MatchedPIDs))))
-			if p.ProbeState != "" {
-				detail += " probe=" + p.ProbeState
+			if p.ProbeState != "" && !strings.EqualFold(p.ProbeState, "configured") {
+				detail += " probe=" + requestSanitize(p.ProbeState)
 			}
 			if p.LastError != "" {
-				detail += " err=" + p.LastError
+				detail += " err=" + requestSanitize(p.LastError)
 			}
 			parts = append(parts, detail)
 		}
@@ -400,9 +473,9 @@ func (m Model) overviewCaptureHealthView() string {
 			if state == "" {
 				state = "unknown"
 			}
-			detail := name + "=" + state
+			detail := name + "=" + requestSanitize(state)
 			if e.Detail != "" {
-				detail += " (" + e.Detail + ")"
+				detail += " (" + requestSanitize(e.Detail) + ")"
 			}
 			parts = append(parts, detail)
 		}

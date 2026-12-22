@@ -153,9 +153,8 @@ func TestFrameShowsPausedBadge(t *testing.T) {
 	}
 	m.paused = false
 	m.mode = ""
-	m.engines = []live.EngineStatus{{Name: "flow", State: "ok"}}
-	if got := m.modeBadge(); got != "mode:traffic" {
-		t.Fatalf("mode badge from engine statuses = %q, want mode:traffic", got)
+	if got := m.modeBadge(); got != "mode:all" {
+		t.Fatalf("mode badge for empty mode = %q, want mode:all", got)
 	}
 }
 

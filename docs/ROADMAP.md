@@ -7,6 +7,10 @@ implementation reviews are listed here for future iterations.
 
 - **TUI diagnostics**: add a chunk-arrival gap sparkline, gap minimum,
   aggregate gap columns, and error-rate sorting.
+- **Traffic sorting**: Traffic stays newest-first by `LastSeen`; `s`/`F3`
+  sorts Inference only.
+- **Inference top panels**: top providers/models and top external endpoints
+  live on Overview rather than being duplicated inside Inference.
 - **Parser warnings**: surface parser skip counts and unknown-kind warnings as
   periodic ops event rollups.
 - **Fuzz tests**: add fuzz targets for the eCapture record parser, SSE parser,

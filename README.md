@@ -471,11 +471,14 @@ The TUI is a btop-inspired full-screen interface with a persistent frame:
   highlighted, a wall clock, a mode badge (`mode:all`, `mode:inference`, or
   `mode:traffic`), and a `paused` badge when refresh is paused.
 - **Status strip**: enabled profiles with matched (`*`) and probe-state
-  indicators, engine health such as `tls=running` and `flow=ok` (or probe
-  states when engine statuses are unavailable), capture heartbeat age, the
-  active window label (`15m`, `1h`, `24h`), and the active filter.
-- **Content**: one of the five views below. Wide terminals lay panels out in
-  columns; narrower terminals collapse or truncate cells to fit.
+  indicators, compact engine health such as `tls=running`, `gotls:1=ok`, and
+  `flow=ok` (full gotls paths remain in Capture; probe states are used when
+  engine statuses are unavailable), capture heartbeat age, the active window
+  label (`15m`, `1h`, `24h`), and the active filter. Window and filter are
+  prioritized on narrow terminals.
+- **Content**: one of the five views below. Traffic lays its summary beside
+  the flow list on wide terminals; narrower terminals stack panels, cap rows
+  to the terminal height, and truncate cells to fit.
 - **Footer**: context key hints for the active view, including `q quit`. The
   `?`/`F1` help overlay lists every key, including `Esc` to close help and
   `Ctrl+C` to quit.
@@ -493,8 +496,10 @@ Views:
   tok/s, TTFT p50, error %, traffic/min), request/error/token/TTFT sparklines,
   top providers/models, top external endpoints, and a capture health strip.
 - **Inference**: sortable aggregate table per agent/provider/model/stream with
-  count, err%, TTFT p50/p95, total p50/p95, TPS p50, tokens in/out, and error,
-  latency, and throughput bars, plus a detail pane.
+  count, err%, TTFT p50/p95, total p50/p95, TPS p50, tokens in/out, and (on
+  wide terminals) error, latency, and throughput bars, plus compact TTFT and
+  total latency histograms. Top providers/models and top external endpoints
+  are shown on Overview rather than duplicated here.
 - **Requests**: newest-first live request list (time, agent,
   provider/model, stream marker, status, TTFT, total, tokens, error marker)
   with selection, filtering, and a detail pane showing identity, endpoint,
@@ -509,8 +514,8 @@ Views:
 - **Capture**: configured profiles (name, enabled, executables, gotls paths,
   matched pids, probe state, last error), engine status badges
   (`tls`/`gotls`/`gnutls`/`flow`), summary counters (unparsed ops,
-  unattributed requests, probe statuses), and the selectable newest-first ops
-  log.
+  unattributed requests, probe statuses), and the filterable, selectable
+  newest-first ops log (filter matches level, probe, code, and message).
 
 The TUI is live-only and in-memory: it reads snapshots from the live store,
 refreshes once per second, and never writes to a sink or keeps local history.
@@ -535,7 +540,7 @@ Keys:
 | `/` / `F4` | Filter active view (`Enter` applies, `Esc` cancels) |
 | `c` | Clear the active filter |
 | `w` / `F6` | Cycle window `15m` -> `1h` -> `24h` |
-| `s` / `F3` | Cycle sort `ttft_p95 -> total_p50 -> tps_p50 -> errors -> count` |
+| `s` / `F3` | Cycle sort `ttft_p95 -> total_p50 -> tps_p50 -> errors -> count` (Inference) |
 | `p` / `F7` | Pause/resume view refresh (capture continues) |
 | `r` / `F5` | Refresh now |
 | `?` / `F1` | Toggle help overlay |
