@@ -222,6 +222,14 @@ func (c *http1Conn) startWebSocket(ex *h1Exchange, h http.Header, at time.Time) 
 	ex.respDone = true
 	c.emit(ex, EventResponseBodyComplete, at, nil)
 	c.popFirst()
+	// Requests sent before the switch won't get an answer of their own.
+	for len(c.pending) > 0 {
+		early := c.pending[0]
+		c.popFirst()
+		early.respDone = true
+		c.emit(early, EventError, at, func(ev *Event) { ev.Err = ErrIncomplete })
+	}
+	c.reqActive = nil
 	if path, _, _ := strings.Cut(ex.request.Path, "?"); !strings.HasSuffix(path, "/responses") {
 		c.closed = true // not the Responses API
 		return

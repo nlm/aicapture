@@ -100,6 +100,9 @@ func Locate(path string) ([]Target, error) {
 	if err != nil {
 		return nil, err
 	}
+	if info.Size() > maxProgramSize {
+		return nil, fmt.Errorf("%w: program too large", ErrNotFound)
+	}
 	ef, err := elf.NewFile(f)
 	if err != nil {
 		return nil, ErrNoLibrary // a script, for example
@@ -121,9 +124,10 @@ func Locate(path string) ([]Target, error) {
 
 // Limits for crafted files. Anyone can name a program like an agent.
 const (
-	maxSegments   = 64
-	maxNames      = 8
-	maxReferences = 10000
+	maxProgramSize = 1 << 30
+	maxSegments    = 64
+	maxNames       = 8
+	maxReferences  = 10000
 )
 
 // checkLayout rejects files that map the same bytes over and over.

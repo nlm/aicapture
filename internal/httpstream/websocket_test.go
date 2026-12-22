@@ -3,6 +3,7 @@ package httpstream
 import (
 	"bytes"
 	"compress/flate"
+	"compress/gzip"
 	"encoding/binary"
 	"fmt"
 	"strings"
@@ -301,5 +302,26 @@ func TestOtherWebSocketsAreIgnored(t *testing.T) {
 	w.wantTurns(t, "")
 	if n, _ := w.gaps(); n != 0 {
 		t.Fatalf("%d gaps", n)
+	}
+}
+
+func TestUpgradeReleasesRequestsSentEarly(t *testing.T) {
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	zw.Write([]byte(`{"model":"m"}`))
+	zw.Flush()
+	post := fmt.Sprintf("POST /v1/responses HTTP/1.1\r\nHost: h\r\nContent-Encoding: gzip\r\nContent-Length: %d\r\n\r\n%s", gz.Len()+1, gz.String())
+	for _, path := range []string{"/v1/responses", "/chat"} {
+		before := activeDecoders.Load()
+		w := newWire()
+		w.send("request", strings.Replace(wsUpgrade, "/v1/responses", path, 1)+post)
+		if got := activeDecoders.Load(); got != before+1 {
+			t.Fatalf("%s: %d decoders open, want 1", path, got-before)
+		}
+		w.send("response", fmt.Sprintf(wsAccepted, ""))
+		if got := activeDecoders.Load(); got != before {
+			t.Errorf("%s: %d decoders kept after the upgrade", path, got-before)
+		}
+		w.r.Close()
 	}
 }

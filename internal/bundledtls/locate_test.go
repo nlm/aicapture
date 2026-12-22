@@ -197,3 +197,19 @@ func TestCraftedProgramsAreGivenUp(t *testing.T) {
 		t.Fatalf("overlapping segments: %v", err)
 	}
 }
+
+func TestHugeProgramsAreGivenUp(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "program")
+	header := make([]byte, 64)
+	copy(header, "\x7fELF\x02\x01\x01")
+	header[16], header[18], header[20], header[52], header[54] = 2, 62, 1, 64, 56
+	if err := os.WriteFile(path, header, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, maxProgramSize+1); err != nil { // takes no space
+		t.Fatal(err)
+	}
+	if _, err := Locate(path); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("err = %v", err)
+	}
+}
