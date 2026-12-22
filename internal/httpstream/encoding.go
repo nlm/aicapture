@@ -29,6 +29,12 @@ const (
 // can hold a window of several megabytes.
 var activeDecoders atomic.Int64
 
+// activeWebSocketDecoders is counted apart, because WebSockets keep theirs
+// while they are idle.
+var activeWebSocketDecoders atomic.Int64
+
+const maxActiveWebSocketDecoders = 256
+
 var (
 	errDecodedTooLarge = errors.New("decompressed body is too large")
 	errDecoderClosed   = errors.New("decoder closed")
@@ -91,8 +97,12 @@ func newBodyDecoder(encoding string) (*bodyDecoder, error) {
 	if !ok {
 		return nil, unsupportedEncoding(encoding)
 	}
-	if activeDecoders.Add(1) > maxActiveDecoders {
-		activeDecoders.Add(-1)
+	active, most := &activeDecoders, int64(maxActiveDecoders)
+	if encoding == encodingWebSocket {
+		active, most = &activeWebSocketDecoders, maxActiveWebSocketDecoders
+	}
+	if active.Add(1) > most {
+		active.Add(-1)
 		return nil, errors.New("too many compressed bodies at once")
 	}
 	d := &bodyDecoder{limit: maxDecodedBody}
@@ -104,7 +114,7 @@ func newBodyDecoder(encoding string) (*bodyDecoder, error) {
 	d.next = next
 	d.close = sync.OnceFunc(func() {
 		stop()
-		activeDecoders.Add(-1)
+		active.Add(-1)
 	})
 	return d, nil
 }

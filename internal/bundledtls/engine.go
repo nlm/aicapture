@@ -126,6 +126,9 @@ func identify(path string) (fileID, error) {
 	if err != nil {
 		return fileID{}, err
 	}
+	if !fi.Mode().IsRegular() {
+		return fileID{}, errors.New("not a regular file")
+	}
 	id := fileID{size: fi.Size(), modified: fi.ModTime()}
 	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
 		id.dev, id.ino = uint64(st.Dev), st.Ino
@@ -154,7 +157,7 @@ func (e *Engine) watch(ctx context.Context, att attacher) {
 			if _, known := attached[id]; known {
 				continue
 			}
-			attached[id] = e.add(att, p)
+			attached[id] = e.add(att, p, id)
 			if ctx.Err() != nil {
 				return
 			}
@@ -173,14 +176,25 @@ func (e *Engine) watch(ctx context.Context, att attacher) {
 	}
 }
 
-func (e *Engine) add(att attacher, p Program) (detach func()) {
+// add works on an open file, so that it probes the same file that it looked
+// at. If that changes meanwhile, its new id gets it another try.
+func (e *Engine) add(att attacher, p Program, id fileID) (detach func()) {
 	nothing := func() {}
-	targets, err := e.locate(p.Open)
+	f, err := os.OpenFile(p.Open, os.O_RDONLY|syscall.O_NONBLOCK, 0) // never wait, should it be a pipe by now
+	if err != nil {
+		return nothing
+	}
+	defer f.Close()
+	path := fmt.Sprintf("/proc/self/fd/%d", f.Fd())
+	targets, err := e.locate(path)
+	if now, statErr := identify(path); statErr != nil || now != id {
+		return nothing
+	}
 	if errors.Is(err, ErrNoLibrary) {
 		return nothing // other probes may be able to read it
 	}
 	if err == nil {
-		detach, err = att.attach(p.Open, targets)
+		detach, err = att.attach(path, targets)
 	}
 	e.report(p, err)
 	if err != nil {

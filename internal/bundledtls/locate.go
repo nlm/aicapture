@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"slices"
 
 	"golang.org/x/arch/x86/x86asm"
@@ -106,26 +107,79 @@ func Locate(path string) ([]Target, error) {
 	if ef.Machine != elf.EM_X86_64 {
 		return nil, fmt.Errorf("%w: %s programs are not supported", ErrNotFound, ef.Machine)
 	}
-	data, err := unix.Mmap(int(f.Fd()), 0, int(info.Size()), unix.PROT_READ, unix.MAP_PRIVATE)
+	var targets []Target
+	err = withMapping(f, info.Size(), func(data []byte) error {
+		segments := loadable(ef, data)
+		if err := checkLayout(segments, len(data)); err != nil {
+			return err
+		}
+		targets, err = locate(segments)
+		return err
+	})
+	return targets, err
+}
+
+// Limits for crafted files. Anyone can name a program like an agent.
+const (
+	maxSegments   = 64
+	maxNames      = 8
+	maxReferences = 10000
+)
+
+// checkLayout rejects files that map the same bytes over and over.
+func checkLayout(segments []segment, size int) error {
+	total := 0
+	for _, s := range segments {
+		total += len(s.data)
+	}
+	if len(segments) > maxSegments || total > 2*size {
+		return fmt.Errorf("%w: unusual program layout", ErrNotFound)
+	}
+	return nil
+}
+
+// withMapping calls use with the contents of f. If the file shrinks meanwhile,
+// reading the missing part becomes an error instead of a crash.
+func withMapping(f *os.File, size int64, use func([]byte) error) (err error) {
+	data, err := unix.Mmap(int(f.Fd()), 0, int(size), unix.PROT_READ, unix.MAP_PRIVATE)
 	if err != nil {
-		return nil, fmt.Errorf("map %s: %w", path, err)
+		return fmt.Errorf("map %s: %w", f.Name(), err)
 	}
 	defer unix.Munmap(data)
+	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
+	defer func() {
+		if r := recover(); r != nil {
+			fault, ok := r.(interface{ Addr() uintptr })
+			if !ok {
+				panic(r)
+			}
+			err = fmt.Errorf("%s changed while it was read (at %#x)", f.Name(), fault.Addr())
+		}
+	}()
+	return use(data)
+}
+
+func loadable(ef *elf.File, data []byte) []segment {
 	var segments []segment
 	for _, p := range ef.Progs {
-		if p.Type != elf.PT_LOAD || p.Off+p.Filesz > uint64(len(data)) {
+		if p.Type != elf.PT_LOAD || p.Off > uint64(len(data)) || p.Filesz > uint64(len(data))-p.Off {
 			continue
 		}
 		segments = append(segments, segment{addr: p.Vaddr, offset: p.Off, data: data[p.Off : p.Off+p.Filesz], exec: p.Flags&elf.PF_X != 0})
 	}
-	return locate(segments)
+	return segments
 }
 
 func locate(segments []segment) ([]Target, error) {
 	var targets []Target
 	var failure error
 	for _, sig := range signatures {
-		for _, source := range findStrings(segments, sig.source) {
+		sources := findStrings(segments, sig.source)
+		if len(sources) > maxNames {
+			failure = fmt.Errorf("%w: %s: its name appears too often", ErrNotFound, sig.library)
+			continue
+		}
+		for _, source := range sources {
 			functions := referringFunctions(segments, source)
 			if len(functions) == 0 {
 				continue // the name is there, but not the library
@@ -175,7 +229,7 @@ func findStrings(segments []segment, suffix string) []uint64 {
 		if s.exec {
 			continue
 		}
-		for from := 0; ; {
+		for from := 0; len(out) <= maxNames; {
 			i := bytes.Index(s.data[from:], needle)
 			if i < 0 {
 				break
@@ -220,7 +274,7 @@ func referringFunctions(segments []segment, addr uint64) []function {
 func references(s segment, addr uint64) []int {
 	var out []int
 	data := s.data
-	for i := 3; i+4 <= len(data); i++ {
+	for i := 3; i+4 <= len(data) && len(out) < maxReferences; i++ {
 		v := binary.LittleEndian.Uint32(data[i:])
 		if v == uint32(addr-(s.addr+uint64(i)+4)) && data[i-2] == 0x8d && data[i-1]&0xc7 == 0x05 || // lea addr(%rip), reg
 			uint64(v) == addr && data[i-1]&0xf8 == 0xb8 { // mov $addr, reg

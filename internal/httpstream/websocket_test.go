@@ -148,7 +148,7 @@ func deflater(t *testing.T) func(string) string {
 }
 
 func TestWebSocketCompression(t *testing.T) {
-	before := activeDecoders.Load()
+	before := activeWebSocketDecoders.Load()
 	w := newWire()
 	wsOpen(w, "Sec-WebSocket-Extensions: permessage-deflate\r\n")
 	up, down := deflater(t), deflater(t)
@@ -158,7 +158,7 @@ func TestWebSocketCompression(t *testing.T) {
 	}
 	w.wantTurns(t, wsTurn+"; "+wsTurn+"; "+wsTurn)
 	w.r.Close()
-	if got := activeDecoders.Load(); got != before {
+	if got := activeWebSocketDecoders.Load(); got != before {
 		t.Fatalf("%d decoders still held", got-before)
 	}
 }
@@ -259,4 +259,47 @@ func TestIdleConnectionsStayReadable(t *testing.T) {
 			t.Fatal("connection kept forever")
 		}
 	})
+}
+
+func TestIdleWebSocketsLeaveDecodersForOthers(t *testing.T) {
+	bodies, sockets := activeDecoders.Load(), activeWebSocketDecoders.Load()
+	const n = maxActiveDecoders + 10
+	wires := make([]*wire, n)
+	for i := range wires {
+		w := newWire()
+		wires[i] = w
+		wsOpen(w, "Sec-WebSocket-Extensions: permessage-deflate\r\n")
+	}
+	if got := activeWebSocketDecoders.Load(); got != sockets {
+		t.Fatalf("%d decoders before any message", got-sockets)
+	}
+	for _, w := range wires {
+		w.send("request", wsFrame(0xc1, true, deflater(t)(wsCreate)))
+		w.send("response", toClient(wsDelta)+toClient(wsDone))
+		w.wantTurns(t, wsTurn)
+	}
+	if got := activeDecoders.Load(); got != bodies {
+		t.Fatalf("WebSockets took %d decoders from bodies", got-bodies)
+	}
+	if got := activeWebSocketDecoders.Load(); got != sockets+n {
+		t.Fatalf("%d decoders for %d compressed directions", got-sockets, n)
+	}
+	for _, w := range wires {
+		w.r.Close()
+	}
+	if got := activeWebSocketDecoders.Load(); got != sockets {
+		t.Fatalf("%d decoders left", got-sockets)
+	}
+}
+
+func TestOtherWebSocketsAreIgnored(t *testing.T) {
+	w := newWire()
+	w.send("request", strings.Replace(wsUpgrade, "/v1/responses", "/chat", 1))
+	w.send("response", fmt.Sprintf(wsAccepted, ""))
+	w.send("request", toServer(wsCreate))
+	w.send("response", "not even a frame")
+	w.wantTurns(t, "")
+	if n, _ := w.gaps(); n != 0 {
+		t.Fatalf("%d gaps", n)
+	}
 }

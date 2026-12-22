@@ -21,6 +21,7 @@ const (
 	dirRead  = 1
 
 	unsentTimeout = time.Second
+	maxUnsent     = 64 << 20 // bytes held for all threads
 	// sessionRetention is only for connections whose end was missed.
 	sessionRetention = 2 * time.Hour
 )
@@ -87,6 +88,7 @@ type assembler struct {
 	conns    map[connKey]*connection
 	sessions map[sessionKey]*session
 	unsent   map[threadKey][]event
+	held     int // bytes in unsent
 }
 
 func newAssembler(pname func(uint32) string, emit func(ecapture.Record)) *assembler {
@@ -105,20 +107,38 @@ func (a *assembler) handle(ev event) {
 	switch ev.kind {
 	case eventData:
 		if ev.unsent {
+			if a.held+len(ev.data) > maxUnsent {
+				a.releaseAll()
+			}
 			a.unsent[thread] = append(a.unsent[thread], ev)
+			a.held += len(ev.data)
 			return
 		}
 		a.data(ev)
 	case eventSent:
-		for _, held := range a.unsent[thread] {
-			held.tuple = ev.tuple
-			a.data(held)
-		}
-		delete(a.unsent, thread)
+		a.release(thread, ev.tuple)
 	case eventClosed:
 		if c := a.conns[connKey{ev.pid, ev.tuple}]; c != nil {
 			a.end(c, ev.at)
 		}
+	}
+}
+
+// release processes what a thread has encrypted. Without a tuple, it belongs
+// to the connection that its session was last seen on, if any.
+func (a *assembler) release(thread threadKey, t tuple) {
+	held := a.unsent[thread]
+	delete(a.unsent, thread)
+	for _, ev := range held {
+		a.held -= len(ev.data)
+		ev.tuple = t
+		a.data(ev)
+	}
+}
+
+func (a *assembler) releaseAll() {
+	for thread := range a.unsent {
+		a.release(thread, tuple{})
 	}
 }
 
@@ -225,11 +245,8 @@ func (a *assembler) end(c *connection, at time.Time) {
 // tick deals with events that did not come.
 func (a *assembler) tick(now time.Time) {
 	for thread, held := range a.unsent {
-		if now.Sub(held[len(held)-1].at) > unsentTimeout {
-			delete(a.unsent, thread)
-			for _, ev := range held {
-				a.data(ev)
-			}
+		if now.Sub(held[0].at) > unsentTimeout {
+			a.release(thread, tuple{})
 		}
 	}
 	for _, c := range a.conns {

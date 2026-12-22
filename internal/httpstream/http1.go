@@ -219,15 +219,14 @@ func (c *http1Conn) sweepIdle(now time.Time, idle time.Duration) {
 
 // startWebSocket hands the rest of the connection to a WebSocket parser.
 func (c *http1Conn) startWebSocket(ex *h1Exchange, h http.Header, at time.Time) {
-	ws, err := newWebSocket(c, ex.request, h)
 	ex.respDone = true
 	c.emit(ex, EventResponseBodyComplete, at, nil)
 	c.popFirst()
-	if err != nil {
-		c.closed = true
-		c.sink(Event{Time: at, Probe: c.probe, ConnectionID: c.connID, PID: c.pid, PName: c.pname, Kind: EventGap, Direction: "response", Err: err})
+	if path, _, _ := strings.Cut(ex.request.Path, "?"); !strings.HasSuffix(path, "/responses") {
+		c.closed = true // not the Responses API
 		return
 	}
+	ws := newWebSocket(c, ex.request, h)
 	c.ws = ws
 	ws.lastActive = at
 	reqBuf, respBuf := c.reqBuf, c.respBuf

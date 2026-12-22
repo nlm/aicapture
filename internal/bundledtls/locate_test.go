@@ -1,10 +1,12 @@
 package bundledtls
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -159,5 +161,39 @@ func TestLocateInstalledAgents(t *testing.T) {
 				t.Logf("%s read=%#x write=%#x", target.Library, target.Read, target.Write)
 			}
 		})
+	}
+}
+
+func TestShrinkingFileIsAnError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "program")
+	if err := os.WriteFile(path, make([]byte, 1<<16), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	err = withMapping(f, 1<<16, func(data []byte) error {
+		if err := os.Truncate(path, 0); err != nil {
+			t.Fatal(err)
+		}
+		if data[1<<15] == 0 {
+			t.Error("read data that is gone")
+		}
+		return nil
+	})
+	if err == nil {
+		t.Fatal("no error")
+	}
+}
+
+func TestCraftedProgramsAreGivenUp(t *testing.T) {
+	names := bytes.Repeat([]byte("/ssl/ssl_lib.cc\x00"), 100000)
+	if _, err := locate([]segment{{addr: 0x1000, data: names}, {addr: 0x10000000, exec: true, data: make([]byte, 1<<20)}}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("many names: %v", err)
+	}
+	if err := checkLayout(slices.Repeat([]segment{{data: names}}, 5000), len(names)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("overlapping segments: %v", err)
 	}
 }

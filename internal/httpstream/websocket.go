@@ -38,8 +38,9 @@ type wsReader struct {
 	message    []byte
 	wire       int
 	startedAt  time.Time
-	damaged    bool // part of the message is missing or too long to keep
-	dec        *bodyDecoder
+	damaged    bool         // part of the message is missing or too long to keep
+	deflate    bool         // compression was agreed on
+	dec        *bodyDecoder // from the first compressed message on
 }
 
 type wsMessage struct {
@@ -115,8 +116,14 @@ func (r *wsReader) parseHead(at time.Time) error {
 	if opcode == wsText || opcode == wsBinary {
 		r.compressed = h[0]&0x40 != 0
 		r.message, r.wire, r.startedAt, r.damaged = nil, 0, at, false
+		if r.compressed && !r.deflate {
+			return errWebSocketFrame
+		}
 		if r.compressed && r.dec == nil {
-			return errWebSocketFrame // not agreed on in the handshake
+			var err error
+			if r.dec, err = newBodyDecoder(encodingWebSocket); err != nil {
+				return err
+			}
 		}
 		if r.dec != nil {
 			r.dec.total = 0 // the limit is for each message
@@ -204,19 +211,11 @@ type webSocket struct {
 	lastActive time.Time
 }
 
-func newWebSocket(c *http1Conn, upgrade *RequestMeta, h http.Header) (*webSocket, error) {
+func newWebSocket(c *http1Conn, upgrade *RequestMeta, h http.Header) *webSocket {
 	w := &webSocket{conn: c, upgrade: upgrade}
-	if strings.Contains(strings.Join(h.Values("Sec-WebSocket-Extensions"), ","), encodingWebSocket) {
-		for _, r := range []*wsReader{&w.req, &w.resp} {
-			dec, err := newBodyDecoder(encodingWebSocket)
-			if err != nil {
-				w.close()
-				return nil, err
-			}
-			r.dec = dec
-		}
-	}
-	return w, nil
+	w.req.deflate = strings.Contains(strings.Join(h.Values("Sec-WebSocket-Extensions"), ","), encodingWebSocket)
+	w.resp.deflate = w.req.deflate
+	return w
 }
 
 func (w *webSocket) close() {

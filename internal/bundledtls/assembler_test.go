@@ -165,3 +165,34 @@ func TestQuietConnectionsAreForgotten(t *testing.T) {
 		t.Fatalf("kept %d connections and %d sessions", len(f.a.conns), len(f.a.sessions))
 	}
 }
+
+func TestUnsentDataIsBounded(t *testing.T) {
+	f := newFeeder()
+	f.data("write, sent later", 1, tuple{}, "GET /a")
+	f.socket(eventSent, conn(5000))
+	// A steady stream must not put off the timeout.
+	for range 10 {
+		f.data("write, sent later", 1, tuple{}, "x")
+		f.at = f.at.Add(unsentTimeout / 5)
+		f.a.tick(f.at)
+	}
+	if len(f.records) < 5 {
+		t.Fatalf("only %d records", len(f.records))
+	}
+	big := strings.Repeat("x", 1<<20)
+	for thread := range uint32(200) {
+		f.a.handle(event{kind: eventData, unsent: true, at: f.at, pid: 8, tid: thread, session: uint64(thread), size: 1 << 20, data: []byte(big)})
+	}
+	for range 100 {
+		f.a.handle(event{kind: eventData, unsent: true, at: f.at, pid: 9, tid: 1, session: 1, size: 1 << 20, data: []byte(big)})
+	}
+	held := 0
+	for _, evs := range f.a.unsent {
+		for _, ev := range evs {
+			held += len(ev.data)
+		}
+	}
+	if held > maxUnsent || held == 0 {
+		t.Fatalf("holding %d bytes", held)
+	}
+}

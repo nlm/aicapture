@@ -18,15 +18,18 @@ type fakeAttacher struct {
 	mu       sync.Mutex
 	attached map[string]int
 	fail     error
+	total    int
 }
 
 func (f *fakeAttacher) attach(path string, _ []Target) (func(), error) {
+	path = realPath(path)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.fail != nil {
 		return nil, f.fail
 	}
 	f.attached[path]++
+	f.total++
 	return func() { f.mu.Lock(); f.attached[path]--; f.mu.Unlock() }, nil
 }
 
@@ -52,14 +55,30 @@ func TestEngineFollowsInstalledPrograms(t *testing.T) {
 		return path
 	}
 	good, odd, plain, old := write("good", "1"), write("odd", "22"), write("plain", "333"), write("old", "4444")
+	swapped, edited := write("swapped", "55555"), write("edited", "666666")
 	synctest.Test(t, func(t *testing.T) {
 		att := &fakeAttacher{attached: map[string]int{}}
 		var mu sync.Mutex
+		swapDone, editDone := false, false
 		var ops []probes.OpsEvent
-		programs := []Program{{"claude", good, good}, {"claude", good, good}, {"claude", old, old}, {"codex", odd, odd}, {"crush", plain, plain}, {"gone", "/missing", "/missing"}}
+		programs := []Program{{"claude", good, good}, {"claude", good, good}, {"claude", old, old}, {"claude", swapped, swapped}, {"claude", edited, edited}, {"codex", odd, odd}, {"crush", plain, plain}, {"gone", "/missing", "/missing"}}
 		e := NewEngine(func() []Program { mu.Lock(); defer mu.Unlock(); return programs }, func(ev probes.OpsEvent) { ops = append(ops, ev) })
 		e.open = func() (attacher, error) { return att, nil }
 		e.locate = func(path string) ([]Target, error) {
+			path = realPath(path)
+			if path == swapped && !swapDone {
+				// An update, between looking and attaching.
+				swapDone = true
+				if err := errors.Join(os.Remove(swapped), os.WriteFile(swapped, []byte("a new version"), 0o755), os.Chtimes(swapped, time.Time{}, time.Unix(1, 0))); err != nil {
+					t.Error(err)
+				}
+			}
+			if path == edited && !editDone {
+				editDone = true
+				if err := os.WriteFile(edited, []byte("edited in place"), 0o755); err != nil {
+					t.Error(err)
+				}
+			}
 			switch path {
 			case odd, old:
 				return nil, ErrNotFound
@@ -76,11 +95,24 @@ func TestEngineFollowsInstalledPrograms(t *testing.T) {
 		if n := att.count(good); n != 1 {
 			t.Fatalf("attached %d times", n)
 		}
+		if n := att.count(swapped); n != 1 {
+			t.Fatalf("attached to the updated program %d times", n)
+		}
+		if n := att.count(swapped + " (deleted)"); n != 0 {
+			t.Fatal("still attached to the replaced program")
+		}
+		if n := att.count(edited); n != 1 {
+			t.Fatalf("attached to the edited program %d times, want only after it settled", n)
+		}
+		// good, both versions of swapped, and edited only once it was final
+		if att.total != 4 {
+			t.Fatalf("attached %d times in all", att.total)
+		}
 		st := e.Statuses()
 		if len(st) != 2 || st[0].Name != "bundled:claude" || !st[0].Running || st[1].Name != "bundled:codex" || !st[1].Skipped || st[1].LastError == "" {
 			t.Fatalf("statuses = %+v", st)
 		}
-		if len(ops) != 3 || ops[0].Code != "probe_started" || ops[2].Code != "probe_skipped" {
+		if len(ops) < 3 || ops[0].Code != "probe_started" || ops[1].Code != "probe_skipped" {
 			t.Fatalf("ops = %+v", ops)
 		}
 		mu.Lock()
@@ -105,4 +137,12 @@ func TestEngineReportsThatItCannotStart(t *testing.T) {
 	if err := e.Run(t.Context(), nil); !errors.Is(err, want) {
 		t.Fatalf("err = %v", err)
 	}
+}
+
+// realPath undoes the engine's use of open files.
+func realPath(path string) string {
+	if target, err := os.Readlink(path); err == nil {
+		return target
+	}
+	return path
 }
