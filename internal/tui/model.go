@@ -143,7 +143,7 @@ func (m Model) loadCmd() tea.Cmd {
 			return dataMsg{}
 		}
 		reqs := ds.ListRequests(live.Query{Since: since, Filter: filter, Limit: 500})
-		aggs := ds.Aggregates(live.Query{Since: since, Filter: filter, OnlyFinished: true})
+		aggs := ds.Aggregates(live.Query{Since: since, OnlyFinished: true})
 		ops := ds.RecentOps(now.Add(-24*time.Hour), 200)
 		probeOps := ops
 		if src, ok := ds.(probeOpsSource); ok {
@@ -221,6 +221,7 @@ func (m Model) switchView(v ViewKind) (tea.Model, tea.Cmd) {
 	m.selected = 0
 	m.showDetail = false
 	m.filter = ""
+	m.filterInput = ""
 	if hadFilter {
 		return m, m.loadCmd()
 	}
@@ -309,7 +310,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.selected = 0
 			}
 		case "enter", "f8":
-			if m.view == ViewRequests || m.view == ViewTraffic {
+			if (m.view == ViewRequests || m.view == ViewTraffic) && (m.showDetail || m.itemCount() > 0) {
 				m.showDetail = !m.showDetail
 			}
 		case "/", "f4":

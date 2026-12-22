@@ -213,11 +213,12 @@ func TestViewSwitchClearsFilterAndWindowResetsSelection(t *testing.T) {
 	m := loaded(t, ds, now)
 	m = key(t, m, "3")
 	m.filter = "xray"
+	m.filterInput = "xray"
 	m.selected = 1
 	mm, cmd := m.Update(keyMsg("2"))
 	m = mm.(Model)
-	if m.view != ViewInference || m.filter != "" || m.selected != 0 || m.showDetail {
-		t.Fatalf("view switch state: view=%v filter=%q selected=%d detail=%v", m.view, m.filter, m.selected, m.showDetail)
+	if m.view != ViewInference || m.filter != "" || m.filterInput != "" || m.selected != 0 || m.showDetail {
+		t.Fatalf("view switch state: view=%v filter=%q input=%q selected=%d detail=%v", m.view, m.filter, m.filterInput, m.selected, m.showDetail)
 	}
 	if cmd == nil {
 		t.Fatal("clearing an active filter on view switch should reload")
@@ -227,6 +228,71 @@ func TestViewSwitchClearsFilterAndWindowResetsSelection(t *testing.T) {
 	m = key(t, m, "w")
 	if m.selected != 0 {
 		t.Fatalf("window switch selection = %d, want 0", m.selected)
+	}
+}
+
+type aggregateQuerySource struct {
+	*fakeSource
+	lastAggQuery *live.Query
+}
+
+func (s *aggregateQuerySource) Aggregates(q live.Query) []live.AggregateRow {
+	cp := q
+	s.lastAggQuery = &cp
+	rows := s.fakeSource.Aggregates(q)
+	if q.Filter == "" {
+		return rows
+	}
+	needle := strings.ToLower(q.Filter)
+	out := rows[:0]
+	for _, r := range rows {
+		hay := strings.ToLower(r.Agent + " " + r.Provider + " " + r.Model)
+		if strings.Contains(hay, needle) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func TestInferenceFilterAppliedOnlyByModelHelper(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	base := &fakeSource{aggregates: []live.AggregateRow{
+		{Agent: "crush", Provider: "openai", Model: "model-a", Count: 1},
+		{Agent: "claude", Provider: "anthropic", Model: "model-b", Count: 1},
+	}}
+	ds := &aggregateQuerySource{fakeSource: base}
+	m := loaded(t, ds, now)
+	m = key(t, m, "2")
+	m.filter = "openai"
+	m = applyLoad(t, m, m.loadCmd())
+	if ds.lastAggQuery == nil || ds.lastAggQuery.Filter != "" {
+		t.Fatalf("aggregate query filter = %+v, want empty", ds.lastAggQuery)
+	}
+	rows := m.sortedAggregates()
+	if len(rows) != 1 || rows[0].Model != "model-a" {
+		t.Fatalf("filtered aggregates = %+v", rows)
+	}
+	m.filter = "nomatch"
+	m = applyLoad(t, m, m.loadCmd())
+	if ds.lastAggQuery.Filter != "" {
+		t.Fatalf("aggregate query filter = %q, want empty", ds.lastAggQuery.Filter)
+	}
+	if len(m.sortedAggregates()) != 0 || m.itemCount() != 0 {
+		t.Fatalf("non-matching filter rows=%d itemCount=%d", len(m.sortedAggregates()), m.itemCount())
+	}
+}
+
+func TestDetailToggleIgnoredOnEmptyList(t *testing.T) {
+	m := NewModel(&fakeSource{}, Options{})
+	m = key(t, m, "3")
+	m = key(t, m, "enter")
+	if m.showDetail {
+		t.Fatal("enter on empty Requests must not show detail")
+	}
+	m = key(t, m, "4")
+	m = key(t, m, "f8")
+	if m.showDetail {
+		t.Fatal("f8 on empty Traffic must not show detail")
 	}
 }
 
@@ -394,27 +460,29 @@ func TestDetailToggleAndRequestData(t *testing.T) {
 	total := 511.0
 	tps := 30.0
 	chunks := 4
-	ds := &fakeSource{requests: []metrics.Record{
-		{
-			StartedAt: now.Add(-3 * time.Minute), Provider: "openai", Model: "gpt-4o-pending",
-			Stream: true, Finished: false, PName: "crush", PID: 1,
-		},
-		{
-			StartedAt: now.Add(-2 * time.Minute), Provider: "openai", Model: "gpt-4o-mini",
-			Stream: true, Finished: true, Status: 200, PName: "crush", PID: 2,
-			TTFTMS: &ttft, TotalMS: &total, OutputTPS: &tps, Chunks: &chunks,
-			OutputTokens: ptrI64(3), RequestSentAt: now.Add(-2 * time.Minute),
-			ResponseHeadersAt: now.Add(-2*time.Minute + 100*time.Millisecond),
-			FirstTokenAt:      now.Add(-2*time.Minute + 400*time.Millisecond),
-			LastTokenAt:       now.Add(-2*time.Minute + 700*time.Millisecond),
-			EndAt:             now.Add(-2*time.Minute + 900*time.Millisecond),
-		},
-		{
-			StartedAt: now.Add(-time.Minute), Provider: "anthropic", Model: "claude-sonnet",
-			Stream: true, Finished: true, Status: 500, Error: "upstream failed", PName: "claude", PID: 3,
-			TTFTMS: &ttft, TotalMS: &total, RequestSentAt: now.Add(-time.Minute),
-		},
-	}}
+	ds := &fakeSource{
+		flows: []live.Flow{{FlowID: "f1", Host: "api.example.com", LastSeen: now.Add(-time.Second)}},
+		requests: []metrics.Record{
+			{
+				StartedAt: now.Add(-3 * time.Minute), Provider: "openai", Model: "gpt-4o-pending",
+				Stream: true, Finished: false, PName: "crush", PID: 1,
+			},
+			{
+				StartedAt: now.Add(-2 * time.Minute), Provider: "openai", Model: "gpt-4o-mini",
+				Stream: true, Finished: true, Status: 200, PName: "crush", PID: 2,
+				TTFTMS: &ttft, TotalMS: &total, OutputTPS: &tps, Chunks: &chunks,
+				OutputTokens: ptrI64(3), RequestSentAt: now.Add(-2 * time.Minute),
+				ResponseHeadersAt: now.Add(-2*time.Minute + 100*time.Millisecond),
+				FirstTokenAt:      now.Add(-2*time.Minute + 400*time.Millisecond),
+				LastTokenAt:       now.Add(-2*time.Minute + 700*time.Millisecond),
+				EndAt:             now.Add(-2*time.Minute + 900*time.Millisecond),
+			},
+			{
+				StartedAt: now.Add(-time.Minute), Provider: "anthropic", Model: "claude-sonnet",
+				Stream: true, Finished: true, Status: 500, Error: "upstream failed", PName: "claude", PID: 3,
+				TTFTMS: &ttft, TotalMS: &total, RequestSentAt: now.Add(-time.Minute),
+			},
+		}}
 	m := loaded(t, ds, now)
 	if len(m.requests) != 3 {
 		t.Fatalf("requests = %d, want 3", len(m.requests))

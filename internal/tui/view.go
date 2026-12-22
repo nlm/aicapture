@@ -830,7 +830,7 @@ func (m Model) visibleFlows() []live.Flow {
 		out := flows[:0]
 		for _, f := range flows {
 			parts := []string{
-				f.Host, f.RemoteAddr, f.LocalAddr, f.Agent, f.Comm,
+				f.Host, f.RemoteAddr, f.LocalAddr, f.Agent, f.Comm, f.Cgroup,
 				f.Protocol, f.HostSource, f.Classification,
 			}
 			parts = append(parts, f.DNSNames...)

@@ -103,7 +103,7 @@ func TestTrafficControlsAndDashboardWidgets(t *testing.T) {
 			PID: 42, Agent: "crush", Comm: "crush",
 			LocalAddr: "10.0.0.2:55555", RemoteAddr: "203.0.113.9:443",
 			Host: "api.scaleway.ai", Protocol: "tcp", BytesOut: 2048, BytesIn: 4096,
-			Classification: "other",
+			Classification: "other", Cgroup: "system.slice/crush.service",
 		}},
 	}
 	m := loaded(t, ds, now)
@@ -140,5 +140,9 @@ func TestTrafficControlsAndDashboardWidgets(t *testing.T) {
 	m = applyLoad(t, m, cmd)
 	if m.filter != "scale" || len(m.visibleFlows()) != 1 {
 		t.Fatalf("flow filter = %q flows=%d", m.filter, len(m.visibleFlows()))
+	}
+	m.filter = "system.slice"
+	if len(m.visibleFlows()) != 1 {
+		t.Fatalf("cgroup flow filter = %q flows=%d", m.filter, len(m.visibleFlows()))
 	}
 }
