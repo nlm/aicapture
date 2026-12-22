@@ -51,16 +51,21 @@ in-process (no separate daemon). It observes TCP and UDP socket lifecycle and
 byte/packet counts for enabled profiles and their descendants only; traffic
 from disabled or unknown processes is not captured, and no host-wide traffic
 is recorded. It seeds already-open sockets for scoped processes at startup so
-agents started before `aicapture` are visible. Host-namespace processes are in
-scope; agents inside containers or other namespaces are out of scope.
+agents started before `aicapture` are visible. Observation is host-oriented:
+scope comes from host `/proc` enumeration and host kernel probes, with no
+container/namespace traversal or namespace filter. Containers are not specially
+handled; a containerized process visible on the host with a matching
+executable may still be observed.
 
 Each flow record includes the profile (`agent`), PID/comm/cgroup, protocol
 (`tcp`/`udp`), local and remote addresses, byte and packet counts, first/last
 seen times, and classification. The display host is resolved by priority:
-TLS SNI or QUIC SNI / plaintext HTTP `Host`, then a DNS answer mapping for the
-remote IP, otherwise empty. `host_source` is `sni`, `quic_sni`, `http_host`,
-`dns`, or empty, and `dns_names` lists names learned for that flow. A flow is
-classified `inference` when correlated with a decoded inference exchange
+TLS SNI or plaintext HTTP `Host`, then a DNS answer mapping for the remote IP,
+otherwise empty. `host_source` is `sni`, `http_host`, `dns`, or empty;
+`quic_sni` is reserved in the schema but not currently emitted because QUIC
+Initial SNI extraction is not implemented. `dns_names` lists names learned for
+that flow. A flow is classified `inference` when correlated with a decoded
+inference exchange
 (`inference_decoded: true`), or when its host matches a configured provider
 key or the host portion of an endpoint pattern without decoded correlation
 (`inference_decoded: false`, undecoded inference); path-only patterns cannot
@@ -75,11 +80,12 @@ to the resolver, with labels from destination SNI/HTTP Host.
 
 Payload copies are bounded (first client payload bytes up to 1024 bytes, and
 DNS-sized receive payloads) and used only transiently to extract DNS qname,
-TLS SNI, QUIC SNI (best effort), and plaintext HTTP `Host`; the bytes are
-discarded after parsing. No bodies, header values, or URL paths are stored or
-exported. Flow updates are emitted on open, at least every 30 seconds while
-active, and on close or after an idle timeout (60 seconds). The BPF maps,
-ring buffer, and userspace flow table are bounded.
+TLS SNI, and plaintext HTTP `Host`; the bytes are discarded after parsing. No
+bodies, header values, or URL paths are stored or exported. Flow updates are
+emitted on open, at least every 30 seconds while active, and on close or after
+an idle timeout (60 seconds). Kernel-side BPF maps and the ring buffer are
+bounded; userspace flows are retired after the idle timeout rather than capped
+by a fixed table size.
 
 ## Requirements
 
@@ -91,8 +97,9 @@ ring buffer, and userspace flow table are bounded.
 - Capture privileges: run `capture` or `tui` as root, or grant the service
   `CAP_BPF CAP_PERFMON CAP_SYS_PTRACE CAP_NET_ADMIN` (kernel 5.8+).
 - Traffic audit collector: Linux kernel 5.8+ with readable kernel BTF at
-  `/sys/kernel/btf/vmlinux` (CO-RE eBPF, loaded in-process). Host-namespace
-  processes only. `capture --mode traffic` and `tui --mode all|traffic` need
+  `/sys/kernel/btf/vmlinux` (CO-RE eBPF, loaded in-process). Observation is
+  host-oriented; containers are not specially traversed. `capture --mode
+  traffic` and `tui --mode all|traffic` need
   these; `doctor` verifies them as required `kernel` and `btf` checks.
   `capture --mode inference` and `tui --mode inference` run only the eCapture
   inference path.
@@ -404,8 +411,9 @@ text, and additive `agent`). See [Metric definitions](#metric-definitions).
 
 Traffic JSONL (`capture --mode traffic`, schema `aicapture.traffic.v1`) emits
 one upsert record per flow update. `dns_names` is always a JSON array (empty
-when no names are known). `host_source` is `sni`, `quic_sni`, `http_host`,
-`dns`, or empty; `classification` is `inference` or `other`.
+when no names are known). `host_source` is `sni`, `http_host`, `dns`, or empty;
+`quic_sni` is reserved in the schema but not yet emitted because QUIC Initial
+SNI extraction is not implemented. `classification` is `inference` or `other`.
 
 ```json
 {
@@ -574,13 +582,14 @@ PID/process name, agent profile name, and probe ops events.
 
 The traffic audit collector is scoped to enabled profiles and descendants and
 exports only flow metadata: agent/profile, PID/comm/cgroup, protocol, local
-and remote addresses, resolved host name and source (`sni`, `quic_sni`,
-`http_host`, `dns`, or empty), `dns_names`, byte and packet counts, timings,
-classification, and `inference_decoded`. To extract names, the BPF program
-copies only bounded first-payload/DNS-sized bytes into userspace; they are
-parsed for DNS qname, TLS/QUIC SNI, and plaintext HTTP `Host` and then
-discarded, never stored or exported. Loopback DNS answers observed for
-IP-to-name mapping are held in memory only and are never emitted as flows. The
+and remote addresses, resolved host name and source (`sni`, `http_host`, `dns`,
+or empty; `quic_sni` is reserved in the schema but not yet emitted), `dns_names`,
+byte and packet counts, timings, classification, and `inference_decoded`. To
+extract names, the BPF program copies only bounded first-payload/DNS-sized
+bytes into userspace; they are parsed for DNS qname, TLS SNI, and plaintext
+HTTP `Host` and then discarded, never stored or exported. Loopback DNS answers
+observed for IP-to-name mapping are held in memory only and are never emitted
+as flows. The
 `json` and `langfuse` sinks emit only the metadata fields described above;
 bodies, header values, paths, and API keys are never included. Langfuse
 credentials are read only from the environment.
@@ -610,11 +619,12 @@ credentials are read only from the environment.
   load/BTF/permission failure; in `tui --mode all`, inference capture continues
   in a degraded state while the flow engine status shows the error. Verify with
   `aicapture doctor` and check `/sys/kernel/btf/vmlinux`.
-- **Missing or wrong host names in traffic audit**: hosts come from TLS/QUIC
-  SNI, plaintext HTTP `Host`, then DNS answers for port 53 (including loopback
-  stub resolvers, used only for mapping and never exported as flows). DNS over
-  HTTPS/TLS is not decoded, and QUIC SNI extraction is best effort; such flows
-  appear with empty host or destination SNI/Host labels. Only enabled profile
+- **Missing or wrong host names in traffic audit**: hosts come from TLS SNI,
+  plaintext HTTP `Host`, then DNS answers for port 53 (including loopback stub
+  resolvers, used only for mapping and never exported as flows). DNS over
+  HTTPS/TLS is not decoded, and QUIC Initial SNI extraction is not implemented
+  (`quic_sni` is reserved in the schema but not emitted), so QUIC flows
+  generally have an empty host unless resolved by DNS. Only enabled profile
   processes and descendants are observed.
 - **Unexpected or missing `agent` in output**: the `agent` field is the matching
   enabled profile name and is empty when no enabled profile matches the

@@ -22,8 +22,9 @@ implementation reviews are listed here for future iterations.
 
 ## Traffic collector follow-ups
 
-- **QUIC detail**: QUIC Initial SNI extraction stays best effort; HTTP/3/QUIC
-  payloads are not decrypted and do not produce inference metrics.
+- **QUIC detail**: QUIC Initial SNI extraction is not implemented; `quic_sni`
+  is reserved in the traffic schema for future use. HTTP/3/QUIC payloads are
+  not decrypted and do not produce inference metrics.
 - **Seeding coverage**: already-open sockets are seeded from `/proc` for scoped
   host PIDs; consider additional seed sources for long-lived sockets.
 - **Compatibility matrix**: validate CO-RE object layouts and socket tracing
