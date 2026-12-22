@@ -138,6 +138,7 @@ func startsRequest(data []byte) bool {
 }
 
 type h1Exchange struct {
+	request   *RequestMeta
 	startedAt time.Time
 	damaged   bool // some of its bytes were lost
 	// lossAfter means that requests may have been lost after this one, so the
@@ -178,6 +179,7 @@ type http1Conn struct {
 	pid       int64
 	pname     string
 	closed    bool
+	ws        *webSocket // set once the connection has become a WebSocket
 	// After a loss that hides where the next message starts, a direction is
 	// ignored until a chunk begins with something recognisable.
 	reqLost  bool
@@ -195,6 +197,46 @@ func newHTTP1Conn(connID string, sink Sink) *http1Conn {
 }
 
 func (c *http1Conn) setProbe(probe string) { c.probe = probe }
+
+func (c *http1Conn) newExchange(method string, at time.Time) *h1Exchange {
+	c.seq++
+	return &h1Exchange{id: fmt.Sprintf("%s#%d", c.connID, c.seq), method: method, startedAt: at}
+}
+
+// quiet reports whether nothing is in progress.
+func (c *http1Conn) quiet() bool {
+	if c.ws != nil {
+		return c.ws.turn == nil
+	}
+	return len(c.pending) == 0 && c.reqActive == nil
+}
+
+func (c *http1Conn) sweepIdle(now time.Time, idle time.Duration) {
+	if c.ws != nil && now.Sub(c.ws.lastActive) > idle {
+		c.ws.fail(ErrIncomplete, now)
+	}
+}
+
+// startWebSocket hands the rest of the connection to a WebSocket parser.
+func (c *http1Conn) startWebSocket(ex *h1Exchange, h http.Header, at time.Time) {
+	ws, err := newWebSocket(c, ex.request, h)
+	ex.respDone = true
+	c.emit(ex, EventResponseBodyComplete, at, nil)
+	c.popFirst()
+	if err != nil {
+		c.closed = true
+		c.sink(Event{Time: at, Probe: c.probe, ConnectionID: c.connID, PID: c.pid, PName: c.pname, Kind: EventGap, Direction: "response", Err: err})
+		return
+	}
+	c.ws = ws
+	ws.lastActive = at
+	reqBuf, respBuf := c.reqBuf, c.respBuf
+	c.reqBuf, c.respBuf = nil, nil
+	ws.feed("request", reqBuf, at)
+	if !c.closed {
+		ws.feed("response", respBuf, at)
+	}
+}
 
 func (c *http1Conn) emit(ex *h1Exchange, kind EventKind, at time.Time, mod func(*Event)) {
 	ev := Event{
@@ -219,6 +261,10 @@ func (c *http1Conn) feed(direction string, data []byte, at time.Time, pid int64,
 	}
 	c.pid = pid
 	c.pname = pname
+	if c.ws != nil {
+		c.ws.feed(direction, data, at)
+		return
+	}
 	switch direction {
 	case "request":
 		if c.reqLost && !c.resumeRequests(data, at) {
@@ -239,6 +285,10 @@ func (c *http1Conn) feed(direction string, data []byte, at time.Time, pid int64,
 
 func (c *http1Conn) gap(direction string, lost int64, at time.Time) {
 	if c.closed {
+		return
+	}
+	if c.ws != nil {
+		c.ws.gap(direction, lost, at)
 		return
 	}
 	if direction == "request" {
@@ -433,8 +483,7 @@ func (c *http1Conn) parseRequests(at time.Time) {
 				c.sink(ev)
 				return
 			}
-			c.seq++
-			ex := &h1Exchange{id: fmt.Sprintf("%s#%d", c.connID, c.seq), method: req.Method, startedAt: at}
+			ex := c.newExchange(req.Method, at)
 			c.pending = append(c.pending, ex)
 			meta := &RequestMeta{
 				Protocol: "http/1.1",
@@ -443,6 +492,7 @@ func (c *http1Conn) parseRequests(at time.Time) {
 				Host:     req.Host,
 				Headers:  map[string][]string(req.Header),
 			}
+			ex.request = meta
 			c.emit(ex, EventRequestHeaders, at, func(ev *Event) { ev.Request = meta })
 			if err := ex.reqBody.start(bodyEncoding(ex.method, req.Header.Get("Content-Encoding"))); err != nil {
 				c.emit(ex, EventDecodeError, at, func(ev *Event) { ev.Err = err })
@@ -543,6 +593,10 @@ func (c *http1Conn) parseResponses(at time.Time) {
 			ex.respHeaderDone = true
 			meta := &ResponseMeta{Status: resp.StatusCode, Headers: map[string][]string(resp.Header)}
 			c.emit(ex, EventResponseHeaders, at, func(ev *Event) { ev.Response = meta })
+			if resp.StatusCode == http.StatusSwitchingProtocols && strings.EqualFold(resp.Header.Get("Upgrade"), "websocket") {
+				c.startWebSocket(ex, resp.Header, at)
+				return
+			}
 			if err := ex.respBody.start(bodyEncoding(ex.method, resp.Header.Get("Content-Encoding"))); err != nil {
 				c.emit(ex, EventDecodeError, at, func(ev *Event) { ev.Err = err })
 			}
@@ -672,6 +726,11 @@ func (c *http1Conn) close(at time.Time) {
 		return
 	}
 	c.closed = true
+	if c.ws != nil {
+		c.ws.fail(ErrIncomplete, at)
+		c.ws.close()
+		return
+	}
 	c.maybeParseResponses(at)
 	if c.reqActive != nil {
 		ex := c.reqActive

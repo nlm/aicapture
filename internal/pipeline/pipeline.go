@@ -179,7 +179,7 @@ func (p *Pipeline) handleGap(ev httpstream.Event) {
 			Level:   "warn",
 			Probe:   "pipeline",
 			Code:    "connection_unreadable",
-			Message: fmt.Sprintf("missing HTTP/2 headers: requests from %q on this connection are hidden until it reconnects", ev.PName),
+			Message: fmt.Sprintf("requests from %q on this connection are hidden until it reconnects: %v", ev.PName, ev.Err),
 			Count:   1,
 		})
 		return

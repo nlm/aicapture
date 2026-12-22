@@ -45,6 +45,8 @@ type LangfuseSettings struct {
 type Probes struct {
 	TLS    bool `toml:"tls"`
 	GnuTLS bool `toml:"gnutls"`
+	// Bundled reads agents that carry their own TLS library.
+	Bundled bool `toml:"bundled"`
 }
 
 type Profile struct {
@@ -68,6 +70,7 @@ var defaultEndpointPatterns = []string{
 	"/v1/chat/completions",
 	"/v1/completions",
 	"/v1/responses",
+	"/backend-api/codex/responses", // Codex with a ChatGPT login
 	"/v1/messages",
 	"/models/*:generateContent",
 	"/models/*:streamGenerateContent",
@@ -156,7 +159,7 @@ func mergeBuiltinProfiles(profiles map[string]Profile) map[string]Profile {
 func Defaults() Config {
 	return Config{
 		Filter:           "tcp port 443",
-		Probes:           Probes{TLS: true},
+		Probes:           Probes{TLS: true, Bundled: true},
 		EndpointPatterns: append([]string(nil), defaultEndpointPatterns...),
 		Profiles:         defaultProfiles(),
 		EcapBin:          "ecapture",

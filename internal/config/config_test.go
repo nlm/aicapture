@@ -90,7 +90,7 @@ func writeTemp(t *testing.T, body string) string {
 
 func TestDefaultsAndLoad(t *testing.T) {
 	d := Defaults()
-	if !d.Probes.TLS || d.Filter != "tcp port 443" || d.Sink != SinkJSON || d.EcapBin != "ecapture" || len(d.EndpointPatterns) != 8 {
+	if !d.Probes.TLS || d.Filter != "tcp port 443" || d.Sink != SinkJSON || d.EcapBin != "ecapture" || len(d.EndpointPatterns) != 9 {
 		t.Fatalf("bad defaults: %+v", d)
 	}
 	if d.DetectAnyModelJSON {
@@ -113,7 +113,7 @@ gotls = ["/usr/bin/crush"]
 	if len(crush.Executables) != 1 || crush.Executables[0] != "crush" {
 		t.Fatalf("builtin crush executables lost in merge: %+v", crush)
 	}
-	if len(c.EndpointPatterns) != 8 {
+	if len(c.EndpointPatterns) != 9 {
 		t.Fatalf("patterns must survive config omission: %v", c.EndpointPatterns)
 	}
 	missing, err := Load("/nonexistent/config.toml")
@@ -148,7 +148,7 @@ func TestValidate(t *testing.T) {
 func TestApplyDefaultsDirect(t *testing.T) {
 	c := Config{}
 	c.ApplyDefaults()
-	if c.Sink != SinkJSON || c.EcapBin != "ecapture" || len(c.EndpointPatterns) != 8 || len(c.Profiles) != 6 {
+	if c.Sink != SinkJSON || c.EcapBin != "ecapture" || len(c.EndpointPatterns) != 9 || len(c.Profiles) != 6 {
 		t.Fatalf("zero defaults = %+v", c)
 	}
 	disabled := false

@@ -197,3 +197,20 @@ func TestUndecodedResponseIsNotAnAPIError(t *testing.T) {
 		t.Fatalf("invented figures: %+v", r)
 	}
 }
+
+// Codex asks for a WebSocket with a GET to the same path that it later uses
+// for inference.
+func TestOnlyPOSTIsInference(t *testing.T) {
+	x := NewExtractor(Options{EndpointPatterns: config.Defaults().EndpointPatterns})
+	for _, kind := range []httpstream.EventKind{httpstream.EventRequestHeaders, httpstream.EventRequestBodyComplete} {
+		if got := x.Handle(httpstream.Event{Kind: kind, ExchangeID: "e", Request: &httpstream.RequestMeta{Method: "GET", Path: "/v1/responses", Host: "h"}}); len(got) != 0 {
+			t.Fatalf("records = %+v", got)
+		}
+	}
+}
+
+func TestCodexWithChatGPTLoginIsInference(t *testing.T) {
+	if !endpointMatches("/backend-api/codex/responses", config.Defaults().EndpointPatterns) {
+		t.Fatal("not matched")
+	}
+}

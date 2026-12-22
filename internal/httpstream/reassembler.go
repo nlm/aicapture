@@ -18,6 +18,9 @@ var http1Methods = []string{"GET ", "POST ", "PUT ", "HEAD ", "DELETE ", "PATCH 
 const (
 	gapTimeout      = 2 * time.Second
 	maxPendingBytes = 4 << 20
+	// connRetention is how long an idle connection is remembered. HTTP/2 and
+	// WebSocket connections can't be picked up again once forgotten.
+	connRetention = time.Hour
 )
 
 type connParser interface {
@@ -26,11 +29,12 @@ type connParser interface {
 	// arrive, and that feed continues after them.
 	gap(direction string, lost int64, at time.Time)
 	close(at time.Time)
-	setProbe(probe string)
-}
-
-type idleSweeper interface {
+	// sweepIdle gives up on exchanges without recent activity, if the
+	// connection can carry on without them.
 	sweepIdle(now time.Time, idle time.Duration)
+	// quiet reports whether no exchange is in progress.
+	quiet() bool
+	setProbe(probe string)
 }
 
 type pendingChunk struct {
@@ -302,6 +306,12 @@ func (r *Reassembler) deliver(connID string, s *connState, dir string, data []by
 	return true
 }
 
+// StartsConnection reports whether data can be the first bytes that a client
+// sends on a connection, or on HTTP/1 the first of any request.
+func StartsConnection(data []byte) bool {
+	return startsRequest(data) || bytes.HasPrefix(data, []byte(h2ClientPreface))
+}
+
 type parserKind int
 
 const (
@@ -365,15 +375,15 @@ func (r *Reassembler) closeConn(connID string, s *connState, at time.Time) {
 
 func (r *Reassembler) Sweep(now time.Time, idle time.Duration) {
 	for connID, s := range r.conns {
-		if now.Sub(s.lastActivity) > idle {
+		if s.parser != nil {
+			s.parser.sweepIdle(now, idle)
+		}
+		if quietFor := now.Sub(s.lastActivity); quietFor > idle && (s.parser == nil || !s.parser.quiet() || quietFor > connRetention) {
 			r.closeConn(connID, s, now)
 			delete(r.conns, connID)
 			continue
 		}
 		r.skipOldGaps(connID, s, now)
-		if sw, ok := s.parser.(idleSweeper); ok {
-			sw.sweepIdle(now, idle)
-		}
 	}
 }
 

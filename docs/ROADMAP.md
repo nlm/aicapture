@@ -17,12 +17,8 @@ implementation reviews are listed here for future iterations.
   HTTP/1 chunked decoder, HTTP/2 frame/HPACK decoder, and metrics parsers.
 - **Unparsed map cleanup**: remove stale `unparsed` connection entries during
   `Sweep`/`Close` when `stream_end` never arrives.
-- **Request method matching**: require `POST` (or justify non-POST capture) when
-  matching configured endpoint patterns.
 - **Shutdown drain**: drain remaining supervisor records without a shutdown
   race.
-- **HTTP/2 stream cleanup**: forget completed streams on long-lived
-  connections.
 - **HPACK settings**: honor peer `SETTINGS_HEADER_TABLE_SIZE` updates instead of
   fixing HTTP/2 HPACK decoders at 4096 bytes.
 

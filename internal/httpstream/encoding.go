@@ -1,6 +1,7 @@
 package httpstream
 
 import (
+	"compress/flate"
 	"compress/gzip"
 	"compress/zlib"
 	"errors"
@@ -47,6 +48,10 @@ func openDecoder(encoding string) (func(r io.Reader) (io.Reader, func(), error),
 		return func(r io.Reader) (io.Reader, func(), error) {
 			zr, err := zlib.NewReader(r)
 			return zr, release, err
+		}, true
+	case encodingWebSocket:
+		return func(r io.Reader) (io.Reader, func(), error) {
+			return flate.NewReader(r), release, nil
 		}, true
 	case "br":
 		return func(r io.Reader) (io.Reader, func(), error) {

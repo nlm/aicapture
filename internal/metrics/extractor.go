@@ -234,7 +234,7 @@ func (x *Extractor) handleRequestHeaders(ev httpstream.Event) []Record {
 	st.method = ev.Request.Method
 	st.pid = ev.PID
 	st.pname = ev.PName
-	st.candidate = endpointMatchesHost(ev.Request.Host, ev.Request.Path, x.opt.EndpointPatterns)
+	st.candidate = strings.EqualFold(st.method, "POST") && endpointMatchesHost(ev.Request.Host, ev.Request.Path, x.opt.EndpointPatterns)
 	st.provider = providerFor(ev.Request.Host, x.opt.Providers)
 	st.endpoint = stripQuery(ev.Request.Path)
 	st.model, st.stream = geminiPath(st.endpoint)

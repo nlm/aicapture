@@ -667,10 +667,11 @@ func (c *http2Conn) close(at time.Time) {
 
 func (c *http2Conn) sweepIdle(now time.Time, idle time.Duration) {
 	for id, st := range c.streams {
-		if st == nil || st.errored || st.respEnded {
+		if st.lastActivity.IsZero() || now.Sub(st.lastActivity) <= idle {
 			continue
 		}
-		if st.lastActivity.IsZero() || now.Sub(st.lastActivity) <= idle {
+		if st.errored || st.respEnded {
+			delete(c.streams, id)
 			continue
 		}
 		st.errored = true
@@ -678,4 +679,11 @@ func (c *http2Conn) sweepIdle(now time.Time, idle time.Duration) {
 		c.emitError(id, fmt.Errorf("%w: stream %d", ErrIncomplete, id), now)
 		delete(c.streams, id)
 	}
+	c.order = slices.DeleteFunc(c.order, func(id uint32) bool {
+		_, known := c.streams[id]
+		return !known
+	})
 }
+
+// quiet reports whether nothing is in progress.
+func (c *http2Conn) quiet() bool { return len(c.unfinished("response")) == 0 }
