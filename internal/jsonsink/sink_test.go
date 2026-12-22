@@ -25,7 +25,7 @@ var allJSONKeys = []string{
 	"request_bytes", "response_bytes", "request_sent_at",
 	"response_headers_at", "first_token_at", "last_token_at", "end_at",
 	"headers_ms", "ttft_ms", "generation_ms", "total_ms", "chunks",
-	"input_tokens", "output_tokens", "output_tokens_estimated", "gap_p50_ms",
+	"input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens", "output_tokens_estimated", "gap_p50_ms",
 	"gap_p95_ms", "gap_max_ms", "output_tps", "stop_reason",
 }
 
@@ -57,7 +57,7 @@ func TestEncodeSchemaAndNulls(t *testing.T) {
 	if got["output_tokens"] != nil || got["output_tokens_estimated"] != float64(14) {
 		t.Fatalf("estimated token handling: %v %v", got["output_tokens"], got["output_tokens_estimated"])
 	}
-	for _, key := range []string{"exchange_id", "end_at", "response_headers_at", "headers_ms", "ttft_ms", "generation_ms", "total_ms", "chunks", "input_tokens", "output_tokens", "output_tokens_estimated", "gap_p50_ms", "gap_p95_ms", "gap_max_ms", "output_tps", "stop_reason"} {
+	for _, key := range []string{"exchange_id", "end_at", "response_headers_at", "headers_ms", "ttft_ms", "generation_ms", "total_ms", "chunks", "input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens", "output_tokens_estimated", "gap_p50_ms", "gap_p95_ms", "gap_max_ms", "output_tps", "stop_reason"} {
 		if _, ok := got[key]; !ok {
 			t.Fatalf("missing key %q in %s", key, raw)
 		}
@@ -98,7 +98,7 @@ func TestEncodeZeroRecordHasAllKeysAndNulls(t *testing.T) {
 			t.Fatalf("missing key %q in %s", key, raw)
 		}
 	}
-	for _, key := range []string{"started_at", "request_sent_at", "response_headers_at", "first_token_at", "last_token_at", "end_at", "headers_ms", "ttft_ms", "generation_ms", "total_ms", "chunks", "input_tokens", "output_tokens", "output_tokens_estimated", "gap_p50_ms", "gap_p95_ms", "gap_max_ms", "output_tps"} {
+	for _, key := range []string{"started_at", "request_sent_at", "response_headers_at", "first_token_at", "last_token_at", "end_at", "headers_ms", "ttft_ms", "generation_ms", "total_ms", "chunks", "input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens", "output_tokens_estimated", "gap_p50_ms", "gap_p95_ms", "gap_max_ms", "output_tps"} {
 		if got[key] != nil {
 			t.Fatalf("%s = %v, want null", key, got[key])
 		}

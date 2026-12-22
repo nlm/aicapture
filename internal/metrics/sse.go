@@ -3,21 +3,24 @@ package metrics
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 	"unicode/utf8"
 
 	"aicapture/internal/httpstream"
 )
 
 type sseOutcome struct {
-	Content      bool
-	Reasoning    bool
-	Done         bool
-	Runes        int
-	InputTokens  *int64
-	OutputTokens *int64
-	Model        string
-	StopReason   string
-	Error        string
+	tokenUsage
+	Content   bool
+	Reasoning bool
+	Done      bool
+	Runes     int
+	Model     string
+	// ModelHint is used only when the request did not name a model, because
+	// some providers answer with a dated variant of the requested one.
+	ModelHint  string
+	StopReason string
+	Error      string
 }
 
 func parseSSE(ev httpstream.SSEEvent) sseOutcome {
@@ -36,7 +39,26 @@ func parseSSE(ev httpstream.SSEEvent) sseOutcome {
 	if isAnthropicType(typ) {
 		return parseAnthropic(typ, obj)
 	}
+	if strings.HasPrefix(typ, "response.") {
+		return parseResponses(typ, obj)
+	}
+	if body, ok := geminiBody(obj); ok {
+		return parseGemini(body)
+	}
 	return parseOpenAI(obj)
+}
+
+// errorMessage reads a provider's error value: a string or an object with a
+// message.
+func errorMessage(v any) string {
+	switch e := v.(type) {
+	case map[string]any:
+		s, _ := e["message"].(string)
+		return s
+	case string:
+		return e
+	}
+	return ""
 }
 
 func isAnthropicType(typ string) bool {
@@ -57,11 +79,8 @@ func parseAnthropic(typ string, obj map[string]any) sseOutcome {
 			if s, ok := msg["model"].(string); ok {
 				out.Model = s
 			}
-			if usage, ok := msg["usage"].(map[string]any); ok {
-				if n, ok := int64Val(usage["input_tokens"]); ok {
-					out.InputTokens = &n
-				}
-			}
+			out.tokenUsage = parseUsage(msg["usage"])
+			out.Output = nil // a placeholder until message_delta
 		}
 	case "content_block_delta":
 		if delta, ok := obj["delta"].(map[string]any); ok {
@@ -85,53 +104,22 @@ func parseAnthropic(typ string, obj map[string]any) sseOutcome {
 				out.StopReason = s
 			}
 		}
-		if usage, ok := obj["usage"].(map[string]any); ok {
-			if n, ok := int64Val(usage["output_tokens"]); ok {
-				out.OutputTokens = &n
-			}
-		}
+		out.tokenUsage = parseUsage(obj["usage"])
 	case "message_stop":
 		out.Done = true
 	case "error":
-		if e, ok := obj["error"].(map[string]any); ok {
-			if s, ok := e["message"].(string); ok {
-				out.Error = s
-			}
+		// Anthropic nests the message; the Responses API does not.
+		out.Error = errorMessage(obj["error"])
+		if out.Error == "" {
+			out.Error = errorMessage(obj["message"])
 		}
 	}
 	return out
 }
 
 func parseOpenAI(obj map[string]any) sseOutcome {
-	var out sseOutcome
-	if usage, ok := obj["usage"].(map[string]any); ok {
-		if n, ok := int64Val(usage["prompt_tokens"]); ok {
-			out.InputTokens = &n
-		}
-		if n, ok := int64Val(usage["completion_tokens"]); ok {
-			out.OutputTokens = &n
-		}
-		if out.InputTokens == nil {
-			if n, ok := int64Val(usage["input_tokens"]); ok {
-				out.InputTokens = &n
-			}
-		}
-		if out.OutputTokens == nil {
-			if n, ok := int64Val(usage["output_tokens"]); ok {
-				out.OutputTokens = &n
-			}
-		}
-	}
-	if e, ok := obj["error"]; ok {
-		switch v := e.(type) {
-		case map[string]any:
-			if s, ok := v["message"].(string); ok {
-				out.Error = s
-			}
-		case string:
-			out.Error = v
-		}
-	}
+	out := sseOutcome{tokenUsage: parseUsage(obj["usage"]), Error: errorMessage(obj["error"])}
+	out.ModelHint, _ = obj["model"].(string)
 	if choices, ok := obj["choices"].([]any); ok {
 		for _, c := range choices {
 			cm, ok := c.(map[string]any)

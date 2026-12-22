@@ -69,6 +69,10 @@ var defaultEndpointPatterns = []string{
 	"/v1/completions",
 	"/v1/responses",
 	"/v1/messages",
+	"/models/*:generateContent",
+	"/models/*:streamGenerateContent",
+	"/v1internal:generateContent",
+	"/v1internal:streamGenerateContent",
 }
 
 func defaultProfiles() map[string]Profile {

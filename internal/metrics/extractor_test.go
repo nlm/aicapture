@@ -296,7 +296,7 @@ func TestResponseJSONVariants(t *testing.T) {
 		"choices":[{"message":{"content":"hello"}}]
 	}`)}
 	parseResponseJSON(st)
-	if st.model != "m2" || st.inputTokens == nil || *st.inputTokens != 9 || st.outputTokens == nil || *st.outputTokens != 8 || st.bodyErrMsg != "bad" || st.runes != 5 {
+	if st.model != "m2" || st.usage.Input == nil || *st.usage.Input != 9 || st.usage.Output == nil || *st.usage.Output != 8 || st.bodyErrMsg != "bad" || st.runes != 5 {
 		t.Fatalf("parseResponseJSON = %+v", st)
 	}
 

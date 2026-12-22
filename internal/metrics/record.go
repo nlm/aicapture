@@ -43,8 +43,12 @@ type Record struct {
 	GenerationMS *float64
 	TotalMS      *float64
 
-	Chunks                *int
+	Chunks *int
+	// InputTokens is the full prompt size for every provider, including the
+	// tokens counted in CacheReadTokens and CacheWriteTokens.
 	InputTokens           *int64
+	CacheReadTokens       *int64
+	CacheWriteTokens      *int64
 	OutputTokens          *int64
 	OutputTokensEstimated *int64
 

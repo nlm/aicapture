@@ -29,17 +29,18 @@ type TraceBody struct {
 }
 
 type GenerationBody struct {
-	ID                  string         `json:"id"`
-	TraceID             string         `json:"traceId"`
-	Name                string         `json:"name"`
-	StartTime           string         `json:"startTime"`
-	CompletionStartTime string         `json:"completionStartTime,omitempty"`
-	EndTime             string         `json:"endTime,omitempty"`
-	Model               string         `json:"model,omitempty"`
-	Level               string         `json:"level"`
-	StatusMessage       string         `json:"statusMessage,omitempty"`
-	Usage               *Usage         `json:"usage,omitempty"`
-	Metadata            map[string]any `json:"metadata"`
+	ID                  string           `json:"id"`
+	TraceID             string           `json:"traceId"`
+	Name                string           `json:"name"`
+	StartTime           string           `json:"startTime"`
+	CompletionStartTime string           `json:"completionStartTime,omitempty"`
+	EndTime             string           `json:"endTime,omitempty"`
+	Model               string           `json:"model,omitempty"`
+	Level               string           `json:"level"`
+	StatusMessage       string           `json:"statusMessage,omitempty"`
+	Usage               *Usage           `json:"usage,omitempty"`
+	UsageDetails        map[string]int64 `json:"usageDetails,omitempty"`
+	Metadata            map[string]any   `json:"metadata"`
 }
 
 type Usage struct {
@@ -99,6 +100,12 @@ func metadata(r metrics.Record) map[string]any {
 	if r.InputTokens != nil {
 		m["input_tokens"] = *r.InputTokens
 	}
+	if r.CacheReadTokens != nil {
+		m["cache_read_tokens"] = *r.CacheReadTokens
+	}
+	if r.CacheWriteTokens != nil {
+		m["cache_write_tokens"] = *r.CacheWriteTokens
+	}
 	if r.OutputTokens != nil {
 		m["output_tokens"] = *r.OutputTokens
 	}
@@ -118,6 +125,29 @@ func metadata(r metrics.Record) map[string]any {
 		m["output_tps"] = *r.OutputTPS
 	}
 	return m
+}
+
+// usageDetails splits the tokens into the buckets Langfuse prices. It adds
+// buckets up, so "input" must leave out the cached tokens. The key names are
+// the ones its price list has for both Anthropic and OpenAI models.
+func usageDetails(r metrics.Record) map[string]int64 {
+	d := make(map[string]int64)
+	var cached int64
+	if r.CacheReadTokens != nil {
+		d["input_cache_read"] = *r.CacheReadTokens
+		cached += *r.CacheReadTokens
+	}
+	if r.CacheWriteTokens != nil {
+		d["input_cache_creation"] = *r.CacheWriteTokens
+		cached += *r.CacheWriteTokens
+	}
+	if r.InputTokens != nil {
+		d["input"] = max(*r.InputTokens-cached, 0)
+	}
+	if r.OutputTokens != nil {
+		d["output"] = *r.OutputTokens
+	}
+	return d
 }
 
 func Events(r metrics.Record) []IngestionEvent {
@@ -167,7 +197,11 @@ func Events(r metrics.Record) []IngestionEvent {
 		gen.Level = "ERROR"
 	}
 	if r.InputTokens != nil || r.OutputTokens != nil {
-		gen.Usage = &Usage{Input: r.InputTokens, Output: r.OutputTokens, Unit: "TOKENS"}
+		gen.UsageDetails = usageDetails(r)
+		gen.Usage = &Usage{Output: r.OutputTokens, Unit: "TOKENS"}
+		if input, ok := gen.UsageDetails["input"]; ok {
+			gen.Usage.Input = &input
+		}
 	}
 
 	return []IngestionEvent{

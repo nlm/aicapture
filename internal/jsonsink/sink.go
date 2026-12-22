@@ -48,6 +48,8 @@ type recordJSON struct {
 	TotalMS               *float64 `json:"total_ms"`
 	Chunks                *int     `json:"chunks"`
 	InputTokens           *int64   `json:"input_tokens"`
+	CacheReadTokens       *int64   `json:"cache_read_tokens"`
+	CacheWriteTokens      *int64   `json:"cache_write_tokens"`
 	OutputTokens          *int64   `json:"output_tokens"`
 	OutputTokensEstimated *int64   `json:"output_tokens_estimated"`
 	GapP50MS              *float64 `json:"gap_p50_ms"`
@@ -99,6 +101,8 @@ func Encode(r metrics.Record) ([]byte, error) {
 		TotalMS:               r.TotalMS,
 		Chunks:                r.Chunks,
 		InputTokens:           r.InputTokens,
+		CacheReadTokens:       r.CacheReadTokens,
+		CacheWriteTokens:      r.CacheWriteTokens,
 		OutputTokens:          r.OutputTokens,
 		OutputTokensEstimated: r.OutputTokensEstimated,
 		GapP50MS:              r.GapP50MS,

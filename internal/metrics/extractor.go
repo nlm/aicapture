@@ -1,6 +1,8 @@
 package metrics
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"mime"
@@ -76,9 +78,8 @@ type exchangeState struct {
 	runes        int
 	hasReasoning bool
 
-	inputTokens  *int64
-	outputTokens *int64
-	stopReason   string
+	usage      tokenUsage
+	stopReason string
 
 	sseError     string
 	transportErr string
@@ -208,6 +209,7 @@ func (x *Extractor) handleRequestHeaders(ev httpstream.Event) []Record {
 	st.candidate = endpointMatchesHost(ev.Request.Host, ev.Request.Path, x.opt.EndpointPatterns)
 	st.provider = providerFor(ev.Request.Host, x.opt.Providers)
 	st.endpoint = stripQuery(ev.Request.Path)
+	st.model, st.stream = geminiPath(st.endpoint)
 	return nil
 }
 
@@ -345,14 +347,10 @@ func (x *Extractor) handleSSE(ev httpstream.Event) []Record {
 	if out.Model != "" {
 		st.model = out.Model
 	}
-	if out.InputTokens != nil {
-		v := *out.InputTokens
-		st.inputTokens = &v
+	if st.model == "" {
+		st.model = out.ModelHint
 	}
-	if out.OutputTokens != nil {
-		v := *out.OutputTokens
-		st.outputTokens = &v
-	}
+	st.usage.merge(out.tokenUsage)
 	if out.StopReason != "" {
 		st.stopReason = out.StopReason
 	}
@@ -513,13 +511,11 @@ func (x *Extractor) finalize(exchangeID string, st *exchangeState, endAt time.Ti
 			rec.GapMaxMS = &gapMax
 		}
 	}
-	if st.inputTokens != nil {
-		v := *st.inputTokens
-		rec.InputTokens = &v
-	}
-	if st.outputTokens != nil {
-		v := *st.outputTokens
-		rec.OutputTokens = &v
+	rec.InputTokens = st.usage.Input
+	rec.CacheReadTokens = st.usage.CacheRead
+	rec.CacheWriteTokens = st.usage.CacheWrite
+	if st.usage.Output != nil {
+		rec.OutputTokens = st.usage.Output
 	} else {
 		est := int64(st.runes / 4)
 		rec.OutputTokensEstimated = &est
@@ -561,41 +557,40 @@ func parseResponseJSON(st *exchangeState) {
 	if len(st.respBuf) == 0 {
 		return
 	}
+	if bytes.HasPrefix(bytes.TrimSpace(st.respBuf), []byte("[")) {
+		// Gemini streams a JSON array of chunks unless asked for SSE.
+		var chunks []map[string]any
+		if json.Unmarshal(st.respBuf, &chunks) == nil {
+			for _, obj := range chunks {
+				parseResponseObject(st, obj)
+			}
+		}
+		return
+	}
 	var obj map[string]any
-	if err := json.Unmarshal(st.respBuf, &obj); err != nil {
+	if json.Unmarshal(st.respBuf, &obj) == nil {
+		parseResponseObject(st, obj)
+	}
+}
+
+func parseResponseObject(st *exchangeState, obj map[string]any) {
+	if body, ok := geminiBody(obj); ok {
+		out := parseGemini(body)
+		if st.model == "" {
+			st.model = out.ModelHint
+		}
+		st.usage.merge(out.tokenUsage)
+		st.runes += out.Runes
+		st.hasReasoning = st.hasReasoning || out.Reasoning
+		st.stopReason = cmp.Or(out.StopReason, st.stopReason)
+		st.bodyErrMsg = cmp.Or(out.Error, st.bodyErrMsg)
 		return
 	}
 	if st.model == "" {
-		if s, ok := obj["model"].(string); ok {
-			st.model = s
-		}
+		st.model, _ = obj["model"].(string)
 	}
-	if usage, ok := obj["usage"].(map[string]any); ok {
-		if st.inputTokens == nil {
-			if n, ok := int64Val(usage["prompt_tokens"]); ok {
-				st.inputTokens = &n
-			} else if n, ok := int64Val(usage["input_tokens"]); ok {
-				st.inputTokens = &n
-			}
-		}
-		if st.outputTokens == nil {
-			if n, ok := int64Val(usage["completion_tokens"]); ok {
-				st.outputTokens = &n
-			} else if n, ok := int64Val(usage["output_tokens"]); ok {
-				st.outputTokens = &n
-			}
-		}
-	}
-	if e, ok := obj["error"]; ok {
-		switch v := e.(type) {
-		case map[string]any:
-			if s, ok := v["message"].(string); ok {
-				st.bodyErrMsg = s
-			}
-		case string:
-			st.bodyErrMsg = v
-		}
-	}
+	st.usage.merge(parseUsage(obj["usage"]))
+	st.bodyErrMsg = cmp.Or(errorMessage(obj["error"]), st.bodyErrMsg)
 	if choices, ok := obj["choices"].([]any); ok && len(choices) > 0 {
 		if cm, ok := choices[0].(map[string]any); ok {
 			if msg, ok := cm["message"].(map[string]any); ok {
