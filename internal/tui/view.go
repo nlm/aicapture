@@ -707,69 +707,6 @@ func (m Model) sortedAggregates() []live.AggregateRow {
 	return rows
 }
 
-func (m Model) viewAggregate() string {
-	var b strings.Builder
-	b.WriteString(headerStyle.Render(fmt.Sprintf("Aggregate (sorted by %s)", sortFields[m.sortField])) + "\n")
-	if len(m.aggregates) == 0 {
-		b.WriteString("no requests in window\n")
-		return b.String()
-	}
-	rows := m.sortedAggregates()
-	start, end := m.visibleRange(len(rows))
-	if start > 0 || end < len(rows) {
-		b.WriteString(dimStyle.Render(fmt.Sprintf("rows %d-%d of %d", start+1, end, len(rows))) + "\n")
-	}
-	var maxTotal, maxTPS float64
-	for _, g := range rows {
-		if g.TotalP50 != nil && *g.TotalP50 > maxTotal {
-			maxTotal = *g.TotalP50
-		}
-		if g.TPSP50 != nil && *g.TPSP50 > maxTPS {
-			maxTPS = *g.TPSP50
-		}
-	}
-	b.WriteString(headerStyle.Render("Provider Model Stream Count Err% TTFT p50 TTFT p95 Total p50 Total p95 TPS p50 Bars") + "\n")
-	for i := start; i < end; i++ {
-		g := rows[i]
-		errPct := 0.0
-		if g.Count > 0 {
-			errPct = float64(g.Errors) / float64(g.Count) * 100
-		}
-		stream := "nonstream"
-		if g.Stream {
-			stream = "stream"
-		}
-		line := fmt.Sprintf("%s %s %s %d %s %s %s %s %s %s",
-			g.Provider, g.Model, stream, g.Count,
-			strconv.FormatFloat(errPct, 'f', 1, 64),
-			fmtMSPtr(g.TTFTP50), fmtMSPtr(g.TTFTP95),
-			fmtMSPtr(g.TotalP50), fmtMSPtr(g.TotalP95),
-			fmtNumPtr(g.TPSP50))
-		errFrac := 0.0
-		if g.Count > 0 {
-			errFrac = float64(g.Errors) / float64(g.Count)
-		}
-		line += " " + renderBar(errFrac, 6, errorBarStyle(errFrac))
-		if maxTotal > 0 && g.TotalP50 != nil {
-			line += " " + renderBar(*g.TotalP50/maxTotal, 8, meterWarnStyle)
-		} else {
-			line += " " + renderBar(0, 8, meterWarnStyle)
-		}
-		if maxTPS > 0 && g.TPSP50 != nil {
-			line += " " + renderBar(*g.TPSP50/maxTPS, 8, meterGoodStyle)
-		} else {
-			line += " " + renderBar(0, 8, meterGoodStyle)
-		}
-		if i == m.selected {
-			line = selectedStyle.Render("> ") + line
-		} else {
-			line = "  " + line
-		}
-		b.WriteString(line + "\n")
-	}
-	return b.String()
-}
-
 func (m Model) viewOps() string {
 	var b strings.Builder
 	b.WriteString(headerStyle.Render("Ops") + "\n")
