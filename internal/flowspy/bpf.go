@@ -157,7 +157,9 @@ func (s *bpfSource) SetScope(pids []int64) error {
 	for iter.Next(&key, &val) {
 		existing[key] = struct{}{}
 	}
-	if err := iter.Err(); err != nil {
+	// The kernel removes finished processes meanwhile, which can cut this short.
+	// What was missed is only added again, or removed the next time.
+	if err := iter.Err(); err != nil && !errors.Is(err, ebpf.ErrIterationAborted) {
 		return fmt.Errorf("flowspy: iterate scope pid map: %w", err)
 	}
 	unlisted := make(map[uint32]struct{})
