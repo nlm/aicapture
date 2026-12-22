@@ -42,8 +42,16 @@ typedef __u32 __be32;
 
 #define PAYLOAD_CAP 1024
 
+/* iov_iter layouts: 6.3+ (iter_type/__iov/__ubuf_iovec) vs pre-6.3
+ * (type/iov), which also shifted the ITER_IOVEC enum value. */
 #define ITER_UBUF 0
 #define ITER_IOVEC 1
+#define ITER_IOVEC_LEGACY 0
+
+/* __builtin_preserve_field_info() kind (enum bpf_field_info_kind). */
+#define BPF_FIELD_EXISTS 2
+#define bpf_core_field_exists(field) \
+	__builtin_preserve_field_info(field, BPF_FIELD_EXISTS)
 
 #define BPF_MAP_TYPE_HASH 1
 #define BPF_MAP_TYPE_LRU_HASH 9
@@ -94,6 +102,7 @@ struct iovec {
 };
 
 struct iov_iter {
+	/* Kernel 6.3+ layout. */
 	__u8 iter_type;
 	__u64 iov_offset;
 	union {
@@ -104,6 +113,9 @@ struct iov_iter {
 		};
 	};
 	unsigned long nr_segs;
+	/* Kernel 5.8-6.2 layout; only accessed behind field-exists guards. */
+	__u8 type;
+	const struct iovec *iov;
 };
 
 struct msghdr {
@@ -180,7 +192,6 @@ struct sched_exit_ctx {
 	char comm[16];
 	__s32 pid;
 	__s32 prio;
-	__u8 group_dead;
 };
 
 /* BPF helpers (ids from linux/bpf.h helper enum). */
@@ -198,7 +209,7 @@ static long (*bpf_probe_read_kernel)(void *dst, __u32 size,
 static void *(*bpf_ringbuf_reserve)(void *ringbuf, __u64 size,
 				    __u64 flags) = (void *)131;
 static void (*bpf_ringbuf_submit)(void *data, __u64 flags) = (void *)132;
-static struct task_struct *(*bpf_get_current_task_btf)(void) = (void *)158;
+static struct task_struct *(*bpf_get_current_task)(void) = (void *)35;
 
 char __license[] SEC("license") = "GPL";
 
@@ -247,7 +258,7 @@ static __always_inline int in_scope(__u32 tgid)
 
 static __always_inline int parent_in_scope(void)
 {
-	struct task_struct *task = bpf_get_current_task_btf();
+	struct task_struct *task = bpf_get_current_task();
 	struct task_struct *parent = NULL;
 	int tgid = 0;
 
@@ -412,6 +423,9 @@ static __always_inline struct event *event_reserve(__u32 kind, __u32 tgid,
 		__builtin_memset(e->saddr, 0, 16);
 		__builtin_memset(e->daddr, 0, 16);
 	}
+#pragma clang loop unroll(full)
+	for (int i = 0; i < PAYLOAD_CAP / 8; i++)
+		((volatile __u64 *)e->payload)[i] = 0;
 	return e;
 }
 
@@ -457,70 +471,133 @@ static __always_inline __u32 copy_user_payload(__u8 *dst, __u32 cap,
 	return n;
 }
 
-/* Locate the user buffer referenced by msg's iterator without copying. */
+/*
+ * iter_from_iov resolves the iovec containing the current iterator offset.
+ * The kernel copies userspace iovec arrays into kernel memory (import_iovec),
+ * so iov and its entries are kernel addresses and must be read with
+ * bpf_probe_read_kernel; only the user data buffers use probe_read_user.
+ */
+static __always_inline int iter_from_iov(const struct iovec *iov,
+					 unsigned long nr_segs, __u64 skip,
+					 struct recv_saved *out)
+{
+	if (!iov || nr_segs == 0)
+		return 0;
+	for (int i = 0; i < 4; i++) {
+		const __u8 *ent;
+		void *ubase = NULL;
+		__u64 ulen = 0;
+
+		if ((unsigned long)i >= nr_segs)
+			break;
+		ent = (const __u8 *)iov + i * 16;
+		if (bpf_probe_read_kernel(&ubase, 8, ent) != 0)
+			break;
+		if (bpf_probe_read_kernel(&ulen, 8, ent + 8) != 0)
+			break;
+		if (!ubase)
+			break;
+		if (skip >= ulen) {
+			skip -= ulen;
+			continue;
+		}
+		out->base = (__u64)ubase;
+		out->len = ulen;
+		out->skip = skip;
+		return 1;
+	}
+	return 0;
+}
+
+/* Current iov_iter layout (kernel 6.3+): __iov points at struct iovec[]. */
+static __always_inline int iter_user_iov_new(struct msghdr *msg, __u64 skip,
+					     struct recv_saved *out)
+{
+	const struct iovec *iov = NULL;
+	unsigned long nr_segs = 0;
+
+	bpf_probe_read_kernel(&iov, 8,
+			      __builtin_preserve_access_index(&msg->msg_iter.__iov));
+	bpf_probe_read_kernel(&nr_segs, 8,
+			      __builtin_preserve_access_index(&msg->msg_iter.nr_segs));
+	return iter_from_iov(iov, nr_segs, skip, out);
+}
+
+/* Legacy iov_iter layout (kernel 5.8-6.2): iov points at struct iovec[]. */
+static __always_inline int iter_user_iov_legacy(struct msghdr *msg, __u64 skip,
+						struct recv_saved *out)
+{
+	const struct iovec *iov = NULL;
+	unsigned long nr_segs = 0;
+
+	bpf_probe_read_kernel(&iov, 8,
+			      __builtin_preserve_access_index(&msg->msg_iter.iov));
+	bpf_probe_read_kernel(&nr_segs, 8,
+			      __builtin_preserve_access_index(&msg->msg_iter.nr_segs));
+	return iter_from_iov(iov, nr_segs, skip, out);
+}
+
+/*
+ * Locate the user buffer referenced by msg's iterator without copying.
+ *
+ * Supports both iov_iter layouts:
+ *  - kernel 6.3+: u8 iter_type, iov_offset, union { __ubuf_iovec; __iov; },
+ *    nr_segs; ITER_UBUF=0, ITER_IOVEC=1.
+ *  - kernel 5.8-6.2: u8 type, iov_offset, const struct iovec *iov, nr_segs;
+ *    ITER_IOVEC=0.
+ * Field-existence checks select the layout and guard each layout-specific
+ * field so the unused branch is dead and its CO-RE relocations are pruned.
+ */
 static __always_inline int iter_user_region(struct msghdr *msg,
 					    struct recv_saved *out)
 {
-	__u8 iter_type = 0;
 	__u64 iov_offset = 0;
 
 	if (!msg)
 		return 0;
-	bpf_probe_read_kernel(&iter_type, 1,
-			      __builtin_preserve_access_index(&msg->msg_iter.iter_type));
-	bpf_probe_read_kernel(&iov_offset, 8,
-			      __builtin_preserve_access_index(&msg->msg_iter.iov_offset));
+	if (bpf_core_field_exists(msg->msg_iter.iter_type)) {
+		__u8 iter_type = 0;
 
-	if (iter_type == ITER_UBUF) {
-		const void *base = NULL;
-		__u64 len = 0;
+		bpf_probe_read_kernel(&iter_type, 1,
+				      __builtin_preserve_access_index(&msg->msg_iter.iter_type));
+		bpf_probe_read_kernel(&iov_offset, 8,
+				      __builtin_preserve_access_index(&msg->msg_iter.iov_offset));
+		if (iter_type == ITER_UBUF) {
+			const void *base = NULL;
+			__u64 len = 0;
 
-		bpf_probe_read_kernel(&base, 8,
-				      __builtin_preserve_access_index(&msg->msg_iter.__ubuf_iovec.iov_base));
-		bpf_probe_read_kernel(&len, 8,
-				      __builtin_preserve_access_index(&msg->msg_iter.__ubuf_iovec.iov_len));
-		if (!base)
-			return 0;
-		out->base = (__u64)base;
-		out->len = len;
-		out->skip = iov_offset;
-		return 1;
-	}
-
-	if (iter_type == ITER_IOVEC) {
-		const struct iovec *iov = NULL;
-		unsigned long nr_segs = 0;
-		__u64 skip = iov_offset;
-
-		bpf_probe_read_kernel(&iov, 8,
-				      __builtin_preserve_access_index(&msg->msg_iter.__iov));
-		bpf_probe_read_kernel(&nr_segs, 8,
-				      __builtin_preserve_access_index(&msg->msg_iter.nr_segs));
-		if (!iov || nr_segs == 0)
-			return 0;
-		for (int i = 0; i < 4; i++) {
-			const __u8 *ent;
-			void *ubase = NULL;
-			__u64 ulen = 0;
-
-			if ((unsigned long)i >= nr_segs)
-				break;
-			ent = (const __u8 *)iov + i * 16;
-			if (bpf_probe_read_user(&ubase, 8, ent) != 0)
-				break;
-			if (bpf_probe_read_user(&ulen, 8, ent + 8) != 0)
-				break;
-			if (!ubase)
-				break;
-			if (skip >= ulen) {
-				skip -= ulen;
-				continue;
-			}
-			out->base = (__u64)ubase;
-			out->len = ulen;
-			out->skip = skip;
+			if (!bpf_core_field_exists(msg->msg_iter.__ubuf_iovec.iov_base))
+				return 0;
+			bpf_probe_read_kernel(&base, 8,
+					      __builtin_preserve_access_index(&msg->msg_iter.__ubuf_iovec.iov_base));
+			bpf_probe_read_kernel(&len, 8,
+					      __builtin_preserve_access_index(&msg->msg_iter.__ubuf_iovec.iov_len));
+			if (!base)
+				return 0;
+			out->base = (__u64)base;
+			out->len = len;
+			out->skip = iov_offset;
 			return 1;
 		}
+		if (iter_type == ITER_IOVEC) {
+			if (!bpf_core_field_exists(msg->msg_iter.__iov))
+				return 0;
+			return iter_user_iov_new(msg, iov_offset, out);
+		}
+		return 0;
+	}
+	if (bpf_core_field_exists(msg->msg_iter.type)) {
+		__u8 type = 0;
+
+		bpf_probe_read_kernel(&type, 1,
+				      __builtin_preserve_access_index(&msg->msg_iter.type));
+		bpf_probe_read_kernel(&iov_offset, 8,
+				      __builtin_preserve_access_index(&msg->msg_iter.iov_offset));
+		if (type != ITER_IOVEC_LEGACY)
+			return 0;
+		if (!bpf_core_field_exists(msg->msg_iter.iov))
+			return 0;
+		return iter_user_iov_legacy(msg, iov_offset, out);
 	}
 	return 0;
 }
@@ -835,11 +912,13 @@ int on_sched_process_exit(struct sched_exit_ctx *ctx)
 {
 	__u32 tgid = current_tgid();
 
-	if (!ctx->group_dead)
-		return 0;
 	if (!tgid)
 		tgid = (__u32)ctx->pid;
-	if (!tgid || !in_scope(tgid))
+	/* Approximate the newer group_dead flag without a field dependency:
+	 * only the thread group leader's exit wakes userspace. */
+	if (!tgid || ctx->pid != (__s32)tgid)
+		return 0;
+	if (!in_scope(tgid))
 		return 0;
 	emit_wake(tgid);
 	return 0;

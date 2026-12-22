@@ -137,6 +137,97 @@ func TestBPFSourceIntegrationCapturesTCPFlow(t *testing.T) {
 	}
 }
 
+func TestBPFSourceIntegrationCapturesWritevPayload(t *testing.T) {
+	if os.Getenv("AICAPTURE_BPF_INTEGRATION") != "1" {
+		t.Skip("set AICAPTURE_BPF_INTEGRATION=1 with root and BTF to run")
+	}
+	src, err := NewBPFSource()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	pid := int64(os.Getpid())
+	if err := src.SetScope([]int64{pid}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	events := make(chan SocketEvent, 256)
+	done := make(chan error, 1)
+	go func() {
+		done <- src.Run(ctx, func(ev SocketEvent) {
+			select {
+			case events <- ev:
+			default:
+			}
+		})
+	}()
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 256)
+		_, _ = conn.Read(buf)
+	}()
+
+	// Allow the source goroutine to attach its BPF programs before generating traffic.
+	time.Sleep(150 * time.Millisecond)
+	conn, err := net.Dial("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// net.Buffers writes through writev with two iovecs, exercising ITER_IOVEC
+	// and the kernel-side iovec array read. The first segment carries the full
+	// host header so a successful payload copy proves that array was read.
+	bufs := net.Buffers{
+		[]byte("GET / HTTP/1.1\r\nHost: writev.test\r\n\r\n"),
+		[]byte("second-segment"),
+	}
+	if _, err := bufs.WriteTo(conn); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	_ = conn.Close()
+	<-serverDone
+
+	var gotSend, gotHost bool
+	deadline := time.After(2 * time.Second)
+	for !(gotSend && gotHost) {
+		select {
+		case ev := <-events:
+			if ev.PID != pid || ev.Protocol != "tcp" {
+				continue
+			}
+			if ev.RemoteAddr.Port() != uint16(port) {
+				continue
+			}
+			if ev.Kind == EventSend {
+				gotSend = true
+				if strings.Contains(string(ev.Payload), "Host: writev.test") {
+					gotHost = true
+				}
+			}
+		case <-deadline:
+			t.Fatalf("missing writev payload: send=%v host=%v", gotSend, gotHost)
+		}
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run returned error on cancellation: %v", err)
+	}
+}
+
 func TestParseProcAddr(t *testing.T) {
 	tests := []struct {
 		in   string
