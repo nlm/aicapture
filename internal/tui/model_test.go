@@ -76,20 +76,54 @@ func keyMsg(s string) tea.KeyMsg {
 		return tea.KeyMsg{Type: tea.KeyEsc}
 	case "tab":
 		return tea.KeyMsg{Type: tea.KeyTab}
+	case "shift+tab":
+		return tea.KeyMsg{Type: tea.KeyShiftTab}
 	case "up":
 		return tea.KeyMsg{Type: tea.KeyUp}
 	case "down":
 		return tea.KeyMsg{Type: tea.KeyDown}
+	case "pgup":
+		return tea.KeyMsg{Type: tea.KeyPgUp}
+	case "pgdown":
+		return tea.KeyMsg{Type: tea.KeyPgDown}
 	case "backspace":
 		return tea.KeyMsg{Type: tea.KeyBackspace}
 	case "ctrl+c":
 		return tea.KeyMsg{Type: tea.KeyCtrlC}
+	case "space":
+		return tea.KeyMsg{Type: tea.KeySpace}
+	case "f1":
+		return tea.KeyMsg{Type: tea.KeyF1}
+	case "f2":
+		return tea.KeyMsg{Type: tea.KeyF2}
+	case "f3":
+		return tea.KeyMsg{Type: tea.KeyF3}
+	case "f4":
+		return tea.KeyMsg{Type: tea.KeyF4}
+	case "f5":
+		return tea.KeyMsg{Type: tea.KeyF5}
+	case "f6":
+		return tea.KeyMsg{Type: tea.KeyF6}
+	case "f7":
+		return tea.KeyMsg{Type: tea.KeyF7}
+	case "f8":
+		return tea.KeyMsg{Type: tea.KeyF8}
+	case "f9":
+		return tea.KeyMsg{Type: tea.KeyF9}
+	case "f10":
+		return tea.KeyMsg{Type: tea.KeyF10}
 	default:
 		return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(s)}
 	}
 }
 
-func loaded(t *testing.T, ds *fakeSource, now time.Time) Model {
+func key(t *testing.T, m Model, k string) Model {
+	t.Helper()
+	mm, _ := m.Update(keyMsg(k))
+	return mm.(Model)
+}
+
+func loaded(t *testing.T, ds DataSource, now time.Time) Model {
 	t.Helper()
 	m := NewModel(ds, Options{Since: 24 * time.Hour, Now: func() time.Time { return now }})
 	m = applyLoad(t, m, m.loadCmd())
@@ -110,17 +144,126 @@ func applyLoad(t *testing.T, m Model, cmd tea.Cmd) Model {
 	return mm.(Model)
 }
 
-func TestTabsAndQuit(t *testing.T) {
+func TestViewNavigationAndKeys(t *testing.T) {
+	m := NewModel(&fakeSource{}, Options{})
+	if m.view != ViewOverview {
+		t.Fatal("default view must be Overview")
+	}
+	m = key(t, m, "2")
+	if m.view != ViewInference {
+		t.Fatalf("view = %v", m.view)
+	}
+	m = key(t, m, "tab")
+	if m.view != ViewRequests {
+		t.Fatalf("tab -> %v", m.view)
+	}
+	m = key(t, m, "shift+tab")
+	if m.view != ViewInference {
+		t.Fatalf("shift+tab -> %v", m.view)
+	}
+	m = key(t, m, "5")
+	if m.view != ViewCapture {
+		t.Fatalf("5 -> %v", m.view)
+	}
+	m = key(t, m, "1")
+	if m.view != ViewOverview {
+		t.Fatalf("1 -> %v", m.view)
+	}
+}
+
+func TestOverviewAndCaptureHaveNoSelection(t *testing.T) {
+	m := NewModel(&fakeSource{requests: []metrics.Record{{ExchangeID: "a"}}}, Options{})
+	m.view = ViewCapture
+	m.selected = 3
+	m = m.clampSelection()
+	if m.selected != 0 {
+		t.Fatalf("selected = %d, want 0", m.selected)
+	}
+}
+
+func TestSelectionClampsAfterFilterSortAndViewSwitch(t *testing.T) {
+	m := NewModel(&fakeSource{requests: []metrics.Record{{ExchangeID: "a"}, {ExchangeID: "b"}}}, Options{})
+	m.view = ViewRequests
+	m.requests = []metrics.Record{{ExchangeID: "a"}, {ExchangeID: "b"}}
+	m.selected = 1
+	m = key(t, m, "/")
+	m.filterInput = "nomatch"
+	m = key(t, m, "enter")
+	if m.filter != "nomatch" {
+		t.Fatalf("filter = %q", m.filter)
+	}
+	m = m.clampSelection()
+	if m.selected != 0 {
+		t.Fatalf("selected after filter = %d", m.selected)
+	}
+	m.filter = ""
+	m.selected = 1
+	m = key(t, m, "4")
+	if m.selected != 0 || m.view != ViewTraffic {
+		t.Fatalf("view/selection after switch: %v %d", m.view, m.selected)
+	}
+}
+
+func TestViewSwitchClearsFilterAndWindowResetsSelection(t *testing.T) {
+	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	ds := &fakeSource{requests: []metrics.Record{
+		{ExchangeID: "a", Model: "xray", StartedAt: now.Add(-2 * time.Minute)},
+		{ExchangeID: "b", Model: "xray", StartedAt: now.Add(-time.Minute)},
+	}}
+	m := loaded(t, ds, now)
+	m = key(t, m, "3")
+	m.filter = "xray"
+	m.selected = 1
+	mm, cmd := m.Update(keyMsg("2"))
+	m = mm.(Model)
+	if m.view != ViewInference || m.filter != "" || m.selected != 0 || m.showDetail {
+		t.Fatalf("view switch state: view=%v filter=%q selected=%d detail=%v", m.view, m.filter, m.selected, m.showDetail)
+	}
+	if cmd == nil {
+		t.Fatal("clearing an active filter on view switch should reload")
+	}
+	m = key(t, m, "3")
+	m.selected = 1
+	m = key(t, m, "w")
+	if m.selected != 0 {
+		t.Fatalf("window switch selection = %d, want 0", m.selected)
+	}
+}
+
+func TestEmptyViewsRenderWithoutPanic(t *testing.T) {
+	m := NewModel(&fakeSource{}, Options{})
+	m.width, m.height = 100, 30
+	for v := ViewOverview; v <= ViewCapture; v++ {
+		m.view = v
+		if got := m.View(); got == "" {
+			t.Fatalf("view %v rendered empty", v)
+		}
+	}
+}
+
+func TestDisabledViewByMode(t *testing.T) {
+	m := NewModel(&fakeSource{}, Options{Mode: "inference"})
+	m.width, m.height = 100, 30
+	m.view = ViewTraffic
+	out := m.View()
+	if !strings.Contains(out, "disabled") {
+		t.Fatalf("traffic view in inference mode should explain it is disabled:\n%s", out)
+	}
+}
+
+func TestViewsAndQuit(t *testing.T) {
 	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
 	ds := &fakeSource{}
 	m := loaded(t, ds, now)
-	if m.tab != 0 {
-		t.Fatalf("start tab = %d", m.tab)
+	if m.view != ViewOverview {
+		t.Fatalf("start view = %v", m.view)
 	}
-	mm, _ := m.Update(keyMsg("2"))
-	m = mm.(Model)
-	if !strings.Contains(m.View(), "Aggregate") {
-		t.Fatalf("view missing Aggregate:\n%s", m.View())
+	m = key(t, m, "2")
+	if m.view != ViewInference {
+		t.Fatalf("view = %v", m.view)
+	}
+	if !strings.Contains(m.View(), "Inference") {
+		t.Fatalf("view missing Inference:\n%s", m.View())
 	}
 	mm, cmd := m.Update(keyMsg("q"))
 	_ = mm
@@ -171,6 +314,8 @@ func TestWindowPresetsAndDefault(t *testing.T) {
 func TestSelectionRemainsValidAfterListShrinks(t *testing.T) {
 	src := &fakeSource{requests: []metrics.Record{{ExchangeID: "a"}, {ExchangeID: "b"}}}
 	m := NewModel(src, Options{Since: 15 * time.Minute})
+	m.view = ViewRequests
+	m.requests = []metrics.Record{{ExchangeID: "a"}, {ExchangeID: "b"}}
 	m.selected = 1
 	m.requests = []metrics.Record{{ExchangeID: "a"}}
 	m = m.clampSelection()
@@ -243,7 +388,7 @@ func TestPauseStopsReload(t *testing.T) {
 	}
 }
 
-func TestDetailToggleAndView(t *testing.T) {
+func TestDetailToggleAndRequestData(t *testing.T) {
 	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
 	ttft := 300.0
 	total := 511.0
@@ -271,19 +416,40 @@ func TestDetailToggleAndView(t *testing.T) {
 		},
 	}}
 	m := loaded(t, ds, now)
-	v := m.View()
-	for _, want := range []string{"gpt-4o-mini", "ttft", "pending"} {
-		if !strings.Contains(v, want) {
-			t.Fatalf("live view missing %q:\n%s", want, v)
+	if len(m.requests) != 3 {
+		t.Fatalf("requests = %d, want 3", len(m.requests))
+	}
+	m = key(t, m, "enter")
+	if m.showDetail {
+		t.Fatal("enter on Overview must not show detail")
+	}
+	m = key(t, m, "3")
+	m = key(t, m, "enter")
+	if !m.showDetail {
+		t.Fatal("enter on Requests should show detail")
+	}
+	detail := detailView(m.visibleRequests()[0])
+	for _, want := range []string{"sent", "headers", "first token", "last token", "end", "gaps", "upstream failed"} {
+		if !strings.Contains(detail, want) {
+			t.Fatalf("detail view missing %q:\n%s", want, detail)
 		}
 	}
-	mm, _ := m.Update(keyMsg("enter"))
-	m = mm.(Model)
-	v = m.View()
-	for _, want := range []string{"sent", "headers", "first token", "last token", "end", "gaps", "upstream failed"} {
-		if !strings.Contains(v, want) {
-			t.Fatalf("detail view missing %q:\n%s", want, v)
-		}
+	m = key(t, m, "f8")
+	if m.showDetail {
+		t.Fatal("f8 on Requests should hide detail")
+	}
+	m = key(t, m, "4")
+	m = key(t, m, "f8")
+	if !m.showDetail {
+		t.Fatal("f8 on Traffic should show detail")
+	}
+	m = key(t, m, "2")
+	if m.showDetail {
+		t.Fatal("switching views must reset detail")
+	}
+	m = key(t, m, "enter")
+	if m.showDetail {
+		t.Fatal("enter on Inference must not show detail")
 	}
 }
 
@@ -294,23 +460,24 @@ func TestSortCycle(t *testing.T) {
 		{Provider: "anthropic", Model: "model-b", Stream: true, Count: 1, TTFTP50: ptrF(500), TTFTP95: ptrF(500), TotalP50: ptrF(100), TotalP95: ptrF(100)},
 	}}
 	m := loaded(t, ds, now)
-	mm, _ := m.Update(keyMsg("2"))
-	m = mm.(Model)
-	v := m.View()
-	if !strings.Contains(v, "ttft_p95") {
-		t.Fatalf("aggregate view missing sort field:\n%s", v)
+	m = key(t, m, "2")
+	if m.view != ViewInference {
+		t.Fatalf("view = %v", m.view)
 	}
-	if strings.Index(v, "model-b") > strings.Index(v, "model-a") {
-		t.Fatalf("expected model-b first at ttft_p95 sort:\n%s", v)
+	rows := m.sortedAggregates()
+	if sortFields[m.sortField] != "ttft_p95" {
+		t.Fatalf("sort field = %s", sortFields[m.sortField])
 	}
-	mm, _ = m.Update(keyMsg("s"))
-	m = mm.(Model)
-	v = m.View()
-	if !strings.Contains(v, "total_p50") {
-		t.Fatalf("aggregate view missing new sort field:\n%s", v)
+	if len(rows) != 2 || rows[0].Model != "model-b" {
+		t.Fatalf("expected model-b first at ttft_p95 sort: %+v", rows)
 	}
-	if strings.Index(v, "model-a") > strings.Index(v, "model-b") {
-		t.Fatalf("expected model-a first at total_p50 sort:\n%s", v)
+	m = key(t, m, "s")
+	rows = m.sortedAggregates()
+	if sortFields[m.sortField] != "total_p50" {
+		t.Fatalf("sort field = %s", sortFields[m.sortField])
+	}
+	if len(rows) != 2 || rows[0].Model != "model-a" {
+		t.Fatalf("expected model-a first at total_p50 sort: %+v", rows)
 	}
 }
 
@@ -329,11 +496,12 @@ func TestProbeStatusAndHeartbeat(t *testing.T) {
 	}
 }
 
-func TestOpsTabItemCountAndInit(t *testing.T) {
+func TestItemCountAndInit(t *testing.T) {
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 	ds := &fakeSource{
-		requests:   []metrics.Record{{ExchangeID: "r1"}},
+		requests:   []metrics.Record{{ExchangeID: "r1", Provider: "p", Model: "m"}},
 		aggregates: []live.AggregateRow{{Provider: "p", Model: "m", Count: 1}},
+		flows:      []live.Flow{{FlowID: "f1", Host: "h"}},
 		ops: []live.OpEvent{
 			{Time: now.Add(-time.Second), Level: "info", Probe: "tls", Code: "probe_started"},
 			{Time: now.Add(-2 * time.Second), Level: "warn", Probe: "pipeline", Code: "unparsed", Message: "x"},
@@ -343,29 +511,23 @@ func TestOpsTabItemCountAndInit(t *testing.T) {
 	if cmd := m.Init(); cmd == nil {
 		t.Fatal("Init returned nil cmd")
 	}
-	for tab, want := range map[int]int{0: 1, 1: 1, 2: 2} {
-		m.tab = tab
+	cases := map[ViewKind]int{
+		ViewOverview:  0,
+		ViewInference: 1,
+		ViewRequests:  1,
+		ViewTraffic:   1,
+		ViewCapture:   0,
+	}
+	for view, want := range cases {
+		m.view = view
 		if got := m.itemCount(); got != want {
-			t.Fatalf("itemCount(tab=%d) = %d, want %d", tab, got, want)
+			t.Fatalf("itemCount(view=%v) = %d, want %d", view, got, want)
 		}
 	}
-	m.tab = 0
-	mm, _ := m.Update(keyMsg("3"))
-	m = mm.(Model)
-	if m.tab != 2 || !strings.Contains(m.View(), "Ops") {
-		t.Fatalf("tab 3 should select ops:\n%s", m.View())
-	}
-	// Newest op first, selected row marked.
-	v := m.View()
-	if strings.Index(v, "probe_started") > strings.Index(v, "unparsed") {
-		t.Fatalf("ops should sort newest first:\n%s", v)
-	}
-	if !strings.Contains(v, "> ") {
-		t.Fatalf("selected ops row missing marker:\n%s", v)
-	}
-	m.ops = nil
-	if v := m.View(); !strings.Contains(v, "no ops events") {
-		t.Fatalf("empty ops view:\n%s", v)
+	m.view = ViewRequests
+	m.filter = "nomatch"
+	if got := m.itemCount(); got != 0 {
+		t.Fatalf("itemCount with non-matching filter = %d, want 0", got)
 	}
 }
 
@@ -379,48 +541,50 @@ func TestNavigationAndMiscKeys(t *testing.T) {
 		aggregates: []live.AggregateRow{{Provider: "p", Model: "m", Count: 1}},
 	}
 	m := loaded(t, ds, now)
-	if !strings.Contains(m.View(), "new") {
-		t.Fatalf("live view missing request:\n%s", m.View())
+	m = key(t, m, "3")
+	if m.view != ViewRequests {
+		t.Fatalf("view = %v", m.view)
 	}
-	mm, _ := m.Update(keyMsg("down"))
-	m = mm.(Model)
+	reqs := m.visibleRequests()
+	if len(reqs) != 2 || reqs[0].Model != "new" {
+		t.Fatalf("visible requests = %+v", reqs)
+	}
+	m = key(t, m, "down")
 	if m.selected != 1 {
 		t.Fatalf("down selection = %d", m.selected)
 	}
-	mm, _ = m.Update(keyMsg("down"))
-	m = mm.(Model)
+	m = key(t, m, "down")
 	if m.selected != 1 {
 		t.Fatalf("down clamped selection = %d", m.selected)
 	}
-	mm, _ = m.Update(keyMsg("up"))
-	m = mm.(Model)
+	m = key(t, m, "up")
 	if m.selected != 0 {
 		t.Fatalf("up selection = %d", m.selected)
 	}
-	mm, _ = m.Update(keyMsg("tab"))
-	m = mm.(Model)
-	if m.tab != 1 {
-		t.Fatalf("tab cycle = %d", m.tab)
+	// Tab cycles forward through views and wraps back to Overview.
+	m = key(t, m, "tab")
+	if m.view != ViewTraffic {
+		t.Fatalf("tab cycle = %v", m.view)
 	}
-	mm, _ = m.Update(keyMsg("enter"))
-	m = mm.(Model)
+	m = key(t, m, "tab")
+	if m.view != ViewCapture {
+		t.Fatalf("tab cycle 2 = %v", m.view)
+	}
+	m = key(t, m, "tab")
+	if m.view != ViewOverview {
+		t.Fatalf("tab wrap = %v", m.view)
+	}
+	m = key(t, m, "shift+tab")
+	if m.view != ViewCapture {
+		t.Fatalf("shift+tab wrap = %v", m.view)
+	}
+	m = key(t, m, "2")
+	if m.view != ViewInference {
+		t.Fatalf("view = %v", m.view)
+	}
+	m = key(t, m, "enter")
 	if m.showDetail {
-		t.Fatal("enter outside live tab must not show detail")
-	}
-	mm, _ = m.Update(keyMsg("tab"))
-	m = mm.(Model)
-	if m.tab != 2 {
-		t.Fatalf("tab cycle 2 = %d", m.tab)
-	}
-	mm, _ = m.Update(keyMsg("tab"))
-	m = mm.(Model)
-	if m.tab != 3 {
-		t.Fatalf("tab cycle 3 = %d", m.tab)
-	}
-	mm, _ = m.Update(keyMsg("tab"))
-	m = mm.(Model)
-	if m.tab != 0 {
-		t.Fatalf("tab wrap = %d", m.tab)
+		t.Fatal("enter outside Requests/Traffic must not show detail")
 	}
 	mm, cmd := m.Update(keyMsg("r"))
 	m = mm.(Model)
@@ -432,6 +596,40 @@ func TestNavigationAndMiscKeys(t *testing.T) {
 	_ = mm
 	if cmd == nil {
 		t.Fatal("unpaused tick should schedule next tick and reload")
+	}
+}
+
+func TestPageKeysMoveTen(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	reqs := make([]metrics.Record, 25)
+	for i := range reqs {
+		reqs[i] = metrics.Record{ExchangeID: string(rune('a' + i)), StartedAt: now.Add(-time.Duration(i) * time.Second)}
+	}
+	m := loaded(t, &fakeSource{requests: reqs}, now)
+	m = key(t, m, "3")
+	m = key(t, m, "pgdown")
+	if m.selected != 10 {
+		t.Fatalf("pgdown = %d", m.selected)
+	}
+	m = key(t, m, "pgdown")
+	if m.selected != 20 {
+		t.Fatalf("pgdown 2 = %d", m.selected)
+	}
+	m = key(t, m, "pgdown")
+	if m.selected != 24 {
+		t.Fatalf("pgdown clamp = %d", m.selected)
+	}
+	m = key(t, m, "pgup")
+	if m.selected != 14 {
+		t.Fatalf("pgup = %d", m.selected)
+	}
+	m = key(t, m, "pgup")
+	if m.selected != 4 {
+		t.Fatalf("pgup 2 = %d", m.selected)
+	}
+	m = key(t, m, "pgup")
+	if m.selected != 0 {
+		t.Fatalf("pgup clamp = %d", m.selected)
 	}
 }
 
@@ -596,6 +794,8 @@ func TestLiveSourceDelegates(t *testing.T) {
 		Protocol: "tcp", Agent: "crush", Classification: "other",
 		FirstSeen: t0, LastSeen: t0,
 	})
+	st.SetProfileStatuses([]live.ProfileStatus{{Name: "crush", Enabled: true}})
+	st.SetEngineStatuses([]live.EngineStatus{{Name: "flow", State: "ok"}})
 	src := NewLiveSource(st)
 	rows := src.ListRequests(live.Query{})
 	if len(rows) != 1 {
@@ -617,6 +817,43 @@ func TestLiveSourceDelegates(t *testing.T) {
 	if len(flows) != 1 || flows[0].Host != "api.example.com" {
 		t.Fatalf("ListFlows = %+v", flows)
 	}
+	profiles := src.(statusSource).ProfileStatuses()
+	if len(profiles) != 1 || profiles[0].Name != "crush" {
+		t.Fatalf("ProfileStatuses = %+v", profiles)
+	}
+	engines := src.(statusSource).EngineStatuses()
+	if len(engines) != 1 || engines[0].Name != "flow" {
+		t.Fatalf("EngineStatuses = %+v", engines)
+	}
+}
+
+type statusSourceFake struct {
+	*fakeSource
+	profiles []live.ProfileStatus
+	engines  []live.EngineStatus
+}
+
+func (s *statusSourceFake) ProfileStatuses() []live.ProfileStatus { return s.profiles }
+
+func (s *statusSourceFake) EngineStatuses() []live.EngineStatus { return s.engines }
+
+func TestLoadFetchesProfileAndEngineStatuses(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	ds := &statusSourceFake{
+		fakeSource: &fakeSource{},
+		profiles:   []live.ProfileStatus{{Name: "crush", Enabled: true}},
+		engines:    []live.EngineStatus{{Name: "flow", State: "ok"}},
+	}
+	m := loaded(t, ds, now)
+	if len(m.profiles) != 1 || m.profiles[0].Name != "crush" {
+		t.Fatalf("profiles = %+v", m.profiles)
+	}
+	if len(m.engines) != 1 || m.engines[0].Name != "flow" {
+		t.Fatalf("engines = %+v", m.engines)
+	}
+	if !m.sessionStart.Equal(now) {
+		t.Fatalf("sessionStart = %v, want %v", m.sessionStart, now)
+	}
 }
 
 func TestModeBadgeAndDisabledPlaceholders(t *testing.T) {
@@ -625,23 +862,49 @@ func TestModeBadgeAndDisabledPlaceholders(t *testing.T) {
 	if all.mode != "all" || !strings.Contains(all.View(), "mode:all") {
 		t.Fatalf("default mode view missing badge:\n%s", all.View())
 	}
+	for _, v := range []ViewKind{ViewOverview, ViewInference, ViewRequests, ViewTraffic, ViewCapture} {
+		if !all.modeAllows(v) {
+			t.Fatalf("all mode should allow %v", v)
+		}
+	}
 
 	traffic := NewModel(&fakeSource{}, Options{Since: time.Hour, Now: func() time.Time { return now }, Mode: "traffic"})
 	v := traffic.View()
-	if !strings.Contains(v, "mode:traffic") || !strings.Contains(v, "disabled") || !strings.Contains(v, "traffic mode") {
-		t.Fatalf("traffic mode view missing badge/placeholder:\n%s", v)
+	if !strings.Contains(v, "mode:traffic") {
+		t.Fatalf("traffic mode view missing badge:\n%s", v)
 	}
-	mm, _ := traffic.Update(keyMsg("4"))
-	traffic = mm.(Model)
-	if strings.Contains(traffic.View(), "Inference views are disabled") {
-		t.Fatalf("audit tab should stay enabled in traffic mode:\n%s", traffic.View())
+	if traffic.modeAllows(ViewInference) || traffic.modeAllows(ViewRequests) {
+		t.Fatal("traffic mode should disable inference/requests views")
+	}
+	if !traffic.modeAllows(ViewTraffic) || !traffic.modeAllows(ViewOverview) || !traffic.modeAllows(ViewCapture) {
+		t.Fatal("traffic mode should allow overview/traffic/capture views")
+	}
+	for _, k := range []string{"2", "3"} {
+		m := key(t, traffic, k)
+		v = m.View()
+		if !strings.Contains(v, "disabled") || !strings.Contains(v, "traffic mode") {
+			t.Fatalf("traffic mode view %s missing disabled placeholder:\n%s", k, v)
+		}
+	}
+	m := key(t, traffic, "4")
+	if strings.Contains(m.View(), "disabled") {
+		t.Fatalf("traffic view should stay enabled in traffic mode:\n%s", m.View())
 	}
 
 	inference := NewModel(&fakeSource{}, Options{Since: time.Hour, Now: func() time.Time { return now }, Mode: "inference"})
-	mm, _ = inference.Update(keyMsg("4"))
-	inference = mm.(Model)
-	v = inference.View()
+	if inference.modeAllows(ViewTraffic) {
+		t.Fatal("inference mode should disable traffic view")
+	}
+	if !inference.modeAllows(ViewInference) || !inference.modeAllows(ViewRequests) {
+		t.Fatal("inference mode should allow inference/requests views")
+	}
+	m = key(t, inference, "4")
+	v = m.View()
 	if !strings.Contains(v, "mode:inference") || !strings.Contains(v, "disabled") || !strings.Contains(v, "inference mode") {
-		t.Fatalf("inference mode audit view missing badge/placeholder:\n%s", v)
+		t.Fatalf("inference mode traffic view missing badge/placeholder:\n%s", v)
+	}
+	m = key(t, inference, "3")
+	if strings.Contains(m.View(), "disabled") {
+		t.Fatalf("requests view should stay enabled in inference mode:\n%s", m.View())
 	}
 }

@@ -23,6 +23,11 @@ type flowSource interface {
 	ListFlows(live.Query) []live.Flow
 }
 
+type statusSource interface {
+	ProfileStatuses() []live.ProfileStatus
+	EngineStatuses() []live.EngineStatus
+}
+
 type Options struct {
 	Since time.Duration
 	Now   func() time.Time
@@ -37,13 +42,15 @@ type dataMsg struct {
 	ops        []live.OpEvent
 	probeOps   []live.OpEvent
 	flows      []live.Flow
+	profiles   []live.ProfileStatus
+	engines    []live.EngineStatus
 }
 
 type Model struct {
 	ds         DataSource
 	opts       Options
 	mode       string
-	tab        int
+	view       ViewKind
 	window     time.Duration
 	selected   int
 	showDetail bool
@@ -57,13 +64,16 @@ type Model struct {
 	paused      bool
 	sortField   int
 
-	requests   []metrics.Record
-	aggregates []live.AggregateRow
-	ops        []live.OpEvent
-	probeOps   []live.OpEvent
-	flows      []live.Flow
-	err        error
-	now        time.Time
+	requests     []metrics.Record
+	aggregates   []live.AggregateRow
+	flows        []live.Flow
+	ops          []live.OpEvent
+	probeOps     []live.OpEvent
+	profiles     []live.ProfileStatus
+	engines      []live.EngineStatus
+	sessionStart time.Time
+	err          error
+	now          time.Time
 }
 
 var windowPresets = []time.Duration{
@@ -83,12 +93,28 @@ func normalizeMode(mode string) string {
 	}
 }
 
+func (m Model) modeAllows(v ViewKind) bool {
+	mode := m.mode
+	if mode == "" {
+		mode = "all"
+	}
+	switch v {
+	case ViewInference, ViewRequests:
+		return mode == "all" || mode == "inference"
+	case ViewTraffic:
+		return mode == "all" || mode == "traffic"
+	default:
+		return true
+	}
+}
+
 func NewModel(ds DataSource, opts Options) Model {
 	m := Model{ds: ds, opts: opts, mode: normalizeMode(opts.Mode), window: opts.Since}
 	if m.window <= 0 {
 		m.window = 15 * time.Minute
 	}
 	m.now = m.currentNow()
+	m.sessionStart = m.now
 	return m
 }
 
@@ -130,7 +156,16 @@ func (m Model) loadCmd() tea.Cmd {
 		if src, ok := ds.(flowSource); ok {
 			flows = src.ListFlows(live.Query{Since: since, Filter: filter, Limit: 500})
 		}
-		return dataMsg{requests: reqs, aggregates: aggs, ops: ops, probeOps: probeOps, flows: flows}
+		var profiles []live.ProfileStatus
+		var engines []live.EngineStatus
+		if src, ok := ds.(statusSource); ok {
+			profiles = src.ProfileStatuses()
+			engines = src.EngineStatuses()
+		}
+		return dataMsg{
+			requests: reqs, aggregates: aggs, ops: ops, probeOps: probeOps,
+			flows: flows, profiles: profiles, engines: engines,
+		}
 	}
 }
 
@@ -142,17 +177,16 @@ func (m Model) clampSelection() Model {
 }
 
 func (m Model) itemCount() int {
-	switch m.tab {
-	case 0:
-		return len(m.requests)
-	case 1:
-		return len(m.aggregates)
-	case 2:
-		return len(m.ops)
-	case 3:
-		return len(m.filteredFlows())
+	switch m.view {
+	case ViewInference:
+		return len(m.sortedAggregates())
+	case ViewRequests:
+		return len(m.visibleRequests())
+	case ViewTraffic:
+		return len(m.visibleFlows())
+	default:
+		return 0
 	}
-	return 0
 }
 
 func nextWindow(cur time.Duration) time.Duration {
@@ -181,6 +215,18 @@ func windowLabel(d time.Duration) string {
 	return d.String()
 }
 
+func (m Model) switchView(v ViewKind) (tea.Model, tea.Cmd) {
+	hadFilter := m.filter != ""
+	m.view = v
+	m.selected = 0
+	m.showDetail = false
+	m.filter = ""
+	if hadFilter {
+		return m, m.loadCmd()
+	}
+	return m, nil
+}
+
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -202,6 +248,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.ops = msg.ops
 		m.probeOps = msg.probeOps
 		m.flows = msg.flows
+		m.profiles = msg.profiles
+		m.engines = msg.engines
 		m.err = nil
 		m = m.clampSelection()
 		return m, nil
@@ -226,25 +274,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, m.loadCmd()
 			}
 		case "1":
-			m.tab = 0
-			m.selected = 0
-			m.showDetail = false
+			return m.switchView(ViewOverview)
 		case "2":
-			m.tab = 1
-			m.selected = 0
-			m.showDetail = false
+			return m.switchView(ViewInference)
 		case "3":
-			m.tab = 2
-			m.selected = 0
-			m.showDetail = false
+			return m.switchView(ViewRequests)
 		case "4":
-			m.tab = 3
-			m.selected = 0
-			m.showDetail = false
+			return m.switchView(ViewTraffic)
+		case "5":
+			return m.switchView(ViewCapture)
 		case "tab", "f2":
-			m.tab = (m.tab + 1) % 4
-			m.selected = 0
-			m.showDetail = false
+			return m.switchView(nextView(m.view))
+		case "shift+tab":
+			return m.switchView(prevView(m.view))
 		case "up", "k":
 			if m.selected > 0 {
 				m.selected--
@@ -253,8 +295,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.selected+1 < m.itemCount() {
 				m.selected++
 			}
+		case "pgup":
+			m.selected -= 10
+			if m.selected < 0 {
+				m.selected = 0
+			}
+		case "pgdown":
+			m.selected += 10
+			if max := m.itemCount() - 1; m.selected > max {
+				m.selected = max
+			}
+			if m.selected < 0 {
+				m.selected = 0
+			}
 		case "enter", "f8":
-			if m.tab == 0 || m.tab == 3 {
+			if m.view == ViewRequests || m.view == ViewTraffic {
 				m.showDetail = !m.showDetail
 			}
 		case "/", "f4":
@@ -268,6 +323,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.loadCmd()
 		case "s", "f3":
 			m.sortField = (m.sortField + 1) % len(sortFields)
+			m = m.clampSelection()
 		case "p", "f7":
 			m.paused = !m.paused
 			if m.paused {

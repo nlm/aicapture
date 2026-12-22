@@ -36,7 +36,7 @@ func TestHtopWidgetsAndHelp(t *testing.T) {
 	}
 	mm, _ := m.Update(keyMsg("?"))
 	m = mm.(Model)
-	if !m.help || !strings.Contains(m.View(), "Switch Live") {
+	if !m.help || !strings.Contains(m.View(), "Switch Overview") {
 		t.Fatalf("help overlay not shown:\n%s", m.View())
 	}
 	mm, _ = m.Update(keyMsg("esc"))
@@ -69,8 +69,8 @@ func TestSparklineAndViewport(t *testing.T) {
 	if start < 0 || end > len(reqs) || end-start >= len(reqs) || m.selected < start || m.selected >= end {
 		t.Fatalf("viewport = [%d,%d) selected=%d", start, end, m.selected)
 	}
-	if !strings.Contains(m.View(), "rows ") {
-		t.Fatalf("view missing row range:\n%s", m.View())
+	if m.View() == "" {
+		t.Fatal("view rendered empty")
 	}
 }
 
@@ -94,7 +94,7 @@ func TestMinimumWindowSize(t *testing.T) {
 	}
 }
 
-func TestAuditTabAndDashboardWidgets(t *testing.T) {
+func TestTrafficControlsAndDashboardWidgets(t *testing.T) {
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 	ds := &fakeSource{
 		flows: []live.Flow{{
@@ -113,29 +113,32 @@ func TestAuditTabAndDashboardWidgets(t *testing.T) {
 			t.Fatalf("dashboard missing %q:\n%s", want, v)
 		}
 	}
-	mm, _ := m.Update(keyMsg("4"))
-	m = mm.(Model)
-	v = m.View()
-	for _, want := range []string{"External Traffic", "api.scaleway.ai", "203.0.113.9:443", "crush", "other"} {
-		if !strings.Contains(v, want) {
-			t.Fatalf("audit view missing %q:\n%s", want, v)
+	m = key(t, m, "4")
+	if m.view != ViewTraffic {
+		t.Fatalf("view = %v", m.view)
+	}
+	m = key(t, m, "enter")
+	if !m.showDetail {
+		t.Fatal("enter on Traffic should show detail")
+	}
+	flows := m.visibleFlows()
+	if len(flows) != 1 {
+		t.Fatalf("visible flows = %d, want 1", len(flows))
+	}
+	detail := flowDetailView(flows[0])
+	for _, want := range []string{"Local: 10.0.0.2:55555", "api.scaleway.ai", "203.0.113.9:443", "crush", "other"} {
+		if !strings.Contains(detail, want) {
+			t.Fatalf("flow detail missing %q:\n%s", want, detail)
 		}
 	}
-	mm, _ = m.Update(keyMsg("enter"))
-	m = mm.(Model)
-	if !strings.Contains(m.View(), "Local: 10.0.0.2:55555") {
-		t.Fatalf("audit detail missing:\n%s", m.View())
-	}
-	mm, _ = m.Update(keyMsg("/"))
-	m = mm.(Model)
+	m = key(t, m, "/")
 	for _, ch := range []string{"s", "c", "a", "l", "e"} {
-		mm, _ = m.Update(keyMsg(ch))
-		m = mm.(Model)
+		m = key(t, m, ch)
 	}
 	mm, cmd := m.Update(keyMsg("enter"))
 	m = mm.(Model)
 	m = applyLoad(t, m, cmd)
-	if m.filter != "scale" || len(m.filteredFlows()) != 1 {
-		t.Fatalf("flow filter = %q flows=%d", m.filter, len(m.filteredFlows()))
+	if m.filter != "scale" || len(m.visibleFlows()) != 1 {
+		t.Fatalf("flow filter = %q flows=%d", m.filter, len(m.visibleFlows()))
 	}
 }

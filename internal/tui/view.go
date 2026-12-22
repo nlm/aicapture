@@ -61,28 +61,20 @@ func (m Model) View() string {
 	}
 	if m.help {
 		b.WriteString(m.helpView())
+	} else if !m.modeAllows(m.view) {
+		b.WriteString(disabledView(fmt.Sprintf("%s view is disabled in %s mode", m.view, m.mode)))
 	} else {
-		switch m.tab {
-		case 0:
-			if m.mode == "traffic" {
-				b.WriteString(disabledView("Inference views are disabled in traffic mode"))
-			} else {
-				b.WriteString(m.viewLive())
-			}
-		case 1:
-			if m.mode == "traffic" {
-				b.WriteString(disabledView("Inference views are disabled in traffic mode"))
-			} else {
-				b.WriteString(m.viewAggregate())
-			}
-		case 2:
-			b.WriteString(m.viewOps())
-		case 3:
-			if m.mode == "inference" {
-				b.WriteString(disabledView("Traffic view is disabled in inference mode"))
-			} else {
-				b.WriteString(m.viewAudit())
-			}
+		switch m.view {
+		case ViewOverview:
+			b.WriteString(m.viewOverview())
+		case ViewInference:
+			b.WriteString(m.viewInference())
+		case ViewRequests:
+			b.WriteString(m.viewRequests())
+		case ViewTraffic:
+			b.WriteString(m.viewTraffic())
+		case ViewCapture:
+			b.WriteString(m.viewCapture())
 		}
 	}
 	if m.err != nil {
@@ -130,9 +122,9 @@ func (m Model) headerView() string {
 	var b strings.Builder
 	b.WriteString(brandStyle.Render("aicapture"))
 	b.WriteString("  ")
-	tabs := []string{"1 Live", "2 Aggregate", "3 Ops", "4 Audit"}
+	tabs := []string{"1 Overview", "2 Inference", "3 Requests", "4 Traffic", "5 Capture"}
 	for i, t := range tabs {
-		if i == m.tab {
+		if ViewKind(i) == m.view {
 			b.WriteString(tabActiveStyle.Render(t))
 		} else {
 			b.WriteString(tabInactiveStyle.Render(t))
@@ -145,7 +137,6 @@ func (m Model) headerView() string {
 }
 
 func (m Model) statusBar() string {
-	tabName := []string{"Live", "Aggregate", "Ops", "Audit"}[m.tab]
 	filter := m.filter
 	if filter == "" {
 		filter = "-"
@@ -154,7 +145,7 @@ func (m Model) statusBar() string {
 		"aicapture",
 		"watch: " + m.watchAge(),
 		"probes: " + m.probeStatuses(),
-		tabName,
+		m.view.String(),
 		"mode:" + m.mode,
 		"window " + windowLabel(m.window),
 		"filter " + filter,
@@ -439,7 +430,7 @@ func sparkline(vals []int) string {
 
 func (m Model) footerView() string {
 	hints := []struct{ key, label string }{
-		{"F1", "Help"}, {"F2", "Tabs"}, {"F3", "Sort"}, {"F4", "Filter"},
+		{"1-5", "Views"}, {"F1", "Help"}, {"F2", "Next view"}, {"F3", "Sort"}, {"F4", "Filter"},
 		{"F5", "Refresh"}, {"F6", "Window"}, {"F7", "Pause"}, {"F8", "Detail"},
 		{"F10", "Quit"},
 	}
@@ -453,13 +444,15 @@ func (m Model) footerView() string {
 func (m Model) helpView() string {
 	lines := []string{
 		"Keys",
-		"1/2/3/4, Tab/F2   Switch Live / Aggregate / Ops / Audit",
+		"1..5              Switch Overview / Inference / Requests / Traffic / Capture",
+		"Tab / Shift+Tab   Next / previous view (F2 next)",
 		"Up/Down j/k       Move selection",
+		"PgUp / PgDn       Move selection 10 rows",
 		"Enter / F8        Toggle request or flow detail",
-		"/ / F4            Filter by provider/model/process/host",
+		"/ / F4            Filter active view",
 		"c                 Clear filter",
 		"w / F6            Cycle time window",
-		"s / F3            Cycle aggregate sort",
+		"s / F3            Cycle sort",
 		"r / F5            Refresh now",
 		"p / F7            Pause/resume",
 		"? / F1            Toggle help",
@@ -527,6 +520,24 @@ func (m Model) sortedRequests() []metrics.Record {
 		return reqs[i].StartedAt.After(reqs[j].StartedAt)
 	})
 	return reqs
+}
+
+func (m Model) visibleRequests() []metrics.Record {
+	reqs := m.sortedRequests()
+	if m.filter == "" {
+		return reqs
+	}
+	needle := strings.ToLower(m.filter)
+	out := make([]metrics.Record, 0, len(reqs))
+	for _, r := range reqs {
+		parts := []string{
+			r.Agent, r.Provider, r.Host, r.Endpoint, r.Model, r.PName, r.Method, r.Error,
+		}
+		if strings.Contains(strings.ToLower(strings.Join(parts, " ")), needle) {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 func isSlow(r metrics.Record) bool {
@@ -665,6 +676,17 @@ func aggSortValue(r live.AggregateRow, field string) float64 {
 
 func (m Model) sortedAggregates() []live.AggregateRow {
 	rows := append([]live.AggregateRow(nil), m.aggregates...)
+	if m.filter != "" {
+		needle := strings.ToLower(m.filter)
+		out := rows[:0]
+		for _, row := range rows {
+			hay := strings.ToLower(strings.Join([]string{row.Agent, row.Provider, row.Model}, " "))
+			if strings.Contains(hay, needle) {
+				out = append(out, row)
+			}
+		}
+		rows = out
+	}
 	field := sortFields[m.sortField]
 	sort.SliceStable(rows, func(i, j int) bool {
 		a, b := rows[i], rows[j]
@@ -801,7 +823,7 @@ func compactBytes(v int64) string {
 	}
 }
 
-func (m Model) filteredFlows() []live.Flow {
+func (m Model) visibleFlows() []live.Flow {
 	flows := append([]live.Flow(nil), m.flows...)
 	if m.filter != "" {
 		needle := strings.ToLower(m.filter)
@@ -867,7 +889,7 @@ func flowDetailView(f live.Flow) string {
 }
 
 func (m Model) viewAudit() string {
-	flows := m.filteredFlows()
+	flows := m.visibleFlows()
 	var b strings.Builder
 	b.WriteString(headerStyle.Render("External Traffic") + "\n")
 	if len(flows) == 0 {

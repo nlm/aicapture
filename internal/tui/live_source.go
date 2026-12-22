@@ -34,3 +34,11 @@ func (s *liveSource) LatestProbeOps() []live.OpEvent {
 func (s *liveSource) ListFlows(q live.Query) []live.Flow {
 	return s.st.ListFlows(q)
 }
+
+func (s *liveSource) ProfileStatuses() []live.ProfileStatus {
+	return s.st.ProfileStatuses()
+}
+
+func (s *liveSource) EngineStatuses() []live.EngineStatus {
+	return s.st.EngineStatuses()
+}
