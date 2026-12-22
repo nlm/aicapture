@@ -60,7 +60,7 @@ func TestClientSendsBatchWithAuthAndRetriesIdempotently(t *testing.T) {
 		Host: srv.URL, PublicKey: "pk", SecretKey: "sk",
 		BatchSize: 1, FlushInterval: time.Hour, MaxRetries: 3,
 		RetryBackoff: time.Millisecond, QueueSize: 4,
-		OnError: func(err error) { onErr = append(onErr, err) },
+		OnLoss: func(_ int, err error) { onErr = append(onErr, err) },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -93,7 +93,7 @@ func TestClientSendsBatchWithAuthAndRetriesIdempotently(t *testing.T) {
 		t.Fatalf("payload = %s err=%v", bodies[0], err)
 	}
 	if len(onErr) != 0 {
-		t.Fatalf("unexpected OnError: %v", onErr)
+		t.Fatalf("unexpected OnLoss: %v", onErr)
 	}
 }
 
@@ -176,7 +176,7 @@ func TestClientReportsFailureAfterRetries(t *testing.T) {
 		Host: srv.URL, PublicKey: "pk", SecretKey: "sk",
 		BatchSize: 1, FlushInterval: time.Hour, MaxRetries: 2,
 		RetryBackoff: time.Millisecond, QueueSize: 4,
-		OnError: func(err error) { errCh <- err },
+		OnLoss: func(_ int, err error) { errCh <- err },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -190,10 +190,10 @@ func TestClientReportsFailureAfterRetries(t *testing.T) {
 	select {
 	case err := <-errCh:
 		if !strings.Contains(err.Error(), "langfuse export") {
-			t.Fatalf("OnError = %v", err)
+			t.Fatalf("OnLoss = %v", err)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("OnError not called")
+		t.Fatal("OnLoss not called")
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -219,7 +219,7 @@ func TestClientQueueFullNonBlocking(t *testing.T) {
 	c, err := New(Config{
 		Host: srv.URL, PublicKey: "pk", SecretKey: "sk",
 		BatchSize: 1, FlushInterval: time.Hour, QueueSize: 1,
-		OnError: func(err error) { errCh <- err },
+		OnLoss: func(_ int, err error) { errCh <- err },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -255,11 +255,11 @@ func TestClientQueueFullNonBlocking(t *testing.T) {
 	case err := <-errCh:
 		if !strings.Contains(err.Error(), "queue full") {
 			close(release)
-			t.Fatalf("OnError = %v, want queue full", err)
+			t.Fatalf("OnLoss = %v, want queue full", err)
 		}
 	case <-time.After(time.Second):
 		close(release)
-		t.Fatal("OnError not called for full queue")
+		t.Fatal("OnLoss not called for full queue")
 	}
 	close(release)
 	if err := c.Close(context.Background()); err != nil {

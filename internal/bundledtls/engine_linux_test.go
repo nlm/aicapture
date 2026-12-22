@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -41,6 +42,9 @@ func TestProbesLoadAndAttach(t *testing.T) {
 		detach, err := att.attach(path, targets)
 		if err != nil {
 			t.Fatalf("%s: %v", path, err)
+		}
+		if again, err := Locate(path); err != nil || !slices.Equal(again, targets) {
+			t.Errorf("%s: with probes in place: %v, %v", path, again, err)
 		}
 		detach()
 	}

@@ -18,22 +18,20 @@ import (
 	"aicapture/internal/connreset"
 	"aicapture/internal/ecapture"
 	"aicapture/internal/flowspy"
-	"aicapture/internal/jsonsink"
 	"aicapture/internal/langfuse"
 	"aicapture/internal/live"
 	"aicapture/internal/metrics"
 	"aicapture/internal/pipeline"
 	"aicapture/internal/probes"
 	"aicapture/internal/profiles"
-	"aicapture/internal/trafficsink"
 )
 
 const (
 	captureShutdownTimeout = 5 * time.Second
-	jsonQueueSize          = 256
 
 	captureModeInference = "inference"
 	captureModeTraffic   = "traffic"
+	captureModeAll       = "all"
 )
 
 // flowSourceFactory constructs the flow collector source. Tests replace it
@@ -57,27 +55,9 @@ type captureHooks struct {
 	OnStatus    func([]probes.Status)
 }
 
-type jsonSink struct {
-	w    *jsonsink.Writer
-	warn io.Writer
-}
-
-func newJSONSink(out, warn io.Writer) captureSink {
-	return &jsonSink{w: jsonsink.NewWriter(out, jsonQueueSize), warn: warn}
-}
-
-func (s *jsonSink) Emit(r metrics.Record) {
-	if !s.w.Enqueue(r) && s.w.Err() == nil && s.warn != nil {
-		fmt.Fprintf(s.warn, "warning: json sink queue full; dropped request %s\n", r.ExchangeID)
-	}
-}
-
-func (s *jsonSink) Done() <-chan struct{} { return s.w.Done() }
-
-func (s *jsonSink) Close(ctx context.Context) error { return s.w.Close(ctx) }
-
 type langfuseSink struct {
 	client *langfuse.Client
+	losses *lossReporter
 }
 
 func newLangfuseSink(settings config.LangfuseSettings, stderr io.Writer) (captureSink, error) {
@@ -85,20 +65,17 @@ func newLangfuseSink(settings config.LangfuseSettings, stderr io.Writer) (captur
 }
 
 func newLangfuseSinkWithConfig(settings config.LangfuseSettings, stderr io.Writer, cfg langfuse.Config) (captureSink, error) {
-	onError := func(err error) {
-		if stderr != nil {
-			fmt.Fprintf(stderr, "langfuse export error: %v\n", err)
-		}
-	}
+	losses := newLossReporter(stderr, "langfuse export", func(int, string) {})
 	cfg.Host = settings.Host
 	cfg.PublicKey = settings.PublicKey
 	cfg.SecretKey = settings.SecretKey
-	cfg.OnError = onError
+	cfg.OnLoss = func(n int, err error) { losses.add(n, "lost: "+err.Error()) }
+	cfg.OnDelay = func(err error) { fmt.Fprintf(stderr, "langfuse export delayed: %s\n", printable(err.Error())) }
 	client, err := langfuse.New(cfg)
 	if err != nil {
 		return nil, err
 	}
-	return &langfuseSink{client: client}, nil
+	return &langfuseSink{client: client, losses: losses}, nil
 }
 
 func (s *langfuseSink) Emit(r metrics.Record) {
@@ -107,7 +84,10 @@ func (s *langfuseSink) Emit(r metrics.Record) {
 
 func (s *langfuseSink) Done() <-chan struct{} { return nil }
 
-func (s *langfuseSink) Close(ctx context.Context) error { return s.client.Close(ctx) }
+func (s *langfuseSink) Close(ctx context.Context) error {
+	defer s.losses.close()
+	return s.client.Close(ctx)
+}
 
 type discardSink struct{}
 
@@ -122,24 +102,13 @@ type trafficSink interface {
 	Close(context.Context) error
 }
 
-type trafficWriterSink struct {
-	w    *trafficsink.Writer
-	warn io.Writer
+func newJSONSink(out, warn io.Writer) captureSink {
+	return newExporter(out, warn, false).requests()
 }
 
 func newTrafficSink(out, warn io.Writer) trafficSink {
-	return &trafficWriterSink{w: trafficsink.NewWriter(out, jsonQueueSize), warn: warn}
+	return newExporter(out, warn, false).traffic()
 }
-
-func (s *trafficWriterSink) Emit(f live.Flow) {
-	if !s.w.Enqueue(f) && s.w.Err() == nil && s.warn != nil {
-		fmt.Fprintf(s.warn, "warning: traffic sink queue full; dropped flow %s\n", f.FlowID)
-	}
-}
-
-func (s *trafficWriterSink) Done() <-chan struct{} { return s.w.Done() }
-
-func (s *trafficWriterSink) Close(ctx context.Context) error { return s.w.Close(ctx) }
 
 type discardTrafficSink struct{}
 
@@ -153,7 +122,7 @@ func runCaptureCmd(args []string, stdout, stderr io.Writer) int {
 	configPath := fs.String("config", "", "config file path")
 	var profileFlag multiFlag
 	fs.Var(&profileFlag, "profile", "profile to enable (repeatable or comma-separated)")
-	modeFlag := fs.String("mode", captureModeInference, "capture mode: inference or traffic")
+	modeFlag := fs.String("mode", captureModeInference, "capture mode: inference, traffic, or all (both in one stream)")
 	sinkFlag := fs.String("sink", "", "capture sink: json or langfuse")
 	langfuseHost := fs.String("langfuse-host", "", "Langfuse host override (langfuse sink)")
 	_ = fs.Bool("foreground", true, "run in foreground")
@@ -164,8 +133,8 @@ func runCaptureCmd(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	mode := *modeFlag
-	if mode != captureModeInference && mode != captureModeTraffic {
-		fmt.Fprintf(stderr, "aicapture capture: invalid mode %q: must be inference or traffic\n", mode)
+	if mode != captureModeInference && mode != captureModeTraffic && mode != captureModeAll {
+		fmt.Fprintf(stderr, "aicapture capture: invalid mode %q: must be inference, traffic, or all\n", mode)
 		return 1
 	}
 	cfg, err := resolveConfig(*configPath)
@@ -189,8 +158,8 @@ func runCaptureCmd(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "aicapture capture: %v\n", err)
 		return 1
 	}
-	if mode == captureModeTraffic && cfg.Sink == config.SinkLangfuse {
-		fmt.Fprintln(stderr, "aicapture capture: sink langfuse is inference-only; traffic mode requires --sink json")
+	if mode != captureModeInference && cfg.Sink == config.SinkLangfuse {
+		fmt.Fprintf(stderr, "aicapture capture: sink langfuse is inference-only; %s mode requires --sink json\n", mode)
 		return 1
 	}
 	var lfSettings config.LangfuseSettings
@@ -214,12 +183,23 @@ func runCaptureCmd(args []string, stdout, stderr io.Writer) int {
 	if mode == captureModeTraffic {
 		sink := newTrafficSink(stdout, stderr)
 		signal.Ignore(syscall.SIGPIPE)
-		var opsStderr io.Writer = io.Discard
-		if cfg.Verbose {
-			opsStderr = stderr
-		}
-		runErr := runTraffic(ctx, set, matcher, sink, nil, opsStderr)
+		runErr := runTraffic(ctx, set, matcher, sink, nil, opsWriter(cfg, stderr))
 		closeCode := closeCaptureSink(sink, stderr)
+		if runErr != nil {
+			fmt.Fprintf(stderr, "aicapture capture: %v\n", runErr)
+			fmt.Fprintln(stderr, "run 'aicapture doctor' to diagnose capability and probe failures")
+			return 1
+		}
+		return closeCode
+	}
+
+	if mode == captureModeAll {
+		signal.Ignore(syscall.SIGPIPE)
+		e := newExporter(stdout, stderr, true)
+		runErr := runAll(ctx, set, matcher, e, flowSourceFactory, opsWriter(cfg, stderr), func(ctx context.Context, hooks captureHooks) error {
+			return runCapture(ctx, cfg, set, matcher, e.requests(), hooks, stderr)
+		})
+		closeCode := closeCaptureSink(e.requests(), stderr)
 		if runErr != nil {
 			fmt.Fprintf(stderr, "aicapture capture: %v\n", runErr)
 			fmt.Fprintln(stderr, "run 'aicapture doctor' to diagnose capability and probe failures")
@@ -252,6 +232,55 @@ func runCaptureCmd(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return closeCode
+}
+
+func opsWriter(cfg config.Config, stderr io.Writer) io.Writer {
+	if cfg.Verbose {
+		return stderr
+	}
+	return io.Discard
+}
+
+// runAll captures requests and traffic together, so that connections can be
+// marked as readable. If one of them fails, both end.
+func runAll(ctx context.Context, set *profiles.Set, matcher *profiles.Matcher, e *exporter, openFlows func() (flowspy.Source, error), stderr io.Writer, capture func(context.Context, captureHooks) error) error {
+	coverage := newCoverageTracker(set, e.emitEvent)
+	collector := newTrafficCollector(set, matcher, flowTee{e.traffic(), coverage})
+	src, err := openFlows()
+	if err != nil {
+		return err
+	}
+	emitFlowOp(nil, stderr, "info", "collector_started", "flow collector started")
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var flowErr error
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		if flowErr = runFlowSource(ctx, src, collector, matcher, nil, stderr); flowErr != nil {
+			cancel()
+		}
+	})
+	captureErr := capture(ctx, captureHooks{
+		OnOps: coverage.op,
+		OnInference: func(pid int64, remote netip.AddrPort, agent string) {
+			collector.MarkInference(pid, remote, agent)
+			coverage.inference(agent)
+		},
+	})
+	cancel()
+	wg.Wait()
+	return errors.Join(captureErr, flowErr)
+}
+
+// flowTee shows the exported connections to the coverage tracker.
+type flowTee struct {
+	trafficSink
+	coverage *coverageTracker
+}
+
+func (t flowTee) Emit(f live.Flow) {
+	t.trafficSink.Emit(f)
+	t.coverage.flow(f)
 }
 
 type sinkCloser interface {
@@ -305,7 +334,11 @@ func newTrafficCollector(set *profiles.Set, matcher *profiles.Matcher, sink traf
 			}
 			return set.EffectiveProviders(agent), set.EffectiveEndpoints(agent)
 		},
-		CgroupFor: cgroupFor,
+		CgroupFor:    cgroupFor,
+		ChildProcess: matcher.ChildProcess,
+	}
+	if set != nil {
+		cfg.Destination = set.DestinationLabel
 	}
 	return flowspy.NewCollector(cfg, func(f live.Flow) {
 		if sink != nil {

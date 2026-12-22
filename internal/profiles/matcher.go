@@ -122,6 +122,34 @@ func (m *Matcher) Attribute(pid int64, pname string) string {
 	return best.name
 }
 
+// ChildProcess returns the name of a process that belongs to a profile only
+// because the agent started it, and "" for the agent itself.
+func (m *Matcher) ChildProcess(pid int64, comm, profile string) string {
+	info := ProcInfo{PID: pid, Comm: comm}
+	if m == nil {
+		return ""
+	}
+	if m.lookup != nil {
+		if found, ok := m.lookup.Lookup(pid); ok {
+			info = found // comm can be the name of a thread
+		}
+	}
+	for _, rule := range m.rules {
+		if rule.name != profile {
+			continue
+		}
+		if len(rule.profile.Executables) == 0 {
+			return "" // only a cgroup, so nothing tells the agent apart
+		}
+		for _, pattern := range rule.profile.Executables {
+			if _, ok := matchExecutable(pattern, info); ok {
+				return ""
+			}
+		}
+	}
+	return info.Comm
+}
+
 func (m *Matcher) processChain(pid int64, pname string) []ProcInfo {
 	synthetic := ProcInfo{PID: pid, Comm: pname}
 	if m.lookup == nil {

@@ -164,3 +164,27 @@ func (l listLookup) Lookup(pid int64) (ProcInfo, bool) {
 	}
 	return ProcInfo{}, false
 }
+
+func TestChildProcess(t *testing.T) {
+	m := NewMatcher(testSet(t, map[string]config.Profile{
+		"claude": {Executables: []string{"claude"}},
+		"boxed":  {Cgroup: "/agents"},
+	}), fakeProc{
+		10: {PID: 10, Comm: "claude", Exe: "/opt/versions/2.1"},
+		11: {PID: 11, PPID: 10, Comm: "git", Exe: "/usr/bin/git"},
+		12: {PID: 12, Comm: "node", Exe: "/usr/bin/node", Cgroup: "/agents/x"},
+	})
+	for _, tc := range []struct {
+		pid                 int64
+		comm, profile, want string
+	}{
+		{10, "HTTP Client", "claude", ""}, // the name of one of its threads
+		{11, "git", "claude", "git"},
+		{12, "node", "boxed", ""},
+		{99, "curl", "claude", "curl"}, // already gone
+	} {
+		if got := m.ChildProcess(tc.pid, tc.comm, tc.profile); got != tc.want {
+			t.Errorf("%d = %q, want %q", tc.pid, got, tc.want)
+		}
+	}
+}

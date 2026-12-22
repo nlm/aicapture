@@ -487,3 +487,71 @@ func TestCollectorRunWakeTriggersImmediateScopeRefresh(t *testing.T) {
 		t.Fatal("Run did not return after cancel")
 	}
 }
+
+func TestCollectorLabelsDestinationsAndChildren(t *testing.T) {
+	var last live.Flow
+	c := NewCollector(CollectorConfig{
+		Attribute: func(int64, string) string { return "claude" },
+		ProvidersFor: func(string) (map[string]string, []string) {
+			return map[string]string{"api.anthropic.com": "anthropic"}, nil
+		},
+		ChildProcess: func(pid int64, comm, agent string) string {
+			if pid == 2 && agent == "claude" {
+				return comm
+			}
+			return ""
+		},
+	}, func(f live.Flow) { last = f })
+	request := func(pid int64, port uint16, host string) SocketEvent {
+		return SocketEvent{Kind: EventSend, PID: pid, Comm: "git", Protocol: "tcp",
+			LocalAddr: netip.MustParseAddrPort("10.0.0.2:5000"), RemoteAddr: netip.AddrPortFrom(netip.MustParseAddr("203.0.113.9"), port),
+			Payload: []byte("GET / HTTP/1.1\r\nHost: " + host + "\r\n\r\n")}
+	}
+	for i, tc := range []struct {
+		pid               int64
+		host, child, want string
+	}{{2, "github.com", "git", "code_hosting"}, {1, "api.anthropic.com", "", "inference"}, {1, "example.com", "", "other"}} {
+		c.HandleEvent(request(tc.pid, uint16(1000+i), tc.host))
+		if last.ChildProcess != tc.child || last.Destination != tc.want {
+			t.Errorf("%s: child %q destination %q", tc.host, last.ChildProcess, last.Destination)
+		}
+	}
+	c.MarkInference(1, netip.MustParseAddrPort("203.0.113.9:1002"), "claude")
+	if last.Destination != "inference" || !last.InferenceDecoded {
+		t.Errorf("after decoding: %+v", last)
+	}
+}
+
+type fakeExecSource struct {
+	*fakeSource
+	execs chan int64
+	added chan int64
+}
+
+func (f *fakeExecSource) Execs() <-chan int64 { return f.execs }
+func (f *fakeExecSource) AddScope(pid int64) error {
+	f.added <- pid
+	return nil
+}
+
+func TestCollectorAddsNewAgentsAtOnce(t *testing.T) {
+	c := NewCollector(CollectorConfig{Attribute: func(pid int64, _ string) string {
+		if pid == 7 {
+			return "codex"
+		}
+		return ""
+	}}, nil)
+	src := &fakeExecSource{fakeSource: &fakeSource{block: true}, execs: make(chan int64), added: make(chan int64, 2)}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error)
+	go func() { done <- c.Run(ctx, src, nil) }()
+	src.execs <- 6
+	src.execs <- 7
+	if pid := <-src.added; pid != 7 {
+		t.Fatalf("added %d", pid)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

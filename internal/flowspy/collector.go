@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"aicapture/internal/destinations"
 	"aicapture/internal/live"
 )
 
@@ -24,6 +25,11 @@ type CollectorConfig struct {
 	Attribute    func(pid int64, comm string) string
 	ProvidersFor func(agent string) (map[string]string, []string)
 	CgroupFor    func(pid int64) string
+	// ChildProcess names a process that the agent started, and returns "" for
+	// the agent itself.
+	ChildProcess func(pid int64, comm, agent string) string
+	// Destination labels a host that isn't known for inference.
+	Destination  func(host string) string
 	Now          func() time.Time
 	IdleTimeout  time.Duration
 	EmitInterval time.Duration
@@ -84,6 +90,12 @@ func NewCollector(cfg CollectorConfig, onFlow func(live.Flow)) *Collector {
 	}
 	if cfg.Attribute == nil {
 		cfg.Attribute = func(int64, string) string { return "" }
+	}
+	if cfg.ChildProcess == nil {
+		cfg.ChildProcess = func(int64, string, string) string { return "" }
+	}
+	if cfg.Destination == nil {
+		cfg.Destination = destinations.New(nil).Label
 	}
 	if cfg.IdleTimeout <= 0 {
 		cfg.IdleTimeout = defaultIdleTimeout
@@ -209,6 +221,8 @@ func (c *Collector) handleEventLocked(ev SocketEvent, out *[]live.Flow) {
 				FirstSeen:      first,
 				LastSeen:       first,
 				Classification: live.ClassOther,
+				ChildProcess:   c.cfg.ChildProcess(ev.PID, ev.Comm, agent),
+				Destination:    destinations.Other,
 			}}
 		}
 	}
@@ -375,10 +389,14 @@ func (c *Collector) extractPayloadHostLocked(fs *flowState, payload []byte) bool
 
 func (c *Collector) refreshClassificationLocked(fs *flowState) bool {
 	cls := c.classifyLocked(fs.flow.Agent, fs.flow.Host, fs.flow.InferenceDecoded)
-	if cls == fs.flow.Classification {
+	label := destinations.Inference
+	if cls != live.ClassInference {
+		label = c.cfg.Destination(fs.flow.Host)
+	}
+	if cls == fs.flow.Classification && label == fs.flow.Destination {
 		return false
 	}
-	fs.flow.Classification = cls
+	fs.flow.Classification, fs.flow.Destination = cls, label
 	return true
 }
 
@@ -454,12 +472,11 @@ func (c *Collector) MarkInference(pid int64, remote netip.AddrPort, agent string
 			continue
 		}
 		changed := false
-		if fs.flow.Classification != live.ClassInference {
-			fs.flow.Classification = live.ClassInference
-			changed = true
-		}
 		if !fs.flow.InferenceDecoded {
 			fs.flow.InferenceDecoded = true
+			changed = true
+		}
+		if c.refreshClassificationLocked(fs) {
 			changed = true
 		}
 		if fs.flow.Agent == "" && agent != "" {
@@ -543,6 +560,11 @@ func (c *Collector) Run(ctx context.Context, src Source, scope func() []int64) e
 	if wn, ok := src.(WakeNotifier); ok {
 		wake = wn.Wake()
 	}
+	var execs <-chan int64
+	en, ok := src.(ExecNotifier)
+	if ok {
+		execs = en.Execs()
+	}
 
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -552,6 +574,13 @@ func (c *Collector) Run(ctx context.Context, src Source, scope func() []int64) e
 			return nil
 		case <-wake:
 			if err := applyScope(); err != nil {
+				return err
+			}
+		case pid := <-execs:
+			if c.cfg.Attribute(pid, "") == "" {
+				continue
+			}
+			if err := en.AddScope(pid); err != nil {
 				return err
 			}
 		case ev, ok := <-events:

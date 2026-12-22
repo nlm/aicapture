@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"aicapture/internal/config"
+	"aicapture/internal/destinations"
 )
 
 // Resolved is an enabled profile with its name.
@@ -26,7 +27,11 @@ type Set struct {
 	gotls            []string
 	endpointPatterns []string
 	providers        map[string]string
+	destinations     *destinations.Labeler
 }
+
+// DestinationLabel tells what kind of service a host is.
+func (s *Set) DestinationLabel(host string) string { return s.destinations.Label(host) }
 
 func cloneStrings(in []string) []string {
 	if len(in) == 0 {
@@ -84,6 +89,7 @@ func Resolve(cfg config.Config, selected []string, lookup func(string) (string, 
 	sort.Strings(allNames)
 
 	s := &Set{
+		destinations:     destinations.New(cfg.Destinations),
 		resolved:         make(map[string]Resolved),
 		endpointPatterns: cloneStrings(cfg.EndpointPatterns),
 		providers:        cloneMap(cfg.Providers),

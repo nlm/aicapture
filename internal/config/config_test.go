@@ -308,3 +308,13 @@ func TestCapturePayloadsConfig(t *testing.T) {
 		t.Fatal("empty config enabled capture payloads")
 	}
 }
+
+func TestDestinationsNeedHostAndLabel(t *testing.T) {
+	for label, ok := range map[string]bool{"code_hosting": true, " ": false} {
+		c := Defaults()
+		c.Destinations = map[string]string{"git.example.com": label}
+		if err := c.Validate(); (err == nil) != ok {
+			t.Errorf("%q: %v", label, err)
+		}
+	}
+}

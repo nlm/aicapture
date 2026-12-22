@@ -3,6 +3,7 @@ package bundledtls
 import (
 	"fmt"
 	"net/netip"
+	"strconv"
 	"time"
 
 	"aicapture/internal/ecapture"
@@ -84,6 +85,7 @@ type assembler struct {
 	pname    func(pid uint32) string
 	emit     func(ecapture.Record)
 	onJoin   func(*connection) // called for connections that began too early to be read
+	run      string            // tells the connections of different runs apart
 	seq      int
 	conns    map[connKey]*connection
 	sessions map[sessionKey]*session
@@ -94,6 +96,7 @@ type assembler struct {
 func newAssembler(pname func(uint32) string, emit func(ecapture.Record)) *assembler {
 	return &assembler{
 		pname:    pname,
+		run:      strconv.FormatInt(time.Now().UnixMilli(), 36),
 		emit:     emit,
 		onJoin:   func(*connection) {},
 		conns:    map[connKey]*connection{},
@@ -224,7 +227,7 @@ func (a *assembler) connectionFor(ev event, s *session) *connection {
 	c := a.conns[key]
 	if c == nil {
 		a.seq++
-		c = &connection{id: fmt.Sprintf("%s-%d-%d", ProbeName, ev.pid, a.seq), key: key, pname: a.pname(ev.pid)}
+		c = &connection{id: fmt.Sprintf("%s-%s-%d-%d", ProbeName, a.run, ev.pid, a.seq), key: key, pname: a.pname(ev.pid)}
 		a.conns[key] = c
 	}
 	return c

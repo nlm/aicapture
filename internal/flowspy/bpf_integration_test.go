@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -257,5 +258,55 @@ func TestParseSocketInode(t *testing.T) {
 	}
 	if _, ok := parseSocketInode("pipe:[12345]"); ok {
 		t.Fatal("parseSocketInode accepted a pipe inode")
+	}
+}
+
+// A child that connects right away used to be missed, or at least the first
+// bytes with the host name.
+func TestBPFSourceIntegrationSeesChildrenAtOnce(t *testing.T) {
+	if os.Getenv("AICAPTURE_BPF_INTEGRATION") != "1" {
+		t.Skip("set AICAPTURE_BPF_INTEGRATION=1 with root and BTF to run")
+	}
+	src, err := NewBPFSource()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	if err := src.SetScope([]int64{int64(os.Getpid())}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	seen := make(chan int64, 16)
+	go src.Run(ctx, func(ev SocketEvent) {
+		if ev.Kind == EventSend && string(ev.Payload) == "hello\n" {
+			seen <- ev.PID
+		}
+	})
+	go func() {
+		for ctx.Err() == nil {
+			select {
+			case <-src.(ExecNotifier).Execs():
+			case <-ctx.Done():
+			}
+		}
+	}()
+	time.Sleep(150 * time.Millisecond)
+	cmd := exec.CommandContext(ctx, "bash", "-c", fmt.Sprintf("echo hello > /dev/tcp/127.0.0.1/%d", ln.Addr().(*net.TCPAddr).Port))
+	if err := cmd.Run(); err != nil {
+		t.Skipf("needs bash: %v", err)
+	}
+	select {
+	case pid := <-seen:
+		if pid != int64(cmd.Process.Pid) {
+			t.Fatalf("pid %d, want %d", pid, cmd.Process.Pid)
+		}
+	case <-ctx.Done():
+		t.Fatal("not seen")
 	}
 }

@@ -79,7 +79,9 @@ func (e *Engine) report(p Program, err error) {
 		ev.Level, ev.Code, ev.Message = "warn", "probe_skipped", p.Path+": "+st.LastError
 	}
 	e.mu.Lock()
-	if err == nil || !e.statuses[st.Name].Running { // another version may be readable
+	if err != nil && e.statuses[st.Name].Running {
+		ev.Code = "version_skipped" // another version of it is readable
+	} else {
 		e.statuses[st.Name] = st
 	}
 	e.mu.Unlock()

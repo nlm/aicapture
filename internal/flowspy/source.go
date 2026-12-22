@@ -44,3 +44,11 @@ type Source interface {
 type WakeNotifier interface {
 	Wake() <-chan struct{}
 }
+
+// ExecNotifier is optionally implemented by Sources that report every program
+// start outside the scope, so that agents are seen from their first
+// connection on.
+type ExecNotifier interface {
+	Execs() <-chan int64
+	AddScope(pid int64) error
+}

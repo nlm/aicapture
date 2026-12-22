@@ -1,19 +1,14 @@
 package jsonsink
 
 import (
-	"context"
 	"encoding/json"
-	"io"
-	"sync"
 	"time"
 
+	"aicapture/internal/jsonl"
 	"aicapture/internal/metrics"
 )
 
-const (
-	Schema           = "aicapture.request.v1"
-	defaultQueueSize = 256
-)
+const Schema = "aicapture.request.v1"
 
 type recordJSON struct {
 	Schema                string   `json:"schema"`
@@ -115,97 +110,7 @@ func Encode(r metrics.Record) ([]byte, error) {
 	})
 }
 
-type Writer struct {
-	out       io.Writer
-	queue     chan metrics.Record
-	done      chan struct{}
-	finished  chan struct{}
-	doneOnce  sync.Once
-	closeOnce sync.Once
-
-	mu     sync.RWMutex
-	closed bool
-	failed bool
-	err    error
-}
-
-func NewWriter(out io.Writer, queueSize int) *Writer {
-	if queueSize <= 0 {
-		queueSize = defaultQueueSize
-	}
-	w := &Writer{
-		out:      out,
-		queue:    make(chan metrics.Record, queueSize),
-		done:     make(chan struct{}),
-		finished: make(chan struct{}),
-	}
-	go w.run()
-	return w
-}
-
-func (w *Writer) Enqueue(r metrics.Record) bool {
-	w.mu.RLock()
-	defer w.mu.RUnlock()
-	if w.closed || w.failed {
-		return false
-	}
-	select {
-	case w.queue <- r:
-		return true
-	default:
-		return false
-	}
-}
-
-func (w *Writer) Done() <-chan struct{} { return w.done }
-
-func (w *Writer) Err() error {
-	w.mu.RLock()
-	defer w.mu.RUnlock()
-	return w.err
-}
-
-func (w *Writer) Close(ctx context.Context) error {
-	w.closeOnce.Do(func() {
-		w.mu.Lock()
-		w.closed = true
-		close(w.queue)
-		w.mu.Unlock()
-	})
-	select {
-	case <-w.finished:
-		return w.Err()
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (w *Writer) run() {
-	defer func() {
-		w.doneOnce.Do(func() { close(w.done) })
-		close(w.finished)
-	}()
-	for r := range w.queue {
-		if w.Err() != nil {
-			continue
-		}
-		data, err := Encode(r)
-		if err == nil {
-			line := append(data, '\n')
-			var n int
-			n, err = w.out.Write(line)
-			if err == nil && n != len(line) {
-				err = io.ErrShortWrite
-			}
-		}
-		if err != nil {
-			w.mu.Lock()
-			if w.err == nil {
-				w.err = err
-				w.failed = true
-			}
-			w.mu.Unlock()
-			w.doneOnce.Do(func() { close(w.done) })
-		}
-	}
+// Line is for a [jsonl.Writer].
+func Line(r metrics.Record) jsonl.Line {
+	return func() ([]byte, error) { return Encode(r) }
 }

@@ -31,6 +31,8 @@ type OpEvent struct {
 	Code    string
 	Message string
 	Count   int64
+	Agent   string // if the event is about one agent
+	Bytes   int64  // that were lost
 }
 
 type Flow struct {
@@ -53,6 +55,10 @@ type Flow struct {
 	PacketsIn        int64
 	Classification   string
 	InferenceDecoded bool
+	// ChildProcess names the process if it is one that the agent started.
+	ChildProcess string
+	// Destination is what kind of service the host is.
+	Destination string
 }
 
 type ProfileStatus struct {

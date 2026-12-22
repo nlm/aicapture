@@ -3,7 +3,9 @@ package pipeline
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
+	"slices"
 	"sort"
 	"time"
 
@@ -31,14 +33,15 @@ type connTuple struct {
 	remote netip.AddrPort
 }
 
+type loss struct{ gaps, bytes int64 }
+
 type Pipeline struct {
 	opts          Options
 	reassembler   *httpstream.Reassembler
 	extractors    map[string]*metrics.Extractor
 	exchangeAgent map[string]string
 	unparsed      map[string]int64
-	gaps          int64
-	lostBytes     int64
+	losses        map[string]loss // by agent
 	connTuples    map[string]connTuple
 	seenInference map[string]bool
 }
@@ -55,6 +58,7 @@ func NewPipeline(opts Options) *Pipeline {
 		extractors:    make(map[string]*metrics.Extractor),
 		exchangeAgent: make(map[string]string),
 		unparsed:      make(map[string]int64),
+		losses:        make(map[string]loss),
 		connTuples:    make(map[string]connTuple),
 		seenInference: make(map[string]bool),
 	}
@@ -173,6 +177,10 @@ func (p *Pipeline) handleEvent(ev httpstream.Event) {
 }
 
 func (p *Pipeline) handleGap(ev httpstream.Event) {
+	agent := ""
+	if p.opts.Attribute != nil {
+		agent = p.opts.Attribute(ev.PID, ev.PName)
+	}
 	if ev.Err != nil {
 		p.opts.OnOps(live.OpEvent{
 			Time:    ev.Time,
@@ -181,11 +189,14 @@ func (p *Pipeline) handleGap(ev httpstream.Event) {
 			Code:    "connection_unreadable",
 			Message: fmt.Sprintf("requests from %q on this connection are hidden until it reconnects: %v", ev.PName, ev.Err),
 			Count:   1,
+			Agent:   agent,
 		})
 		return
 	}
-	p.gaps++
-	p.lostBytes += ev.Lost
+	loss := p.losses[agent]
+	loss.gaps++
+	loss.bytes += ev.Lost
+	p.losses[agent] = loss
 }
 
 func (p *Pipeline) exchangeRetired(exchangeID string) bool {
@@ -222,17 +233,20 @@ func (p *Pipeline) Sweep(now time.Time) {
 }
 
 func (p *Pipeline) FlushOps(now time.Time) {
-	if p.gaps > 0 {
+	for _, agent := range slices.Sorted(maps.Keys(p.losses)) {
+		loss := p.losses[agent]
 		p.opts.OnOps(live.OpEvent{
 			Time:    now,
 			Level:   "warn",
 			Probe:   "pipeline",
 			Code:    "data_lost",
-			Message: fmt.Sprintf("%d bytes missing from captured traffic", p.lostBytes),
-			Count:   p.gaps,
+			Message: fmt.Sprintf("%d bytes missing from captured traffic", loss.bytes),
+			Count:   loss.gaps,
+			Agent:   agent,
+			Bytes:   loss.bytes,
 		})
-		p.gaps, p.lostBytes = 0, 0
 	}
+	clear(p.losses)
 	if len(p.unparsed) == 0 {
 		return
 	}

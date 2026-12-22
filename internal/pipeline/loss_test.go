@@ -18,6 +18,7 @@ func TestLostChunkOnlyAffectsItsOwnRequest(t *testing.T) {
 	var done []metrics.Record
 	var ops []live.OpEvent
 	opts := pipelineOptions()
+	opts.Attribute = func(_ int64, pname string) string { return pname }
 	opts.OnRecord = func(r metrics.Record) { done = append(done, r) }
 	opts.OnOps = func(e live.OpEvent) { ops = append(ops, e) }
 	p := NewPipeline(opts)
@@ -58,7 +59,7 @@ func TestLostChunkOnlyAffectsItsOwnRequest(t *testing.T) {
 		t.Fatalf("ops before the rollup = %+v", ops)
 	}
 	p.Close()
-	if len(ops) != 1 || ops[0].Code != "data_lost" || ops[0].Count != 1 || !strings.Contains(ops[0].Message, "60 bytes") {
+	if len(ops) != 1 || ops[0].Code != "data_lost" || ops[0].Count != 1 || !strings.Contains(ops[0].Message, "60 bytes") || ops[0].Bytes != 60 || ops[0].Agent != "crush" {
 		t.Fatalf("ops = %+v", ops)
 	}
 }

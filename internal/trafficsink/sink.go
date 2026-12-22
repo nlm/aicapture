@@ -1,19 +1,14 @@
 package trafficsink
 
 import (
-	"context"
 	"encoding/json"
-	"io"
-	"sync"
 	"time"
 
+	"aicapture/internal/jsonl"
 	"aicapture/internal/live"
 )
 
-const (
-	Schema           = "aicapture.traffic.v1"
-	defaultQueueSize = 256
-)
+const Schema = "aicapture.traffic.v1"
 
 type flowJSON struct {
 	Schema           string   `json:"schema"`
@@ -36,6 +31,8 @@ type flowJSON struct {
 	PacketsIn        int64    `json:"packets_in"`
 	Classification   string   `json:"classification"`
 	InferenceDecoded bool     `json:"inference_decoded"`
+	ChildProcess     string   `json:"child_process"`
+	Destination      string   `json:"destination"`
 }
 
 func unixMillis(t time.Time) int64 {
@@ -71,100 +68,12 @@ func Encode(f live.Flow) ([]byte, error) {
 		PacketsIn:        f.PacketsIn,
 		Classification:   f.Classification,
 		InferenceDecoded: f.InferenceDecoded,
+		ChildProcess:     f.ChildProcess,
+		Destination:      f.Destination,
 	})
 }
 
-type Writer struct {
-	out       io.Writer
-	queue     chan live.Flow
-	done      chan struct{}
-	finished  chan struct{}
-	doneOnce  sync.Once
-	closeOnce sync.Once
-
-	mu     sync.RWMutex
-	closed bool
-	failed bool
-	err    error
-}
-
-func NewWriter(out io.Writer, queueSize int) *Writer {
-	if queueSize <= 0 {
-		queueSize = defaultQueueSize
-	}
-	w := &Writer{
-		out:      out,
-		queue:    make(chan live.Flow, queueSize),
-		done:     make(chan struct{}),
-		finished: make(chan struct{}),
-	}
-	go w.run()
-	return w
-}
-
-func (w *Writer) Enqueue(f live.Flow) bool {
-	w.mu.RLock()
-	defer w.mu.RUnlock()
-	if w.closed || w.failed {
-		return false
-	}
-	select {
-	case w.queue <- f:
-		return true
-	default:
-		return false
-	}
-}
-
-func (w *Writer) Done() <-chan struct{} { return w.done }
-
-func (w *Writer) Err() error {
-	w.mu.RLock()
-	defer w.mu.RUnlock()
-	return w.err
-}
-
-func (w *Writer) Close(ctx context.Context) error {
-	w.closeOnce.Do(func() {
-		w.mu.Lock()
-		w.closed = true
-		close(w.queue)
-		w.mu.Unlock()
-	})
-	select {
-	case <-w.finished:
-		return w.Err()
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (w *Writer) run() {
-	defer func() {
-		w.doneOnce.Do(func() { close(w.done) })
-		close(w.finished)
-	}()
-	for f := range w.queue {
-		if w.Err() != nil {
-			continue
-		}
-		data, err := Encode(f)
-		if err == nil {
-			line := append(data, '\n')
-			var n int
-			n, err = w.out.Write(line)
-			if err == nil && n != len(line) {
-				err = io.ErrShortWrite
-			}
-		}
-		if err != nil {
-			w.mu.Lock()
-			if w.err == nil {
-				w.err = err
-				w.failed = true
-			}
-			w.mu.Unlock()
-			w.doneOnce.Do(func() { close(w.done) })
-		}
-	}
+// Line is for a [jsonl.Writer].
+func Line(f live.Flow) jsonl.Line {
+	return func() ([]byte, error) { return Encode(f) }
 }

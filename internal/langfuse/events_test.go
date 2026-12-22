@@ -46,7 +46,7 @@ func TestEventsStreamingMapping(t *testing.T) {
 		t.Fatalf("trace body = %+v", events[0].Body)
 	}
 	gen := events[1].Body.(GenerationBody)
-	if gen.TraceID != TraceID("e1") || gen.StartTime != "2026-12-19T10:00:00.005Z" ||
+	if gen.TraceID != TraceID(exchangeKey(r)) || gen.StartTime != "2026-12-19T10:00:00.005Z" ||
 		gen.CompletionStartTime != "2026-12-19T10:00:00.3Z" || gen.EndTime != "2026-12-19T10:00:00.7Z" {
 		t.Fatalf("generation times = %+v", gen)
 	}

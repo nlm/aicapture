@@ -36,6 +36,7 @@ typedef __u32 __be32;
 #define EVENT_RECV 3
 #define EVENT_CLOSE 4
 #define EVENT_WAKE 5
+#define EVENT_EXEC 6
 
 #define FLAG_OPEN 1
 #define FLAG_PAYLOAD 2
@@ -613,9 +614,9 @@ static __always_inline void emit_open(__u32 tgid, const struct tuple *t)
 		bpf_ringbuf_submit(e, 0);
 }
 
-static __always_inline void emit_wake(__u32 tgid)
+static __always_inline void emit_process(__u32 kind, __u32 tgid)
 {
-	struct event *e = event_reserve(EVENT_WAKE, tgid, NULL);
+	struct event *e = event_reserve(kind, tgid, NULL);
 
 	if (e)
 		bpf_ringbuf_submit(e, 0);
@@ -893,7 +894,7 @@ int on_sock_release(unsigned long long *ctx)
 	return 0;
 }
 
-/* Exec wakeup: lets userspace refresh process scope and seeded sockets. */
+/* A program was started: extend the scope to it if an agent did that. */
 SEC("tracepoint/sched/sched_process_exec")
 int on_sched_process_exec(struct sched_exec_ctx *ctx)
 {
@@ -903,9 +904,18 @@ int on_sched_process_exec(struct sched_exec_ctx *ctx)
 		tgid = (__u32)ctx->pid;
 	if (!tgid)
 		return 0;
-	if (!in_scope(tgid) && !parent_in_scope())
-		return 0;
-	emit_wake(tgid);
+	if (!in_scope(tgid)) {
+		__u8 one = 1;
+
+		if (!parent_in_scope()) {
+			/* Userspace has to tell whether this is an agent. */
+			emit_process(EVENT_EXEC, tgid);
+			return 0;
+		}
+		/* Children can connect before userspace gets to add them. */
+		bpf_map_update_elem(&scope_pids, &tgid, &one, BPF_ANY);
+	}
+	emit_process(EVENT_WAKE, tgid);
 	return 0;
 }
 
@@ -923,6 +933,6 @@ int on_sched_process_exit(struct sched_exit_ctx *ctx)
 		return 0;
 	if (!in_scope(tgid))
 		return 0;
-	emit_wake(tgid);
+	emit_process(EVENT_WAKE, tgid);
 	return 0;
 }

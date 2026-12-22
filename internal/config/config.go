@@ -30,6 +30,8 @@ type Config struct {
 	CapturePayloads    bool               `toml:"capture_payloads"`
 	Sink               string             `toml:"sink"`
 	Langfuse           Langfuse           `toml:"langfuse"`
+	// Destinations labels hosts, each with everything below it.
+	Destinations map[string]string `toml:"destinations"`
 }
 
 type Langfuse struct {
@@ -221,6 +223,11 @@ func (c Config) Validate() error {
 func (c Config) ValidateCore() error {
 	if strings.TrimSpace(c.EcapBin) == "" {
 		return fmt.Errorf("ecapture_bin must not be empty")
+	}
+	for host, label := range c.Destinations {
+		if strings.TrimSpace(host) == "" || strings.TrimSpace(label) == "" {
+			return fmt.Errorf("destinations entry %q = %q must have a host and a label", host, label)
+		}
 	}
 	names := make([]string, 0, len(c.Profiles))
 	for name := range c.Profiles {

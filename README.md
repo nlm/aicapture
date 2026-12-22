@@ -13,7 +13,9 @@ protocol, and classification.
 - `aicapture capture` captures traffic and streams records to the configured
   sink: JSONL on stdout (default) or Langfuse. `--mode inference` (default)
   streams inference records (`aicapture.request.v1`); `--mode traffic` runs
-  the flow collector and streams traffic records (`aicapture.traffic.v1`).
+  the flow collector and streams traffic records (`aicapture.traffic.v1`);
+  `--mode all` streams both, plus notes on what is and isn't captured
+  (`aicapture.event.v1`).
 - `aicapture tui` is an interactive live dashboard. It always runs capture
   in-memory, needs no separate `capture` process, and writes no local data.
   `--mode all|inference|traffic` selects which engines run (default `all`).
@@ -177,7 +179,7 @@ detect_any_model_json = false
 # Capture sink: "json" (default) or "langfuse".
 # json writes one JSON object per line to stdout and diagnostics to stderr.
 # langfuse batches trace/generation events to the Langfuse ingestion API and is
-# valid only for inference mode; capture --mode traffic rejects langfuse.
+# valid only for inference mode; the traffic and all modes reject langfuse.
 # Sink validation applies to capture and doctor. tui never writes to a sink and
 # ignores this setting, including invalid or legacy values.
 sink = "json"
@@ -203,6 +205,12 @@ endpoint_patterns = [
 # "api.openai.com" = "openai"
 # Unmapped hosts use the hostname itself as provider.
 [providers]
+
+# Optional labels for destinations in the traffic export. An entry stands for
+# the host and everything below it, and the most specific one wins. Common
+# telemetry, code hosting and package hosts are built in.
+# "git.example.com" = "code_hosting"
+[destinations]
 
 # Langfuse host used when sink = "langfuse". Precedence: --langfuse-host,
 # LANGFUSE_HOST, then this value. LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY
@@ -369,6 +377,7 @@ oldest entries evicted first.
 ```bash
 sudo aicapture capture --config /etc/aicapture/config.toml
 sudo aicapture capture --mode traffic --config /etc/aicapture/config.toml
+sudo aicapture capture --mode all --config /etc/aicapture/config.toml   # both in one stream
 sudo aicapture capture --profile crush --profile claude
 sudo aicapture capture --verbose   # or -v: startup info, probe logs, ops, heartbeats
 sudo aicapture capture --reset-connections   # reset existing :443 sockets of gotls binaries
@@ -379,15 +388,17 @@ sudo aicapture capture --sink langfuse --config /etc/aicapture/config.toml --lan
 Flags:
 
 - `--config PATH`: config file path.
-- `--mode inference|traffic`: capture mode (default `inference`); unknown modes
+- `--mode inference|traffic|all`: capture mode (default `inference`); unknown modes
   exit non-zero. `inference` runs the eCapture probes and inference pipeline.
   `traffic` runs only the process-scoped eBPF flow collector and streams
   `aicapture.traffic.v1` JSONL; `langfuse` sink is rejected in traffic mode.
+  `all` runs both and writes requests, traffic and events to one JSONL stream,
+  told apart by `schema`. It ends if either of them fails.
 - `--profile NAME`: enable only the named profile(s) for this run; repeatable or
   comma-separated. Unknown names exit non-zero.
 - `--sink json|langfuse`: select the capture sink, overriding config `sink`
-  (including when the configured sink is invalid or legacy). `traffic` mode
-  requires `json`.
+  (including when the configured sink is invalid or legacy). The `traffic` and
+  `all` modes require `json`.
 - `--langfuse-host URL`: override `LANGFUSE_HOST` and `[langfuse] host` for the
   `langfuse` sink. Precedence is flag, then environment, then config.
 - `--foreground`: run in the foreground (default true).
@@ -410,7 +421,8 @@ attempted.
 `capture --mode traffic` runs the eBPF flow collector only (no eCapture
 probes), scoped to enabled profiles and descendants, and writes one
 `aicapture.traffic.v1` JSON object per line to stdout. Flow updates are emitted
-on open, at least every 30 seconds while active, and on close or idle timeout.
+on open, when something other than the counters changes, at most once a second
+and at least every 30 seconds while active, and on close or idle timeout.
 Collector or BPF load/BTF failures exit non-zero and are written to stderr (and
 as `flow` ops events when verbose); run `aicapture doctor` to diagnose them.
 See [Traffic audit](#traffic-audit) for scoping, host resolution, and privacy.
@@ -422,14 +434,18 @@ Sinks:
   field (the matching enabled profile name, or `""` when unattributed); traffic
   mode uses schema `aicapture.traffic.v1`. Diagnostics go to stderr. The
   process ignores `SIGPIPE` and treats a closed stdout pipe as a clean
-  shutdown. No local files are created.
-- `langfuse`: inference mode only; rejected in traffic mode. Sends
+  shutdown. No local files are created. If the reader is too slow, up to 4096
+  lines are held in memory; what doesn't fit is counted on stderr and, in `all`
+  mode, in a `data_loss` event.
+- `langfuse`: inference mode only. Sends
   `trace-create` and `generation-create` ingestion events in batches to
   `<host>/api/public/ingestion` using HTTP basic auth from
-  `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY`, with bounded retries and the
+  `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY`, and the
   host from `--langfuse-host` / `LANGFUSE_HOST` / `[langfuse] host`. The agent
   name is included in trace metadata (`agent`) and generation metadata. Its
-  state stays in memory; export failures are written to stderr.
+  state stays in memory. During an outage each batch is retried for up to 15
+  minutes while up to 10,000 further requests wait in memory. Requests that are
+  given up, don't fit, or are rejected by Langfuse are counted on stderr.
 
 ### JSONL schemas
 
@@ -443,6 +459,10 @@ one upsert record per flow update. `dns_names` is always a JSON array (empty
 when no names are known). `host_source` is `sni`, `http_host`, `dns`, or empty;
 `quic_sni` is reserved in the schema but not yet emitted because QUIC Initial
 SNI extraction is not implemented. `classification` is `inference` or `other`.
+`destination` is `inference`, `telemetry`, `code_hosting`, `packages`, `other`,
+or a label of your own from `[destinations]`. `child_process` names the process
+if it is one that the agent started, such as `git`, and is empty for the agent
+itself.
 
 ```json
 {
@@ -465,8 +485,25 @@ SNI extraction is not implemented. `classification` is `inference` or `other`.
   "packets_out": 0,
   "packets_in": 0,
   "classification": "inference",
-  "inference_decoded": true
+  "inference_decoded": true,
+  "child_process": "",
+  "destination": "inference"
 }
+```
+
+Events (`capture --mode all` only, schema `aicapture.event.v1`) say how complete
+the rest is. Every event has `time`, `type`, `agent` (empty if unknown) and a
+readable `detail`.
+
+- `coverage`: how much can be seen of an agent has changed. `coverage` is
+  `decoded` (requests are read) or `traffic_only` (only connections are seen).
+- `data_loss`: something is missing. `source` is `capture` (missed while
+  watching) or `export` (seen, but not written), `code` gives the kind, and
+  `count` and `bytes` the amount where known.
+
+```json
+{"schema":"aicapture.event.v1","time":"2026-01-01T10:00:00Z","type":"coverage","agent":"codex","detail":"bundled:codex: /usr/bin/codex","coverage":"decoded"}
+{"schema":"aicapture.event.v1","time":"2026-01-01T10:05:00Z","type":"data_loss","agent":"codex","detail":"4096 bytes missing from captured traffic","source":"capture","code":"data_lost","count":1,"bytes":4096}
 ```
 
 ### `aicapture tui`

@@ -53,6 +53,12 @@ func formatTime(t time.Time) string {
 	return t.UTC().Format(time.RFC3339Nano)
 }
 
+// exchangeKey identifies an exchange beyond this run. Exchange ids are only
+// unique within one, and Langfuse replaces what has the same id.
+func exchangeKey(r metrics.Record) string {
+	return fmt.Sprintf("%s@%d", r.ExchangeID, r.StartedAt.UnixNano())
+}
+
 func TraceID(exchangeID string) string {
 	sum := sha256.Sum256([]byte("aicapture:trace:" + exchangeID))
 	return hex.EncodeToString(sum[:16])
@@ -159,10 +165,11 @@ func Events(r metrics.Record) []IngestionEvent {
 		start = r.StartedAt
 	}
 	startStr := formatTime(start)
-	traceID := TraceID(r.ExchangeID)
+	key := exchangeKey(r)
+	traceID := TraceID(key)
 
 	trace := IngestionEvent{
-		ID:        eventID("trace", r.ExchangeID),
+		ID:        eventID("trace", key),
 		Type:      "trace-create",
 		Timestamp: startStr,
 		Body: TraceBody{
@@ -178,7 +185,7 @@ func Events(r metrics.Record) []IngestionEvent {
 		eventTime = r.EndAt
 	}
 	gen := GenerationBody{
-		ID:            eventID("generation", r.ExchangeID),
+		ID:            eventID("generation", key),
 		TraceID:       traceID,
 		Name:          r.Model,
 		StartTime:     startStr,

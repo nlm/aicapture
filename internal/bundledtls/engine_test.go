@@ -112,7 +112,7 @@ func TestEngineFollowsInstalledPrograms(t *testing.T) {
 		if len(st) != 2 || st[0].Name != "bundled:claude" || !st[0].Running || st[1].Name != "bundled:codex" || !st[1].Skipped || st[1].LastError == "" {
 			t.Fatalf("statuses = %+v", st)
 		}
-		if len(ops) < 3 || ops[0].Code != "probe_started" || ops[1].Code != "probe_skipped" {
+		if len(ops) < 3 || ops[0].Code != "probe_started" || ops[1].Code != "version_skipped" {
 			t.Fatalf("ops = %+v", ops)
 		}
 		mu.Lock()

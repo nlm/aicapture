@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -31,6 +32,7 @@ const (
 	defaultBTFPath = "/sys/kernel/btf/vmlinux"
 
 	bpfEventWake    = 5
+	bpfEventExec    = 6
 	payloadCap      = 1024
 	seedRescanEvery = 2 * time.Second
 )
@@ -53,6 +55,8 @@ type bpfSource struct {
 	scope     map[int64]struct{}
 	refreshCh chan struct{}
 	wakeCh    chan struct{}
+	execCh    chan int64
+	unlisted  map[uint32]struct{} // in the kernel's scope, but not in the last SetScope
 	stopCh    chan struct{}
 	status    BPFStatus
 
@@ -82,6 +86,7 @@ func newBPFSource(btfPath string) (Source, error) {
 		scope:     make(map[int64]struct{}),
 		refreshCh: make(chan struct{}, 1),
 		wakeCh:    make(chan struct{}, 1),
+		execCh:    make(chan int64, 256),
 		stopCh:    make(chan struct{}),
 		status:    BPFStatus{Loaded: true},
 		seeded:    make(map[seedKey]seededSocket),
@@ -156,11 +161,17 @@ func (s *bpfSource) SetScope(pids []int64) error {
 	if err := iter.Err(); err != nil {
 		return fmt.Errorf("flowspy: iterate scope pid map: %w", err)
 	}
+	unlisted := make(map[uint32]struct{})
 	for k := range existing {
 		if _, ok := desired[k]; ok {
 			continue
 		}
-		k := k
+		// The kernel adds the children of agents by itself, maybe after pids
+		// was put together. If so, they are in the next one.
+		if _, again := s.unlisted[k]; !again {
+			unlisted[k] = struct{}{}
+			continue
+		}
 		if err := s.objs.ScopePids.Delete(&k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 			return fmt.Errorf("flowspy: remove pid %d from scope: %w", k, err)
 		}
@@ -180,7 +191,7 @@ func (s *bpfSource) SetScope(pids []int64) error {
 	for k := range desired {
 		nextScope[int64(k)] = struct{}{}
 	}
-	s.scope = nextScope
+	s.scope, s.unlisted = nextScope, unlisted
 	select {
 	case s.refreshCh <- struct{}{}:
 	default:
@@ -191,6 +202,24 @@ func (s *bpfSource) SetScope(pids []int64) error {
 // Wake reports scope-affecting wake events from the kernel (exec/exit).
 func (s *bpfSource) Wake() <-chan struct{} {
 	return s.wakeCh
+}
+
+// Execs reports the programs that were started outside the scope.
+func (s *bpfSource) Execs() <-chan int64 { return s.execCh }
+
+// AddScope adds a process until the next SetScope confirms or removes it.
+func (s *bpfSource) AddScope(pid int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.objs == nil {
+		return errors.New("flowspy: source closed")
+	}
+	key, one := uint32(pid), uint8(1)
+	if err := s.objs.ScopePids.Update(&key, &one, ebpf.UpdateAny); err != nil {
+		return fmt.Errorf("flowspy: add pid %d to scope: %w", pid, err)
+	}
+	s.scope[pid] = struct{}{}
+	return nil
 }
 
 func (s *bpfSource) notifyWake() {
@@ -394,6 +423,13 @@ func (s *bpfSource) Run(ctx context.Context, emit func(SocketEvent)) error {
 		case <-ticker.C:
 			s.seedSockets(emit, false)
 		case raw := <-events:
+			if pid, ok := execEvent(raw); ok {
+				select {
+				case s.execCh <- pid:
+				default: // the next SetScope finds it
+				}
+				continue
+			}
 			ev, wake, ok := decodeBPFEvent(raw)
 			if !ok {
 				continue
@@ -415,6 +451,15 @@ func (s *bpfSource) Run(ctx context.Context, emit func(SocketEvent)) error {
 			return fmt.Errorf("flow collector ring buffer read: %w", err)
 		}
 	}
+}
+
+func execEvent(raw []byte) (int64, bool) {
+	var ev bpfEvent
+	if len(raw) < binary.Size(ev) {
+		return 0, false
+	}
+	kind := binary.NativeEndian.Uint32(raw[unsafe.Offsetof(ev.Kind):])
+	return int64(binary.NativeEndian.Uint32(raw[unsafe.Offsetof(ev.Pid):])), kind == bpfEventExec
 }
 
 func decodeBPFEvent(raw []byte) (SocketEvent, bool, bool) {

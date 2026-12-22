@@ -145,7 +145,9 @@ func checkLayout(segments []segment, size int) error {
 // withMapping calls use with the contents of f. If the file shrinks meanwhile,
 // reading the missing part becomes an error instead of a crash.
 func withMapping(f *os.File, size int64, use func([]byte) error) (err error) {
-	data, err := unix.Mmap(int(f.Fd()), 0, int(size), unix.PROT_READ, unix.MAP_PRIVATE)
+	// A private mapping would show the breakpoints of probes that others, such
+	// as a second aicapture, have in the program.
+	data, err := unix.Mmap(int(f.Fd()), 0, int(size), unix.PROT_READ, unix.MAP_SHARED)
 	if err != nil {
 		return fmt.Errorf("map %s: %w", f.Name(), err)
 	}
