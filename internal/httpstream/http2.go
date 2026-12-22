@@ -36,10 +36,17 @@ type h2Stream struct {
 	reqEnded     bool
 	respHeaders  bool
 	respEnded    bool
-	badEncoding  bool
 	errored      bool
 	lastActivity time.Time
 	sse          *SSEParser
+	reqBody      bodyStream
+	respBody     bodyStream
+}
+
+// stop releases the stream's decoders.
+func (st *h2Stream) stop() {
+	st.reqBody.stop()
+	st.respBody.stop()
 }
 
 type http2Conn struct {
@@ -96,6 +103,20 @@ func (c *http2Conn) emitStream(streamID uint32, kind EventKind, at time.Time, mo
 		mod(&ev)
 	}
 	c.sink(ev)
+}
+
+// emitBodyChunk reports body bytes as sent and returns what they decode to.
+func (c *http2Conn) emitBodyChunk(streamID uint32, body *bodyStream, kind EventKind, wire []byte, at time.Time) []byte {
+	var data []byte
+	var err error
+	c.emitStream(streamID, kind, at, func(ev *Event) {
+		err = body.decode(wire, ev)
+		data = ev.Data
+	})
+	if err != nil {
+		c.emitStream(streamID, EventDecodeError, at, func(ev *Event) { ev.Err = err })
+	}
+	return data
 }
 
 func (c *http2Conn) emitError(streamID uint32, err error, at time.Time) {
@@ -227,9 +248,9 @@ func (c *http2Conn) handleFrame(direction string, typ, flags byte, streamID uint
 			if len(data) > 0 {
 				cp := append([]byte(nil), data...)
 				if direction == "request" {
-					c.emitStream(streamID, EventRequestBodyChunk, at, func(ev *Event) { ev.Data = cp })
+					c.emitBodyChunk(streamID, &st.reqBody, EventRequestBodyChunk, cp, at)
 				} else {
-					c.emitStream(streamID, EventResponseBodyChunk, at, func(ev *Event) { ev.Data = cp })
+					cp = c.emitBodyChunk(streamID, &st.respBody, EventResponseBodyChunk, cp, at)
 					if st.sse != nil {
 						for _, s := range st.sse.Feed(cp) {
 							ev := s
@@ -241,9 +262,11 @@ func (c *http2Conn) handleFrame(direction string, typ, flags byte, streamID uint
 			if flags&h2FlagEndStream != 0 {
 				if direction == "request" {
 					st.reqEnded = true
+					st.reqBody.stop()
 					c.emitStream(streamID, EventRequestBodyComplete, at, nil)
 				} else {
 					st.respEnded = true
+					st.stop()
 					c.emitStream(streamID, EventResponseBodyComplete, at, nil)
 				}
 			}
@@ -260,6 +283,7 @@ func (c *http2Conn) handleFrame(direction string, typ, flags byte, streamID uint
 		st.errored = true
 		st.reqEnded = true
 		st.respEnded = true
+		st.stop()
 		c.emitError(streamID, fmt.Errorf("http/2 rst_stream code %d", code), at)
 		return true
 	default:
@@ -312,6 +336,9 @@ func (c *http2Conn) finishHeaders(direction string, streamID uint32, block []byt
 			}
 			meta := &RequestMeta{Protocol: "h2", Method: method, Path: path, Host: host, Headers: headers}
 			c.emitStream(streamID, EventRequestHeaders, at, func(ev *Event) { ev.Request = meta })
+			if err := st.reqBody.start(firstHeader(headers, "content-encoding")); err != nil {
+				c.emitStream(streamID, EventDecodeError, at, func(ev *Event) { ev.Err = err })
+			}
 			if endStream {
 				st.reqEnded = true
 				c.emitStream(streamID, EventRequestBodyComplete, at, nil)
@@ -343,21 +370,20 @@ func (c *http2Conn) finishHeaders(direction string, streamID uint32, block []byt
 		st.respHeaders = true
 		meta := &ResponseMeta{Status: status, Headers: headers}
 		c.emitStream(streamID, EventResponseHeaders, at, func(ev *Event) { ev.Response = meta })
-		if ce := strings.TrimSpace(firstHeader(headers, "content-encoding")); ce != "" && !strings.EqualFold(ce, "identity") {
-			st.badEncoding = true
-			c.emitStream(streamID, EventError, at, func(ev *Event) { ev.Err = fmt.Errorf("unsupported content-encoding: %s", ce) })
+		if err := st.respBody.start(firstHeader(headers, "content-encoding")); err != nil {
+			c.emitStream(streamID, EventDecodeError, at, func(ev *Event) { ev.Err = err })
 		}
-		if !st.badEncoding {
-			if mt, _, err := mime.ParseMediaType(firstHeader(headers, "content-type")); err == nil && mt == "text/event-stream" {
-				st.sse = NewSSEParser()
-			}
+		if mt, _, err := mime.ParseMediaType(firstHeader(headers, "content-type")); err == nil && mt == "text/event-stream" {
+			st.sse = NewSSEParser()
 		}
 		if endStream {
 			st.respEnded = true
+			st.stop()
 			c.emitStream(streamID, EventResponseBodyComplete, at, nil)
 		}
 	} else if endStream && !st.respEnded {
 		st.respEnded = true
+		st.stop()
 		c.emitStream(streamID, EventResponseBodyComplete, at, nil)
 	}
 	return true
@@ -384,6 +410,9 @@ func (c *http2Conn) close(at time.Time) {
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	for _, id := range ids {
 		st := c.streams[id]
+		if st != nil {
+			st.stop()
+		}
 		if st == nil || st.errored || st.respEnded {
 			continue
 		}
@@ -403,6 +432,7 @@ func (c *http2Conn) sweepIdle(now time.Time, idle time.Duration) {
 			continue
 		}
 		st.errored = true
+		st.stop()
 		c.emitError(id, fmt.Errorf("%w: stream %d", ErrIncomplete, id), now)
 		delete(c.streams, id)
 	}

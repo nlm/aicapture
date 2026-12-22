@@ -82,6 +82,9 @@ func metadata(r metrics.Record) map[string]any {
 		"request_bytes":  r.RequestBytes,
 		"response_bytes": r.ResponseBytes,
 	}
+	if r.CaptureError != "" {
+		m["capture_error"] = r.CaptureError
+	}
 	if r.HeadersMS != nil {
 		m["headers_ms"] = *r.HeadersMS
 	}
@@ -195,6 +198,9 @@ func Events(r metrics.Record) []IngestionEvent {
 	}
 	if r.Status >= 400 || r.Error != "" {
 		gen.Level = "ERROR"
+	} else if r.CaptureError != "" {
+		gen.Level = "WARNING"
+		gen.StatusMessage = "capture: " + r.CaptureError
 	}
 	if r.InputTokens != nil || r.OutputTokens != nil {
 		gen.UsageDetails = usageDetails(r)

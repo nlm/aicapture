@@ -144,10 +144,11 @@ func payloadDetailLines(data []byte, total int64, truncated, capture, evicted bo
 	}
 	var out []string
 	if truncated {
-		if total <= 0 {
-			total = int64(len(data))
+		note := fmt.Sprintf("(truncated: showing %d of %d bytes)", len(data), total)
+		if total <= int64(len(data)) {
+			note = fmt.Sprintf("(truncated: showing the first %d bytes)", len(data))
 		}
-		out = append(out, wrapDetailText(fmt.Sprintf("(truncated: showing %d of %d bytes)", len(data), total), width)...)
+		out = append(out, wrapDetailText(note, width)...)
 	}
 	text := strings.TrimRight(sanitizePayload(data), "\n")
 	if text == "" {

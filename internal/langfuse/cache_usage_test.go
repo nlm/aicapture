@@ -39,3 +39,10 @@ func TestUsageDetailsAreExclusiveBuckets(t *testing.T) {
 		t.Fatalf("metadata = %v", got.Metadata)
 	}
 }
+
+func TestCaptureErrorIsAWarning(t *testing.T) {
+	gen := Events(metrics.Record{ExchangeID: "e", Status: 200, CaptureError: "1200 bytes missing"})[1].Body.(GenerationBody)
+	if gen.Level != "WARNING" || gen.StatusMessage != "capture: 1200 bytes missing" || gen.Metadata["capture_error"] != "1200 bytes missing" {
+		t.Fatalf("generation = %+v", gen)
+	}
+}

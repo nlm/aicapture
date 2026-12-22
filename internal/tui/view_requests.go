@@ -200,6 +200,8 @@ func requestRowCells(r metrics.Record) []string {
 	errMark := "-"
 	if requestHasError(r) {
 		errMark = "!"
+	} else if r.CaptureError != "" {
+		errMark = "?"
 	}
 	return []string{
 		requestTime(r.StartedAt),
@@ -254,6 +256,9 @@ func requestDetailView(r metrics.Record) string {
 	} else {
 		b.WriteString(fmt.Sprintf("tokens in=%s out=%s\n", inTok, requestCount(r.OutputTokens)))
 	}
+	if r.CacheReadTokens != nil || r.CacheWriteTokens != nil {
+		b.WriteString(fmt.Sprintf("cached input cache_read=%s cache_write=%s\n", requestCount(r.CacheReadTokens), requestCount(r.CacheWriteTokens)))
+	}
 	if !r.Finished {
 		b.WriteString("pending: request in flight\n")
 	}
@@ -261,6 +266,9 @@ func requestDetailView(r metrics.Record) string {
 		b.WriteString("error: " + sanitizeMetadata(r.Error) + "\n")
 	} else if r.Status >= 400 {
 		b.WriteString(fmt.Sprintf("error: status %d\n", r.Status))
+	}
+	if r.CaptureError != "" {
+		b.WriteString("capture: " + sanitizeMetadata(r.CaptureError) + "\n")
 	}
 	return b.String()
 }

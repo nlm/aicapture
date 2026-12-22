@@ -1,10 +1,12 @@
 package metrics
 
 import (
+	"errors"
 	"testing"
 	"time"
 
 	"aicapture/internal/config"
+	"aicapture/internal/httpstream"
 )
 
 var testStart = time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
@@ -170,5 +172,28 @@ func TestGeminiCountTokensIsNotInference(t *testing.T) {
 	x := NewExtractor(defaultEndpointOptions(t))
 	if recs := handleAll(x, reqHeaders(at(0), "POST", "/v1beta/models/gemini-3-pro:countTokens", "h"), reqBodyComplete(at(0))); len(recs) != 0 {
 		t.Fatalf("records = %+v", recs)
+	}
+}
+
+// Capture problems are ours, not the provider's: they must not count as API
+// errors, and must not leave made-up token counts behind.
+func TestUndecodedResponseIsNotAnAPIError(t *testing.T) {
+	x := NewExtractor(baseOptions())
+	bad := makeEvent(httpstream.EventDecodeError, "e1", at(50))
+	bad.Err = errors.New("unsupported content-encoding: snappy")
+	body := makeEvent(httpstream.EventResponseBodyChunk, "e1", at(60))
+	body.EncodedSize = 321
+	recs := handleAll(x, reqHeaders(at(0), "POST", "/v1/messages", "h"), reqBody(at(0), `{"model":"m","stream":true}`), reqBodyComplete(at(0)),
+		respHeaders(at(50), 200, "text/event-stream"), bad, body, respBodyComplete(at(100)))
+	if len(recs) != 2 {
+		t.Fatalf("records = %+v", recs)
+	}
+	r := recs[1]
+	if r.Error != "" || r.CaptureError != "unsupported content-encoding: snappy" || r.Status != 200 || r.ResponseBytes != 321 {
+		t.Fatalf("record = %+v", r)
+	}
+	wantF(t, "total", r.TotalMS, 100)
+	if r.TTFTMS != nil || r.Chunks != nil || r.OutputTokens != nil || r.OutputTokensEstimated != nil {
+		t.Fatalf("invented figures: %+v", r)
 	}
 }

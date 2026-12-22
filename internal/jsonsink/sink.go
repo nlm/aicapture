@@ -35,6 +35,7 @@ type recordJSON struct {
 	HasReasoning          bool     `json:"has_reasoning"`
 	Status                int      `json:"status"`
 	Error                 string   `json:"error"`
+	CaptureError          string   `json:"capture_error"`
 	RequestBytes          int64    `json:"request_bytes"`
 	ResponseBytes         int64    `json:"response_bytes"`
 	RequestSentAt         *string  `json:"request_sent_at"`
@@ -88,6 +89,7 @@ func Encode(r metrics.Record) ([]byte, error) {
 		HasReasoning:          r.HasReasoning,
 		Status:                r.Status,
 		Error:                 r.Error,
+		CaptureError:          r.CaptureError,
 		RequestBytes:          r.RequestBytes,
 		ResponseBytes:         r.ResponseBytes,
 		RequestSentAt:         timestamp(r.RequestSentAt),

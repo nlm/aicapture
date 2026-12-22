@@ -54,8 +54,9 @@ type exchangeState struct {
 	ignored    bool
 	recognized bool
 
-	reqBuf   []byte
-	reqBytes int64
+	reqBuf     []byte
+	reqBytes   int64
+	reqDecoded int64 // body size after decompression
 
 	requestSentAt time.Time
 	model         string
@@ -67,6 +68,7 @@ type exchangeState struct {
 	respHeadersAt  time.Time
 	contentTypeSSE bool
 	respBytes      int64
+	respDecoded    int64 // body size after decompression
 	respBuf        []byte
 	respComplete   bool
 	respEndAt      time.Time
@@ -84,6 +86,7 @@ type exchangeState struct {
 	sseError     string
 	transportErr string
 	bodyErrMsg   string
+	captureErr   string
 }
 
 func NewExtractor(opt Options) *Extractor {
@@ -110,6 +113,8 @@ func (x *Extractor) Handle(ev httpstream.Event) []Record {
 		return x.handleSSE(ev)
 	case httpstream.EventResponseBodyComplete:
 		return x.handleResponseBodyComplete(ev)
+	case httpstream.EventDecodeError:
+		return x.handleDecodeError(ev)
 	case httpstream.EventError:
 		return x.handleError(ev)
 	default:
@@ -218,7 +223,8 @@ func (x *Extractor) handleRequestBodyChunk(ev httpstream.Event) []Record {
 	if st == nil || st.ignored || st.recognized {
 		return nil
 	}
-	st.reqBytes += int64(len(ev.Data))
+	st.reqBytes += int64(ev.WireSize())
+	st.reqDecoded += int64(len(ev.Data))
 	if len(st.reqBuf) < maxRequestBody {
 		room := maxRequestBody - len(st.reqBuf)
 		data := ev.Data
@@ -267,7 +273,7 @@ func (x *Extractor) handleRequestBodyComplete(ev httpstream.Event) []Record {
 	}
 	if x.opt.CapturePayloads {
 		pending.RequestPayload = append([]byte(nil), st.reqBuf...)
-		pending.RequestPayloadTruncated = st.reqBytes > int64(len(st.reqBuf))
+		pending.RequestPayloadTruncated = st.reqDecoded > int64(len(st.reqBuf))
 	}
 	records := []Record{pending}
 	if st.respComplete {
@@ -316,7 +322,8 @@ func (x *Extractor) handleResponseBodyChunk(ev httpstream.Event) []Record {
 	if st == nil || st.ignored {
 		return nil
 	}
-	st.respBytes += int64(len(ev.Data))
+	st.respBytes += int64(ev.WireSize())
+	st.respDecoded += int64(len(ev.Data))
 	if len(st.respBuf) < maxResponseBody {
 		room := maxResponseBody - len(st.respBuf)
 		data := ev.Data
@@ -406,6 +413,13 @@ func (x *Extractor) handleResponseBodyComplete(ev httpstream.Event) []Record {
 	return []Record{rec}
 }
 
+func (x *Extractor) handleDecodeError(ev httpstream.Event) []Record {
+	if st := x.getState(ev.ExchangeID); st != nil && st.captureErr == "" && ev.Err != nil {
+		st.captureErr = ev.Err.Error()
+	}
+	return nil
+}
+
 func (x *Extractor) handleError(ev httpstream.Event) []Record {
 	st := x.getState(ev.ExchangeID)
 	if st == nil {
@@ -474,8 +488,8 @@ func (x *Extractor) finalize(exchangeID string, st *exchangeState, endAt time.Ti
 	if x.opt.CapturePayloads {
 		rec.RequestPayload = append([]byte(nil), st.reqBuf...)
 		rec.ResponsePayload = append([]byte(nil), st.respBuf...)
-		rec.RequestPayloadTruncated = st.reqBytes > int64(len(st.reqBuf))
-		rec.ResponsePayloadTruncated = st.respBytes > int64(len(st.respBuf))
+		rec.RequestPayloadTruncated = st.reqDecoded > int64(len(st.reqBuf))
+		rec.ResponsePayloadTruncated = st.respDecoded > int64(len(st.respBuf))
 	}
 	baseStart := st.requestSentAt
 	if baseStart.IsZero() {
@@ -498,8 +512,9 @@ func (x *Extractor) finalize(exchangeID string, st *exchangeState, endAt time.Ti
 			v := st.lastTokenAt.Sub(st.firstTokenAt).Seconds() * 1000
 			rec.GenerationMS = &v
 		}
-		chunks := st.chunks
-		rec.Chunks = &chunks
+		if st.captureErr == "" || st.chunks > 0 {
+			rec.Chunks = new(st.chunks)
+		}
 		if len(st.gaps) > 0 {
 			gaps := append([]float64(nil), st.gaps...)
 			sort.Float64s(gaps)
@@ -516,9 +531,8 @@ func (x *Extractor) finalize(exchangeID string, st *exchangeState, endAt time.Ti
 	rec.CacheWriteTokens = st.usage.CacheWrite
 	if st.usage.Output != nil {
 		rec.OutputTokens = st.usage.Output
-	} else {
-		est := int64(st.runes / 4)
-		rec.OutputTokensEstimated = &est
+	} else if st.captureErr == "" {
+		rec.OutputTokensEstimated = new(int64(st.runes / 4))
 	}
 	if st.stream && rec.GenerationMS != nil && *rec.GenerationMS > 0 {
 		var tokens int64
@@ -531,6 +545,7 @@ func (x *Extractor) finalize(exchangeID string, st *exchangeState, endAt time.Ti
 		rec.OutputTPS = &v
 	}
 	rec.Error = computeError(st)
+	rec.CaptureError = st.captureErr
 	return rec
 }
 

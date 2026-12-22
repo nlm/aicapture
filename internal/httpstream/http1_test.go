@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"strings"
 	"testing"
 	"time"
 )
@@ -175,23 +174,6 @@ func TestHTTP1NoContentLengthCloseDelimitedCompletes(t *testing.T) {
 	}
 	if !completed {
 		t.Fatalf("missing body complete in %+v", *events)
-	}
-}
-
-func TestHTTP1UnsupportedContentEncoding(t *testing.T) {
-	events, sink := collectEvents()
-	c := newHTTP1Conn("c1", sink)
-	t0 := time.Unix(5000, 0)
-	c.feed("request", []byte("POST /v1/chat/completions HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n"), t0, 1, "p")
-	c.feed("response", []byte("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n"), t0, 1, "p")
-	foundErr := false
-	for _, ev := range *events {
-		if ev.Kind == EventError && ev.Err != nil && strings.Contains(ev.Err.Error(), "unsupported content-encoding") {
-			foundErr = true
-		}
-	}
-	if !foundErr {
-		t.Fatalf("want unsupported content-encoding error in %+v", *events)
 	}
 }
 

@@ -28,6 +28,9 @@ type Record struct {
 	HasReasoning bool
 	Status       int
 	Error        string
+	// CaptureError says why aicapture could not read the whole exchange. It is
+	// not an API failure.
+	CaptureError string
 
 	RequestBytes  int64
 	ResponseBytes int64

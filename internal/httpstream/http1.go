@@ -119,7 +119,15 @@ type h1Exchange struct {
 	respRemaining  int64
 	respChunk      *chunkedDecoder
 	sse            *SSEParser
-	badEncoding    bool
+	reqBody        bodyStream
+	respBody       bodyStream
+}
+
+// stop releases the exchange's decoders. The request body may still be
+// arriving, but its content no longer matters once the response is over.
+func (ex *h1Exchange) stop() {
+	ex.reqBody.stop()
+	ex.respBody.stop()
 }
 
 type http1Conn struct {
@@ -201,6 +209,9 @@ func (c *http1Conn) parseRequests(at time.Time) {
 				Headers:  map[string][]string(req.Header),
 			}
 			c.emit(ex, EventRequestHeaders, at, func(ev *Event) { ev.Request = meta })
+			if err := ex.reqBody.start(req.Header.Get("Content-Encoding")); err != nil {
+				c.emit(ex, EventDecodeError, at, func(ev *Event) { ev.Err = err })
+			}
 			c.maybeParseResponses(at)
 			mode, length, ferr := framing(req.Header, false, false, hasChunked(req.TransferEncoding))
 			if ferr != nil {
@@ -232,7 +243,7 @@ func (c *http1Conn) parseRequests(at time.Time) {
 			data := append([]byte(nil), c.reqBuf[:take]...)
 			c.reqBuf = c.reqBuf[take:]
 			ex.reqRemaining -= take
-			c.emit(ex, EventRequestBodyChunk, at, func(ev *Event) { ev.Data = data })
+			c.emitBodyChunk(ex, &ex.reqBody, EventRequestBodyChunk, data, at)
 			if ex.reqRemaining == 0 {
 				c.emit(ex, EventRequestBodyComplete, at, nil)
 				c.reqActive = nil
@@ -254,7 +265,7 @@ func (c *http1Conn) parseRequests(at time.Time) {
 			}
 			if len(out) > 0 {
 				data := append([]byte(nil), out...)
-				c.emit(ex, EventRequestBodyChunk, at, func(ev *Event) { ev.Data = data })
+				c.emitBodyChunk(ex, &ex.reqBody, EventRequestBodyChunk, data, at)
 			}
 			if done {
 				c.reqBuf = ex.reqChunk.takeRest()
@@ -299,9 +310,8 @@ func (c *http1Conn) parseResponses(at time.Time) {
 			ex.respHeaderDone = true
 			meta := &ResponseMeta{Status: resp.StatusCode, Headers: map[string][]string(resp.Header)}
 			c.emit(ex, EventResponseHeaders, at, func(ev *Event) { ev.Response = meta })
-			if ce := strings.TrimSpace(resp.Header.Get("Content-Encoding")); ce != "" && !strings.EqualFold(ce, "identity") {
-				ex.badEncoding = true
-				c.emit(ex, EventError, at, func(ev *Event) { ev.Err = fmt.Errorf("unsupported content-encoding: %s", ce) })
+			if err := ex.respBody.start(resp.Header.Get("Content-Encoding")); err != nil {
+				c.emit(ex, EventDecodeError, at, func(ev *Event) { ev.Err = err })
 			}
 			noBody := resp.StatusCode == 204 || resp.StatusCode == 304 || ex.method == "HEAD"
 			mode, length, ferr := framing(resp.Header, true, noBody, hasChunked(resp.TransferEncoding))
@@ -322,7 +332,7 @@ func (c *http1Conn) parseResponses(at time.Time) {
 			if mode == bodyChunked {
 				ex.respChunk = &chunkedDecoder{}
 			}
-			if mt, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type")); err == nil && mt == "text/event-stream" && !ex.badEncoding {
+			if mt, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type")); err == nil && mt == "text/event-stream" {
 				ex.sse = NewSSEParser()
 			}
 		}
@@ -379,8 +389,22 @@ func (c *http1Conn) parseResponses(at time.Time) {
 	}
 }
 
+// emitBodyChunk reports body bytes as sent and returns what they decode to.
+func (c *http1Conn) emitBodyChunk(ex *h1Exchange, body *bodyStream, kind EventKind, wire []byte, at time.Time) []byte {
+	var data []byte
+	var err error
+	c.emit(ex, kind, at, func(ev *Event) {
+		err = body.decode(wire, ev)
+		data = ev.Data
+	})
+	if err != nil {
+		c.emit(ex, EventDecodeError, at, func(ev *Event) { ev.Err = err })
+	}
+	return data
+}
+
 func (c *http1Conn) emitResponseChunk(ex *h1Exchange, data []byte, at time.Time) {
-	c.emit(ex, EventResponseBodyChunk, at, func(ev *Event) { ev.Data = data })
+	data = c.emitBodyChunk(ex, &ex.respBody, EventResponseBodyChunk, data, at)
 	if ex.sse == nil {
 		return
 	}
@@ -398,6 +422,7 @@ func (c *http1Conn) finishResponse(ex *h1Exchange, at time.Time) {
 
 func (c *http1Conn) popFirst() {
 	if len(c.pending) > 0 {
+		c.pending[0].stop()
 		c.pending = c.pending[1:]
 	}
 }
@@ -423,7 +448,7 @@ func (c *http1Conn) close(at time.Time) {
 	}
 	for len(c.pending) > 0 {
 		ex := c.pending[0]
-		c.pending = c.pending[1:]
+		c.popFirst()
 		if ex.respDone {
 			continue
 		}
@@ -440,6 +465,7 @@ func (c *http1Conn) close(at time.Time) {
 func (c *http1Conn) removeExchange(target *h1Exchange) {
 	for i, ex := range c.pending {
 		if ex == target {
+			ex.stop()
 			c.pending = append(c.pending[:i], c.pending[i+1:]...)
 			return
 		}

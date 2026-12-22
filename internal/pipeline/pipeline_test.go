@@ -441,14 +441,14 @@ func TestPipelineErrorThenContinueDoesNotLeak(t *testing.T) {
 	reqBody := `{"model":"m","stream":false}`
 	reqHead := fmt.Sprintf("POST /v1/chat/completions HTTP/1.1\r\nHost: api.openai.com\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", len(reqBody))
 	respBody := `{"choices":[]}`
-	respHead := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: %d\r\n\r\n", len(respBody))
+	respHead := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: nonsense\r\n\r\n"
 	stream := rawRecord(t0, "e1", "request", 0, []byte(reqHead)) +
 		rawRecord(t0.Add(time.Millisecond), "e1", "request", uint64(len(reqHead)), []byte(reqBody)) +
 		rawRecord(t0.Add(2*time.Millisecond), "e1", "response", 0, []byte(respHead)) +
 		rawRecord(t0.Add(3*time.Millisecond), "e1", "response", uint64(len(respHead)), []byte(respBody)) +
 		streamEndRecord(t0.Add(4*time.Millisecond), "e1", 42, "claude")
 	feedStream(t, p, stream)
-	if len(finished) != 1 || !strings.Contains(finished[0].Error, "unsupported content-encoding") {
+	if len(finished) != 1 || !strings.Contains(finished[0].Error, "bad response") {
 		t.Fatalf("finished = %+v", finished)
 	}
 	if len(p.exchangeAgent) != 0 {
