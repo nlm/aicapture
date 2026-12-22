@@ -72,7 +72,8 @@ func TestSmallTerminalBlocksKeysAndRestoresOnResize(t *testing.T) {
 		next := key(t, m, k)
 		if next.view != before.view || next.selected != before.selected || next.filter != before.filter ||
 			next.filtering != before.filtering || next.window != before.window || next.sortField != before.sortField ||
-			next.paused != before.paused || next.help != before.help || next.showDetail != before.showDetail {
+			next.paused != before.paused || next.help != before.help || next.showDetail != before.showDetail ||
+			next.detailOpen != before.detailOpen || next.detailScroll != before.detailScroll {
 			t.Fatalf("small terminal key %q mutated state: %+v", k, next)
 		}
 	}
@@ -132,7 +133,14 @@ func TestFrameResponsiveWidths(t *testing.T) {
 		m.width, m.height = width, 30
 		for v := ViewOverview; v <= ViewCapture; v++ {
 			m.view = v
-			m.showDetail = v == ViewRequests || v == ViewTraffic
+			m.showDetail = v == ViewTraffic
+			m.detailOpen = false
+			if v == ViewRequests {
+				if reqs := m.visibleRequests(); len(reqs) > 0 {
+					m.detailRecord = reqs[0]
+					m.detailOpen = true
+				}
+			}
 			out := m.View()
 			for _, line := range strings.Split(out, "\n") {
 				if w := lipgloss.Width(line); w > width {

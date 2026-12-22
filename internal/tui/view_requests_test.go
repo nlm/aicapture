@@ -27,8 +27,12 @@ func TestRequestsViewDetailAndFormatting(t *testing.T) {
 	if !strings.Contains(out, "crush") || !strings.Contains(out, "claude") || !strings.Contains(out, "240.5ms") {
 		t.Fatalf("requests view:\n%s", out)
 	}
-	m.showDetail = true
-	out = m.viewRequests()
+	m.view = ViewRequests
+	m = m.openDetail()
+	if !m.detailOpen {
+		t.Fatal("openDetail did not open")
+	}
+	out = m.viewRequestDetail()
 	for _, want := range []string{"/v1/messages", "12.01ms", "1.5s", "80"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("detail missing %q:\n%s", want, out)
@@ -68,7 +72,11 @@ func TestRequestsViewEmptyFilterAndOrder(t *testing.T) {
 	if m.itemCount() != 0 {
 		t.Fatalf("itemCount = %d, want 0", m.itemCount())
 	}
-	m.showDetail = true
+	m.view = ViewRequests
+	m = key(t, m, "enter")
+	if m.detailOpen {
+		t.Fatal("enter with no matching requests must not open detail")
+	}
 	if out := m.viewRequests(); !strings.Contains(out, "no requests in window") {
 		t.Fatalf("empty detail view missing placeholder:\n%s", out)
 	}
@@ -122,16 +130,164 @@ func TestRequestsViewExtremeMetricsEstimatedAndSelection(t *testing.T) {
 	if !strings.Contains(out, "pending") || !strings.Contains(out, "!") {
 		t.Fatalf("pending/error markers missing:\n%s", out)
 	}
-	m.showDetail = true
+	m.view = ViewRequests
 	m.selected = 99 // out of range: must clamp coherently to first row
-	out = m.viewRequests()
+	m = m.openDetail()
+	out = m.viewRequestDetail()
 	if !strings.Contains(out, "endpoint=/v1/chat") || !strings.Contains(out, "estimated") || !strings.Contains(out, "pending") {
 		t.Fatalf("detail missing estimated/pending/identity fields:\n%s", out)
 	}
 	if strings.Contains(out, "NaN") || strings.Contains(out, "Inf") {
 		t.Fatalf("detail exposed bad float:\n%s", out)
 	}
-	if !strings.Contains(out, "> ") {
-		t.Fatalf("clamped selection marker missing:\n%s", out)
+	if !strings.Contains(m.viewRequests(), "> ") {
+		t.Fatalf("clamped selection marker missing:\n%s", m.viewRequests())
 	}
+}
+
+func TestRequestDetailOverlayShowsPayloadsAndScrolls(t *testing.T) {
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	lines := make([]string, 0, 50)
+	lines = append(lines, "PROMPT_START")
+	for i := 0; i < 45; i++ {
+		lines = append(lines, "prompt body line")
+	}
+	lines = append(lines, "PROMPT_END")
+	req := metrics.Record{
+		ExchangeID: "ex-42", ConnectionID: "conn-1", StreamID: "1", Protocol: "http/2",
+		StartedAt: now.Add(-time.Minute), Finished: true, Provider: "anthropic", Model: "claude",
+		Host: "api.anthropic.com", Method: "POST", Endpoint: "/v1/messages",
+		PName: "claude", PID: 42, Agent: "claude", Status: 200,
+		RequestPayload:  []byte(strings.Join(lines, "\n")),
+		ResponsePayload: []byte("RESPONSE_BODY"),
+	}
+	ds := &fakeSource{requests: []metrics.Record{req}}
+	m := NewModel(ds, Options{Since: 24 * time.Hour, Now: func() time.Time { return now }, CapturePayloads: true})
+	m.width, m.height = 80, 24
+	m = applyLoad(t, m, m.loadCmd())
+	m = key(t, m, "3")
+	m = key(t, m, "enter")
+	if !m.detailOpen || m.showDetail {
+		t.Fatalf("enter on Requests detailOpen=%v showDetail=%v", m.detailOpen, m.showDetail)
+	}
+	out := m.View()
+	for _, want := range []string{"PROMPT_START", "api.anthropic.com", "POST", "http/2", "ex-42"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("overlay missing %q:\n%s", want, out)
+		}
+	}
+	checkOverlayFrame(t, out, 80, 24)
+	m = key(t, m, "end")
+	out = m.View()
+	if !strings.Contains(out, "PROMPT_END") || !strings.Contains(out, "RESPONSE_BODY") || !strings.Contains(out, "lines ") {
+		t.Fatalf("end did not scroll to payload tail:\n%s", out)
+	}
+	checkOverlayFrame(t, out, 80, 24)
+	m = key(t, m, "home")
+	out = m.View()
+	if !strings.Contains(out, "PROMPT_START") {
+		t.Fatalf("home did not return to top:\n%s", out)
+	}
+	m.selected = 0
+	m = key(t, m, "esc")
+	if m.detailOpen || m.view != ViewRequests || m.selected != 0 {
+		t.Fatalf("esc close state: open=%v view=%v selected=%d", m.detailOpen, m.view, m.selected)
+	}
+	m = key(t, m, "enter")
+	m = key(t, m, "f8")
+	if m.detailOpen {
+		t.Fatal("f8 did not close overlay")
+	}
+	m = key(t, m, "enter")
+	m = key(t, m, "enter")
+	if m.detailOpen {
+		t.Fatal("enter did not close overlay")
+	}
+}
+
+func checkOverlayFrame(t *testing.T, out string, width, height int) {
+	t.Helper()
+	lines := strings.Split(out, "\n")
+	if len(lines) > height {
+		t.Fatalf("overlay height %d exceeds %d", len(lines), height)
+	}
+	for _, line := range lines {
+		if w := lipgloss.Width(line); w > width {
+			t.Fatalf("overlay line width %d exceeds %d: %q", w, width, line)
+		}
+	}
+}
+
+func TestRequestDetailOverlayPayloadStates(t *testing.T) {
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name    string
+		capture bool
+		record  metrics.Record
+		want    []string
+		notWant []string
+	}{
+		{
+			name: "disabled", capture: false,
+			record: metrics.Record{ExchangeID: "e1", StartedAt: now.Add(-time.Minute), Finished: true, RequestPayload: []byte("SECRET_PAYLOAD")},
+			want:   []string{"payload capture disabled"}, notWant: []string{"SECRET_PAYLOAD"},
+		},
+		{
+			name: "truncated", capture: true,
+			record: metrics.Record{ExchangeID: "e1", StartedAt: now.Add(-time.Minute), Finished: true, RequestPayload: []byte("abc"), RequestBytes: 100, RequestPayloadTruncated: true},
+			want:   []string{"truncated: showing 3 of 100 bytes"},
+		},
+		{
+			name: "evicted", capture: true,
+			record: metrics.Record{ExchangeID: "e1", StartedAt: now.Add(-time.Minute), Finished: true, PayloadsEvicted: true},
+			want:   []string{"payload evicted from live memory"},
+		},
+		{
+			name: "empty", capture: true,
+			record: metrics.Record{ExchangeID: "e1", StartedAt: now.Add(-time.Minute), Finished: true},
+			want:   []string{"(empty)"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ds := &fakeSource{requests: []metrics.Record{tc.record}}
+			m := NewModel(ds, Options{Since: 24 * time.Hour, Now: func() time.Time { return now }, CapturePayloads: tc.capture})
+			m.width, m.height = 80, 24
+			m = applyLoad(t, m, m.loadCmd())
+			m = key(t, m, "3")
+			m = key(t, m, "enter")
+			out := m.View()
+			for _, want := range tc.want {
+				if !strings.Contains(out, want) {
+					t.Fatalf("overlay missing %q:\n%s", want, out)
+				}
+			}
+			for _, bad := range tc.notWant {
+				if strings.Contains(out, bad) {
+					t.Fatalf("overlay contains %q:\n%s", bad, out)
+				}
+			}
+		})
+	}
+}
+
+func TestRequestDetailOverlaySanitizesAndWraps(t *testing.T) {
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	payload := "\x1b[31mRED\x1b[0m\x01\x7f" + strings.Repeat("x", 300)
+	ds := &fakeSource{requests: []metrics.Record{{
+		ExchangeID: "e1", StartedAt: now.Add(-time.Minute), Finished: true, RequestPayload: []byte(payload),
+	}}}
+	m := NewModel(ds, Options{Since: 24 * time.Hour, Now: func() time.Time { return now }, CapturePayloads: true})
+	m.width, m.height = 80, 24
+	m = applyLoad(t, m, m.loadCmd())
+	m = key(t, m, "3")
+	m = key(t, m, "enter")
+	out := m.View()
+	if strings.ContainsAny(out, "\x1b\x01\x7f") {
+		t.Fatalf("overlay leaked control bytes: %q", out)
+	}
+	if !strings.Contains(out, "RED") || !strings.Contains(out, "xxxx") {
+		t.Fatalf("sanitized payload text missing:\n%s", out)
+	}
+	checkOverlayFrame(t, out, 80, 24)
 }

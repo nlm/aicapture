@@ -88,6 +88,10 @@ func keyMsg(s string) tea.KeyMsg {
 		return tea.KeyMsg{Type: tea.KeyPgDown}
 	case "backspace":
 		return tea.KeyMsg{Type: tea.KeyBackspace}
+	case "home":
+		return tea.KeyMsg{Type: tea.KeyHome}
+	case "end":
+		return tea.KeyMsg{Type: tea.KeyEnd}
 	case "ctrl+c":
 		return tea.KeyMsg{Type: tea.KeyCtrlC}
 	case "space":
@@ -217,8 +221,8 @@ func TestViewSwitchClearsFilterAndWindowResetsSelection(t *testing.T) {
 	m.selected = 1
 	mm, cmd := m.Update(keyMsg("2"))
 	m = mm.(Model)
-	if m.view != ViewInference || m.filter != "" || m.filterInput != "" || m.selected != 0 || m.showDetail {
-		t.Fatalf("view switch state: view=%v filter=%q input=%q selected=%d detail=%v", m.view, m.filter, m.filterInput, m.selected, m.showDetail)
+	if m.view != ViewInference || m.filter != "" || m.filterInput != "" || m.selected != 0 || m.showDetail || m.detailOpen {
+		t.Fatalf("view switch state: view=%v filter=%q input=%q selected=%d detail=%v detailOpen=%v", m.view, m.filter, m.filterInput, m.selected, m.showDetail, m.detailOpen)
 	}
 	if cmd == nil {
 		t.Fatal("clearing an active filter on view switch should reload")
@@ -286,8 +290,8 @@ func TestDetailToggleIgnoredOnEmptyList(t *testing.T) {
 	m := NewModel(&fakeSource{}, Options{})
 	m = key(t, m, "3")
 	m = key(t, m, "enter")
-	if m.showDetail {
-		t.Fatal("enter on empty Requests must not show detail")
+	if m.detailOpen {
+		t.Fatal("enter on empty Requests must not open detail")
 	}
 	m = key(t, m, "4")
 	m = key(t, m, "f8")
@@ -488,23 +492,24 @@ func TestDetailToggleAndRequestData(t *testing.T) {
 		t.Fatalf("requests = %d, want 3", len(m.requests))
 	}
 	m = key(t, m, "enter")
-	if m.showDetail {
-		t.Fatal("enter on Overview must not show detail")
+	if m.detailOpen {
+		t.Fatal("enter on Overview must not open detail")
 	}
 	m = key(t, m, "3")
 	m = key(t, m, "enter")
-	if !m.showDetail {
-		t.Fatal("enter on Requests should show detail")
+	if !m.detailOpen || m.showDetail {
+		t.Fatal("enter on Requests should open the request detail overlay")
 	}
-	detail := requestDetailView(m.visibleRequests()[0])
+	m.width, m.height = 120, 40
+	out := m.View()
 	for _, want := range []string{"endpoint=", "waterfall", "headers=", "ttft=", "generation=", "total=", "gaps", "upstream failed"} {
-		if !strings.Contains(detail, want) {
-			t.Fatalf("detail view missing %q:\n%s", want, detail)
+		if !strings.Contains(out, want) {
+			t.Fatalf("detail view missing %q:\n%s", want, out)
 		}
 	}
 	m = key(t, m, "f8")
-	if m.showDetail {
-		t.Fatal("f8 on Requests should hide detail")
+	if m.detailOpen {
+		t.Fatal("f8 on Requests should close the detail overlay")
 	}
 	m = key(t, m, "4")
 	m = key(t, m, "f8")
@@ -512,11 +517,11 @@ func TestDetailToggleAndRequestData(t *testing.T) {
 		t.Fatal("f8 on Traffic should show detail")
 	}
 	m = key(t, m, "2")
-	if m.showDetail {
+	if m.showDetail || m.detailOpen {
 		t.Fatal("switching views must reset detail")
 	}
 	m = key(t, m, "enter")
-	if m.showDetail {
+	if m.showDetail || m.detailOpen {
 		t.Fatal("enter on Inference must not show detail")
 	}
 }
@@ -651,8 +656,8 @@ func TestNavigationAndMiscKeys(t *testing.T) {
 		t.Fatalf("view = %v", m.view)
 	}
 	m = key(t, m, "enter")
-	if m.showDetail {
-		t.Fatal("enter outside Requests/Traffic must not show detail")
+	if m.detailOpen {
+		t.Fatal("enter outside Requests/Traffic must not open detail")
 	}
 	mm, cmd := m.Update(keyMsg("r"))
 	m = mm.(Model)

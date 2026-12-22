@@ -50,17 +50,20 @@ type dataMsg struct {
 }
 
 type Model struct {
-	ds          DataSource
-	opts        Options
-	mode        string
-	view        ViewKind
-	window      time.Duration
-	selected    int
-	selectedKey string
-	showDetail  bool
-	help        bool
-	width       int
-	height      int
+	ds           DataSource
+	opts         Options
+	mode         string
+	view         ViewKind
+	window       time.Duration
+	selected     int
+	selectedKey  string
+	showDetail   bool
+	detailOpen   bool
+	detailRecord metrics.Record
+	detailScroll int
+	help         bool
+	width        int
+	height       int
 
 	filter      string
 	filtering   bool
@@ -431,6 +434,9 @@ func (m Model) switchView(v ViewKind) (tea.Model, tea.Cmd) {
 	m.selected = 0
 	m.selectedKey = ""
 	m.showDetail = false
+	m.detailOpen = false
+	m.detailRecord = metrics.Record{}
+	m.detailScroll = 0
 	m.filter = ""
 	m.filterInput = ""
 	if hadFilter {
@@ -444,6 +450,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+		m = m.clampDetailScroll()
 		return m, nil
 	case tickMsg:
 		m.now = time.Time(msg)
@@ -464,6 +471,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.engines = msg.engines
 		m.err = nil
 		m = m.clampSelection()
+		if m.detailOpen {
+			m = m.refreshDetailRecord()
+		}
+		m = m.clampDetailScroll()
 		return m, nil
 	case tea.KeyMsg:
 		if m.tooSmall() {
@@ -479,6 +490,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, tea.Quit
 			}
 			return m.handleFilterKey(msg)
+		}
+		if m.detailOpen {
+			return m.handleDetailKey(msg)
 		}
 		switch msg.String() {
 		case "q", "ctrl+c", "f10":
@@ -534,7 +548,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m = m.syncSelectionKey()
 		case "enter", "f8":
-			if (m.view == ViewRequests || m.view == ViewTraffic) && (m.showDetail || m.itemCount() > 0) {
+			if m.view == ViewRequests {
+				if m.itemCount() > 0 {
+					return m.openDetail(), nil
+				}
+			} else if m.view == ViewTraffic && (m.showDetail || m.itemCount() > 0) {
 				m.showDetail = !m.showDetail
 			}
 		case "/", "f4":

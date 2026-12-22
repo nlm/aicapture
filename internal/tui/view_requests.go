@@ -226,15 +226,25 @@ func requestDetailView(r metrics.Record) string {
 	}
 	pidComm := fmt.Sprintf("%d/%s", r.PID, requestOrDash(r.PName))
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("agent=%s pid/comm=%s endpoint=%s provider/model=%s stream=%s status=%s\n",
-		requestOrDash(r.Agent), pidComm, requestOrDash(r.Endpoint),
+	b.WriteString(fmt.Sprintf("agent=%s pid/comm=%s host=%s endpoint=%s provider/model=%s stream=%s status=%s\n",
+		requestOrDash(r.Agent), pidComm, requestOrDash(r.Host), requestOrDash(r.Endpoint),
 		requestOrDash(r.Provider)+"/"+requestOrDash(r.Model), stream, requestStatus(r)))
+	b.WriteString(fmt.Sprintf("method=%s protocol=%s reasoning=%v stop_reason=%s\n",
+		requestOrDash(r.Method), requestOrDash(r.Protocol), r.HasReasoning, requestOrDash(r.StopReason)))
+	b.WriteString(fmt.Sprintf("exchange=%s connection=%s stream_id=%s\n",
+		requestOrDash(r.ExchangeID), requestOrDash(r.ConnectionID), requestOrDash(r.StreamID)))
 	b.WriteString(fmt.Sprintf("waterfall headers=%s ttft=%s generation=%s total=%s\n",
 		requestMillis(r.HeadersMS), requestMillis(r.TTFTMS),
 		requestMillis(r.GenerationMS), requestMillis(r.TotalMS)))
-	b.WriteString(fmt.Sprintf("gaps p50=%s p95=%s max=%s chunks=%s\n",
+	b.WriteString(fmt.Sprintf("gaps p50=%s p95=%s max=%s chunks=%s output_tps=%s\n",
 		requestMillis(r.GapP50MS), requestMillis(r.GapP95MS), requestMillis(r.GapMaxMS),
-		requestChunks(r.Chunks)))
+		requestChunks(r.Chunks), requestRate(r.OutputTPS)))
+	b.WriteString(fmt.Sprintf("bytes request=%s response=%s\n",
+		formatBytes(r.RequestBytes), formatBytes(r.ResponseBytes)))
+	b.WriteString(fmt.Sprintf("started=%s request_sent=%s response_headers=%s first_token=%s last_token=%s end=%s\n",
+		requestDetailTimestamp(r.StartedAt), requestDetailTimestamp(r.RequestSentAt),
+		requestDetailTimestamp(r.ResponseHeadersAt), requestDetailTimestamp(r.FirstTokenAt),
+		requestDetailTimestamp(r.LastTokenAt), requestDetailTimestamp(r.EndAt)))
 	inTok := requestCount(r.InputTokens)
 	if r.OutputTokensEstimated != nil {
 		est := requestCount(r.OutputTokensEstimated)
@@ -257,8 +267,15 @@ func requestDetailView(r metrics.Record) string {
 	return b.String()
 }
 
+func requestRate(p *float64) string {
+	if p == nil {
+		return "-"
+	}
+	return formatRate(*p)
+}
+
 // viewRequests renders the live request feed: newest-first rows with fixed
-// column widths, selection, optional detail pane, and compact shared formatting.
+// column widths, selection, filtering, and compact shared formatting.
 func (m Model) viewRequests() string {
 	reqs := m.visibleRequests()
 	var b strings.Builder
@@ -272,9 +289,6 @@ func (m Model) viewRequests() string {
 	}
 	budget := m.contentHeight()
 	fixed := 2 // title + column header
-	if m.showDetail {
-		fixed += 8 // detail pane plus its box borders
-	}
 	avail := budget - fixed
 	if avail < 1 {
 		avail = 1
@@ -304,21 +318,6 @@ func (m Model) viewRequests() string {
 			line = slowStyle.Render(line)
 		}
 		b.WriteString(line + "\n")
-	}
-	if m.showDetail {
-		idx := m.selected
-		if idx < 0 {
-			idx = 0
-		}
-		if idx >= len(reqs) {
-			idx = len(reqs) - 1
-		}
-		b.WriteString("\n")
-		detail := strings.TrimSuffix(requestDetailView(reqs[idx]), "\n")
-		if w := m.width - 4; w > 0 {
-			detail = clipDetailLines(detail, w)
-		}
-		b.WriteString(detailBoxStyle.Render(detail))
 	}
 	return b.String()
 }

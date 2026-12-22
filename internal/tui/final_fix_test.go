@@ -98,7 +98,14 @@ func TestFrameFitsAllViewsAndHelpAtMinimumSizes(t *testing.T) {
 			for _, help := range []bool{false, true} {
 				m.view = v
 				m.help = help
-				m.showDetail = !help && (v == ViewRequests || v == ViewTraffic)
+				m.showDetail = !help && v == ViewTraffic
+				m.detailOpen = false
+				if !help && v == ViewRequests {
+					if reqs := m.visibleRequests(); len(reqs) > 0 {
+						m.detailRecord = reqs[0]
+						m.detailOpen = true
+					}
+				}
 				out := m.View()
 				lines := strings.Split(out, "\n")
 				if len(lines) > height {
@@ -114,7 +121,7 @@ func TestFrameFitsAllViewsAndHelpAtMinimumSizes(t *testing.T) {
 						t.Fatalf("view %v help=%v at %dx%d missing %q:\n%s", v, help, width, height, want, out)
 					}
 				}
-				if !help && (v == ViewRequests || v == ViewTraffic) {
+				if !help && v == ViewTraffic {
 					if !strings.Contains(stripANSI(out), "> ") {
 						t.Fatalf("view %v detail frame missing selection at %dx%d:\n%s", v, width, height, out)
 					}
@@ -123,6 +130,7 @@ func TestFrameFitsAllViewsAndHelpAtMinimumSizes(t *testing.T) {
 		}
 		m.help = false
 		m.showDetail = false
+		m.detailOpen = false
 	}
 }
 
@@ -313,8 +321,8 @@ func TestSelectionKeyStableAcrossTopInsert(t *testing.T) {
 	m = key(t, m, "3")
 	m = key(t, m, "down")
 	m = key(t, m, "enter")
-	if m.selectedKey != "req:r2" || m.selected != 1 || !m.showDetail {
-		t.Fatalf("initial request selection key=%q idx=%d detail=%v", m.selectedKey, m.selected, m.showDetail)
+	if m.selectedKey != "req:r2" || m.selected != 1 || !m.detailOpen {
+		t.Fatalf("initial request selection key=%q idx=%d detailOpen=%v", m.selectedKey, m.selected, m.detailOpen)
 	}
 	newest := metrics.Record{ExchangeID: "r0", Agent: "c", Provider: "p", Model: "model-new", Endpoint: "/new", StartedAt: now, Finished: true}
 	mm, _ := m.Update(dataMsg{requests: append([]metrics.Record{newest}, baseReqs...)})
@@ -388,8 +396,8 @@ func TestSelectionResetsOnFilterSortAndViewSwitch(t *testing.T) {
 		t.Fatalf("filter reset selection idx=%d key=%q view=%v", m.selected, m.selectedKey, m.view)
 	}
 	m = key(t, m, "2")
-	if m.selected != 0 || m.selectedKey != "" || m.showDetail {
-		t.Fatalf("view switch reset selection idx=%d key=%q detail=%v", m.selected, m.selectedKey, m.showDetail)
+	if m.selected != 0 || m.selectedKey != "" || m.showDetail || m.detailOpen {
+		t.Fatalf("view switch reset selection idx=%d key=%q detail=%v detailOpen=%v", m.selected, m.selectedKey, m.showDetail, m.detailOpen)
 	}
 	aggs := []live.AggregateRow{
 		{Agent: "a", Provider: "p", Model: "m", Count: 1, TTFTP95: ptrF(10)},

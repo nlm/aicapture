@@ -545,8 +545,9 @@ Keys:
 | --- | --- |
 | `1`..`5` | Switch to Overview / Inference / Requests / Traffic / Capture |
 | `Tab` / `Shift+Tab`, `F2` | Cycle views |
-| Up / Down, `j` / `k`, PgUp / PgDn | Move selection |
-| `Enter` / `F8` | Toggle detail pane (Requests, Traffic) |
+| Up / Down, `j` / `k`, PgUp / PgDn | Move selection; scroll full-screen request detail when open |
+| `Home` / `End` | Jump request detail to top / bottom |
+| `Enter` / `F8` | Open full-screen request detail (Requests); toggle detail pane (Traffic) |
 | `/` / `F4` | Filter active view (`Enter` applies, `Esc` cancels) |
 | `c` | Clear the active filter |
 | `w` / `F6` | Cycle window `15m` -> `1h` -> `24h` |
@@ -554,7 +555,7 @@ Keys:
 | `p` / `F7` | Pause/resume view refresh (capture continues) |
 | `r` / `F5` | Refresh now |
 | `?` / `F1` | Toggle help overlay |
-| `Esc` | Close help overlay |
+| `Esc` | Close help or request detail overlay |
 | `q` / `F10` / `Ctrl+C` | Quit |
 
 ### `aicapture doctor`

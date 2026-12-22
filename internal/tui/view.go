@@ -67,6 +67,8 @@ func (m Model) View() string {
 		content = m.helpView()
 	} else if !m.modeAllows(m.view) {
 		content = disabledView(fmt.Sprintf("%s view is disabled in %s mode", m.view, m.mode))
+	} else if m.detailOpen {
+		content = m.viewRequestDetail()
 	} else {
 		switch m.view {
 		case ViewOverview:
@@ -569,7 +571,7 @@ func (m Model) footerView() string {
 		)
 	case ViewRequests:
 		hints = append(hints,
-			struct{ key, label string }{"enter", "detail"},
+			struct{ key, label string }{"enter", "request detail"},
 			struct{ key, label string }{"/", "filter"},
 			struct{ key, label string }{"c", "clear"},
 			struct{ key, label string }{"w", "window"},
@@ -615,9 +617,10 @@ func (m Model) helpView() string {
 		"",
 		"1..5              Switch Overview / Inference / Requests / Traffic / Capture",
 		"Tab / Shift+Tab   Next / previous view (F2 next)",
-		"Up/Down j/k       Move selection",
-		"PgUp / PgDn       Move selection 10 rows",
-		"Enter / F8        Toggle detail pane (Requests, Traffic)",
+		"Up/Down j/k       Move selection; scroll request detail",
+		"PgUp / PgDn       Move selection 10 rows; request detail page",
+		"Home / End        Jump request detail to top / bottom",
+		"Enter / F8        Full-screen request detail (Requests); detail pane (Traffic)",
 		"/ / F4            Filter active view",
 		"c                 Clear filter",
 		"w / F6            Cycle window 15m -> 1h -> 24h",
@@ -625,7 +628,7 @@ func (m Model) helpView() string {
 		"p / F7            Pause / resume refresh",
 		"r / F5            Refresh now",
 		"? / F1            Toggle help overlay",
-		"Esc               Close help overlay",
+		"Esc               Close help or request detail overlay",
 		"q / F10 / Ctrl+C  Quit",
 	}
 	if m.width > 0 {
@@ -677,9 +680,6 @@ func (m Model) visibleRange(total int) (int, int) {
 	switch m.view {
 	case ViewRequests:
 		avail -= 1 + 1 + 1 // title, header, range line
-		if m.showDetail {
-			avail -= 10
-		}
 	case ViewTraffic:
 		avail -= 1 + 1 + 1
 		if m.showDetail {
