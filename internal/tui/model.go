@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"math"
+	"sort"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -187,6 +189,160 @@ func (m Model) itemCount() int {
 	default:
 		return 0
 	}
+}
+
+type agentSummary struct {
+	Name               string
+	Matched            bool
+	Active             int
+	ReqPerMin          int
+	TokPerSec          float64
+	TTFTP50            *float64
+	ErrorPct           float64
+	TrafficBytesPerMin int64
+}
+
+func finiteFloat(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+// recordGenerationSeconds returns the generation time of a record in seconds,
+// preferring the recorded generation duration and falling back to total minus
+// TTFT when both are present.
+func recordGenerationSeconds(r metrics.Record) float64 {
+	if r.GenerationMS != nil && finiteFloat(*r.GenerationMS) && *r.GenerationMS > 0 {
+		return *r.GenerationMS / 1000
+	}
+	if r.TotalMS != nil && r.TTFTMS != nil &&
+		finiteFloat(*r.TotalMS) && finiteFloat(*r.TTFTMS) && *r.TotalMS > *r.TTFTMS {
+		return (*r.TotalMS - *r.TTFTMS) / 1000
+	}
+	return 0
+}
+
+func medianFloat64(vals []float64) float64 {
+	if len(vals) == 0 {
+		return 0
+	}
+	sorted := append([]float64(nil), vals...)
+	sort.Float64s(sorted)
+	mid := len(sorted) / 2
+	if len(sorted)%2 == 0 {
+		return (sorted[mid-1] + sorted[mid]) / 2
+	}
+	return sorted[mid]
+}
+
+// agentSummaries aggregates inference and traffic activity per agent profile
+// or observed agent name for the Overview view. Profiles with no traffic are
+// included so idle configured agents remain visible.
+func (m Model) agentSummaries(now time.Time) []agentSummary {
+	if now.IsZero() {
+		now = m.currentNow()
+	}
+	type agentAcc struct {
+		name       string
+		matched    bool
+		active     int
+		reqLastMin int
+		finished   int
+		errors     int
+		ttfts      []float64
+		outTokens  float64
+		genSeconds float64
+		traffic    int64
+	}
+	byName := make(map[string]*agentAcc)
+	get := func(name string) *agentAcc {
+		if name == "" {
+			name = "unattributed"
+		}
+		a := byName[name]
+		if a == nil {
+			a = &agentAcc{name: name}
+			byName[name] = a
+		}
+		return a
+	}
+	for _, p := range m.profiles {
+		if p.Name == "" {
+			continue
+		}
+		a := get(p.Name)
+		a.matched = p.Enabled
+	}
+	oneMinuteAgo := now.Add(-time.Minute)
+	for _, r := range m.requests {
+		a := get(r.Agent)
+		if !r.Finished {
+			a.active++
+		} else {
+			a.finished++
+			if r.Error != "" {
+				a.errors++
+			}
+			if !r.StartedAt.IsZero() && !r.StartedAt.Before(oneMinuteAgo) && !r.StartedAt.After(now) {
+				a.reqLastMin++
+			}
+		}
+		if r.TTFTMS != nil && finiteFloat(*r.TTFTMS) {
+			a.ttfts = append(a.ttfts, *r.TTFTMS)
+		}
+		if r.Stream {
+			if gen := recordGenerationSeconds(r); gen > 0 {
+				var tokens int64
+				if r.OutputTokens != nil {
+					tokens = *r.OutputTokens
+				} else if r.OutputTokensEstimated != nil {
+					tokens = *r.OutputTokensEstimated
+				}
+				if tokens > 0 {
+					a.outTokens += float64(tokens)
+				}
+				a.genSeconds += gen
+			}
+		}
+	}
+	for _, f := range m.flows {
+		a := get(f.Agent)
+		if !f.LastSeen.IsZero() && !f.LastSeen.Before(oneMinuteAgo) && !f.LastSeen.After(now) {
+			a.traffic += f.BytesOut + f.BytesIn
+		}
+	}
+	out := make([]agentSummary, 0, len(byName))
+	for _, a := range byName {
+		s := agentSummary{
+			Name:               a.name,
+			Matched:            a.matched,
+			Active:             a.active,
+			ReqPerMin:          a.reqLastMin,
+			TrafficBytesPerMin: a.traffic,
+		}
+		if a.genSeconds > 0 {
+			s.TokPerSec = a.outTokens / a.genSeconds
+		}
+		if len(a.ttfts) > 0 {
+			p50 := medianFloat64(a.ttfts)
+			s.TTFTP50 = &p50
+		}
+		if a.finished > 0 {
+			s.ErrorPct = float64(a.errors) / float64(a.finished)
+		}
+		out = append(out, s)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Active != out[j].Active {
+			return out[i].Active > out[j].Active
+		}
+		if out[i].ReqPerMin != out[j].ReqPerMin {
+			return out[i].ReqPerMin > out[j].ReqPerMin
+		}
+		if out[i].TokPerSec != out[j].TokPerSec {
+			return out[i].TokPerSec > out[j].TokPerSec
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
 }
 
 func nextWindow(cur time.Duration) time.Duration {

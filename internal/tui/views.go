@@ -45,12 +45,8 @@ func prevView(v ViewKind) ViewKind {
 	return ViewKind(n - 1)
 }
 
-// Temporary view placeholders until Tasks 3-7 replace each view with its full
+// Temporary view placeholders until Tasks 4-7 replace each view with its full
 // renderer.
-func (m Model) viewOverview() string {
-	return viewStub(ViewOverview)
-}
-
 func (m Model) viewInference() string {
 	return viewStub(ViewInference)
 }

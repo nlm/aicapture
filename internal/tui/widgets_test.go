@@ -29,7 +29,7 @@ func TestHtopWidgetsAndHelp(t *testing.T) {
 	}
 	m := loaded(t, ds, now)
 	v := m.View()
-	for _, want := range []string{"REQ", "ERR", "TTFT", "TOK", "PROCS", "F1", "F10", "[" + windowLabel(m.window) + "]"} {
+	for _, want := range []string{"REQ", "ERR", "TTFT", "TOK", "AGENTS", "F1", "F10", "[" + windowLabel(m.window) + "]"} {
 		if !strings.Contains(v, want) {
 			t.Fatalf("view missing widget %q:\n%s", want, v)
 		}
@@ -107,15 +107,15 @@ func TestTrafficControlsAndDashboardWidgets(t *testing.T) {
 		}},
 	}
 	m := loaded(t, ds, now)
+	m = key(t, m, "4")
+	if m.view != ViewTraffic {
+		t.Fatalf("view = %v", m.view)
+	}
 	v := m.View()
 	for _, want := range []string{"EXT", "LAT", "TOP", "PROBES", "ERRORS", "ACTIVE"} {
 		if !strings.Contains(v, want) {
 			t.Fatalf("dashboard missing %q:\n%s", want, v)
 		}
-	}
-	m = key(t, m, "4")
-	if m.view != ViewTraffic {
-		t.Fatalf("view = %v", m.view)
 	}
 	m = key(t, m, "enter")
 	if !m.showDetail {

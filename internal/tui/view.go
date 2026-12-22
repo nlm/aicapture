@@ -51,13 +51,15 @@ func (m Model) View() string {
 	var b strings.Builder
 	b.WriteString(m.headerView())
 	b.WriteString("\n")
-	b.WriteString(m.uvMeterView())
-	b.WriteString("\n")
-	b.WriteString(m.uvTimelineView())
-	b.WriteString("\n")
-	if !m.help {
-		b.WriteString(m.uvDashboardView())
+	if m.view != ViewOverview {
+		b.WriteString(m.uvMeterView())
 		b.WriteString("\n")
+		b.WriteString(m.uvTimelineView())
+		b.WriteString("\n")
+		if !m.help {
+			b.WriteString(m.uvDashboardView())
+			b.WriteString("\n")
+		}
 	}
 	if m.help {
 		b.WriteString(m.helpView())

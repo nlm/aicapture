@@ -1,0 +1,412 @@
+package tui
+
+import (
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"time"
+)
+
+// overviewMillis formats a millisecond value using the shared duration
+// formatter, guarding non-finite and overflowing inputs.
+func overviewMillis(ms float64) string {
+	if !finiteFloat(ms) || ms <= 0 {
+		return formatDuration(0)
+	}
+	maxMillis := float64(math.MaxInt64) / float64(time.Millisecond)
+	if ms > maxMillis {
+		ms = maxMillis
+	}
+	return formatDuration(time.Duration(ms * float64(time.Millisecond)))
+}
+
+// viewOverview renders the btop-style pulse: global meters, per-agent rows,
+// activity sparklines, top providers/models, top external endpoints, and the
+// capture health strip.
+func (m Model) viewOverview() string {
+	now := m.now
+	if now.IsZero() {
+		now = m.currentNow()
+	}
+	var b strings.Builder
+	b.WriteString(headerStyle.Render("Overview") + "\n")
+	b.WriteString(m.overviewMetersView())
+	b.WriteString("\n")
+	b.WriteString(m.overviewAgentsView(now))
+	b.WriteString("\n")
+	b.WriteString(m.overviewPulseView(now))
+	b.WriteString("\n")
+	b.WriteString(m.overviewTopProvidersView())
+	b.WriteString("\n")
+	b.WriteString(m.overviewTopEndpointsView())
+	b.WriteString("\n")
+	b.WriteString(m.overviewCaptureHealthView())
+	return b.String()
+}
+
+func (m Model) overviewMetersView() string {
+	s := m.collectSummary()
+	var captured int64
+	for _, f := range m.flows {
+		captured += f.BytesOut + f.BytesIn
+	}
+	errFrac := 0.0
+	if s.total > 0 {
+		errFrac = float64(s.errors) / float64(s.total)
+	}
+	ttft := "-"
+	if s.ttftN > 0 {
+		ttft = overviewMillis(s.avgTTFT)
+	}
+	var b strings.Builder
+	b.WriteString(headerStyle.Render("GLOBAL ["+windowLabel(m.window)+"]") + "\n")
+	b.WriteString(fmt.Sprintf("REQ %s  ERR %s (%s)  STREAM %s  PEND %s  BYTES %s\n",
+		formatCount(int64(s.total)),
+		formatCount(int64(s.errors)),
+		formatPercent(errFrac),
+		formatCount(int64(s.stream)),
+		formatCount(int64(s.pending)),
+		formatBytes(captured)))
+	b.WriteString(fmt.Sprintf("TOK in=%s out=%s  TTFT %s  TPS %s\n",
+		formatCount(s.inTok),
+		formatCount(s.outTok),
+		ttft,
+		formatRate(s.avgTPS)))
+	return b.String()
+}
+
+func (m Model) overviewAgentsView(now time.Time) string {
+	summaries := m.agentSummaries(now)
+	var b strings.Builder
+	b.WriteString(headerStyle.Render("AGENTS") + "\n")
+	if len(summaries) == 0 {
+		b.WriteString(dimStyle.Render("no agents observed in window") + "\n")
+		return b.String()
+	}
+	b.WriteString(fmt.Sprintf("%-14s %-5s %6s %7s %10s %9s %6s %12s\n",
+		"AGENT", "MATCH", "ACTIVE", "REQ/MIN", "TOK/S", "TTFT p50", "ERR%", "TRAFFIC/MIN"))
+	for _, s := range summaries {
+		matched := "-"
+		if s.Matched {
+			matched = "*"
+		}
+		ttft := "-"
+		if s.TTFTP50 != nil {
+			ttft = overviewMillis(*s.TTFTP50)
+		}
+		b.WriteString(fmt.Sprintf("%-14s %-5s %6s %7s %10s %9s %6s %12s\n",
+			s.Name,
+			matched,
+			formatCount(int64(s.Active)),
+			formatCount(int64(s.ReqPerMin)),
+			formatRate(s.TokPerSec),
+			ttft,
+			formatPercent(s.ErrorPct),
+			formatBytes(s.TrafficBytesPerMin)))
+	}
+	return b.String()
+}
+
+func (m Model) ttftBuckets(now time.Time, width int) []int {
+	out := make([]int, width)
+	if width <= 0 || m.window <= 0 || now.IsZero() {
+		return out
+	}
+	start := now.Add(-m.window)
+	span := now.Sub(start)
+	if span <= 0 {
+		return out
+	}
+	sums := make([]float64, width)
+	counts := make([]int, width)
+	for _, r := range m.requests {
+		if r.TTFTMS == nil || !finiteFloat(*r.TTFTMS) || *r.TTFTMS < 0 {
+			continue
+		}
+		if r.StartedAt.Before(start) || r.StartedAt.After(now) {
+			continue
+		}
+		idx := int(r.StartedAt.Sub(start) * time.Duration(width) / span)
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= width {
+			idx = width - 1
+		}
+		sums[idx] += *r.TTFTMS
+		counts[idx]++
+	}
+	avgs := make([]float64, width)
+	maxAvg := 0.0
+	for i := range avgs {
+		if counts[i] > 0 {
+			avgs[i] = sums[i] / float64(counts[i])
+			if avgs[i] > maxAvg {
+				maxAvg = avgs[i]
+			}
+		}
+	}
+	if maxAvg <= 0 {
+		return out
+	}
+	for i, v := range avgs {
+		if v <= 0 {
+			continue
+		}
+		level := int(v/maxAvg*8 + 0.5)
+		if level < 1 {
+			level = 1
+		}
+		if level > 8 {
+			level = 8
+		}
+		out[i] = level
+	}
+	return out
+}
+
+func (m Model) overviewPulseView(now time.Time) string {
+	graphWidth := 24
+	if m.width > 0 {
+		graphWidth = m.width / 3
+		if graphWidth < 12 {
+			graphWidth = 12
+		}
+		if graphWidth > 40 {
+			graphWidth = 40
+		}
+	}
+	pulseModel := m
+	if pulseModel.now.IsZero() {
+		pulseModel.now = now
+	}
+	reqs, errs, toks := pulseModel.timelineBuckets(graphWidth)
+	ttfts := pulseModel.ttftBuckets(now, graphWidth)
+	var b strings.Builder
+	b.WriteString(headerStyle.Render("PULSE ["+windowLabel(m.window)+"]") + "\n")
+	rows := []struct {
+		label string
+		vals  []int
+	}{
+		{"REQ", reqs},
+		{"ERR", errs},
+		{"TOK", toks},
+		{"TTFT", ttfts},
+	}
+	for _, row := range rows {
+		b.WriteString(fmt.Sprintf("%-5s %s\n", row.label, sparkline(row.vals)))
+	}
+	return b.String()
+}
+
+type overviewProviderRow struct {
+	key           string
+	count         int
+	errors        int
+	inTok, outTok int64
+	ttftSum       float64
+	ttftN         int
+	genTokens     float64
+	genSeconds    float64
+}
+
+func (m Model) overviewTopProvidersView() string {
+	byKey := make(map[string]*overviewProviderRow)
+	for _, r := range m.requests {
+		prov := r.Provider
+		if prov == "" {
+			prov = "-"
+		}
+		modelName := r.Model
+		if modelName == "" {
+			modelName = "-"
+		}
+		key := prov + "/" + modelName
+		g := byKey[key]
+		if g == nil {
+			g = &overviewProviderRow{key: key}
+			byKey[key] = g
+		}
+		g.count++
+		if r.Error != "" || r.Status >= 400 {
+			g.errors++
+		}
+		if r.InputTokens != nil {
+			g.inTok += *r.InputTokens
+		}
+		if r.OutputTokens != nil {
+			g.outTok += *r.OutputTokens
+		} else if r.OutputTokensEstimated != nil {
+			g.outTok += *r.OutputTokensEstimated
+		}
+		if r.TTFTMS != nil && finiteFloat(*r.TTFTMS) && *r.TTFTMS >= 0 {
+			g.ttftSum += *r.TTFTMS
+			g.ttftN++
+		}
+		if r.Stream {
+			if gen := recordGenerationSeconds(r); gen > 0 {
+				g.genSeconds += gen
+				if r.OutputTokens != nil {
+					g.genTokens += float64(*r.OutputTokens)
+				} else if r.OutputTokensEstimated != nil {
+					g.genTokens += float64(*r.OutputTokensEstimated)
+				}
+			}
+		}
+	}
+	rows := make([]overviewProviderRow, 0, len(byKey))
+	for _, g := range byKey {
+		rows = append(rows, *g)
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].count != rows[j].count {
+			return rows[i].count > rows[j].count
+		}
+		return rows[i].key < rows[j].key
+	})
+	if len(rows) > 5 {
+		rows = rows[:5]
+	}
+	var b strings.Builder
+	b.WriteString(headerStyle.Render("TOP PROVIDERS / MODELS") + "\n")
+	if len(rows) == 0 {
+		b.WriteString(dimStyle.Render("no requests in window") + "\n")
+		return b.String()
+	}
+	b.WriteString(fmt.Sprintf("%-28s %6s %6s %10s %10s %9s\n",
+		"PROVIDER/MODEL", "REQ", "ERR%", "TOK in/out", "TTFT", "TOK/S"))
+	for _, g := range rows {
+		errFrac := 0.0
+		if g.count > 0 {
+			errFrac = float64(g.errors) / float64(g.count)
+		}
+		ttft := "-"
+		if g.ttftN > 0 {
+			ttft = overviewMillis(g.ttftSum / float64(g.ttftN))
+		}
+		toks := "-"
+		if g.inTok > 0 || g.outTok > 0 {
+			toks = formatCount(g.inTok) + "/" + formatCount(g.outTok)
+		}
+		tps := "-"
+		if g.genSeconds > 0 {
+			tps = formatRate(g.genTokens / g.genSeconds)
+		}
+		b.WriteString(fmt.Sprintf("%-28s %6s %6s %10s %10s %9s\n",
+			g.key,
+			formatCount(int64(g.count)),
+			formatPercent(errFrac),
+			toks,
+			ttft,
+			tps))
+	}
+	return b.String()
+}
+
+type overviewEndpointRow struct {
+	name  string
+	flows int
+	bytes int64
+}
+
+func (m Model) overviewTopEndpointsView() string {
+	byName := make(map[string]*overviewEndpointRow)
+	for _, f := range m.flows {
+		name := f.Host
+		if name == "" && len(f.DNSNames) > 0 {
+			name = f.DNSNames[0]
+		}
+		if name == "" {
+			name = f.RemoteAddr
+		}
+		if name == "" {
+			name = "-"
+		}
+		g := byName[name]
+		if g == nil {
+			g = &overviewEndpointRow{name: name}
+			byName[name] = g
+		}
+		g.flows++
+		g.bytes += f.BytesOut + f.BytesIn
+	}
+	rows := make([]overviewEndpointRow, 0, len(byName))
+	for _, g := range byName {
+		rows = append(rows, *g)
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].bytes != rows[j].bytes {
+			return rows[i].bytes > rows[j].bytes
+		}
+		return rows[i].name < rows[j].name
+	})
+	if len(rows) > 5 {
+		rows = rows[:5]
+	}
+	var b strings.Builder
+	b.WriteString(headerStyle.Render("TOP EXTERNAL ENDPOINTS") + "\n")
+	if len(rows) == 0 {
+		b.WriteString(dimStyle.Render("no external traffic flows in window") + "\n")
+		return b.String()
+	}
+	b.WriteString(fmt.Sprintf("%-34s %6s %10s\n", "ENDPOINT", "FLOWS", "BYTES"))
+	for _, g := range rows {
+		b.WriteString(fmt.Sprintf("%-34s %6s %10s\n",
+			g.name,
+			formatCount(int64(g.flows)),
+			formatBytes(g.bytes)))
+	}
+	return b.String()
+}
+
+func (m Model) overviewCaptureHealthView() string {
+	var b strings.Builder
+	b.WriteString(headerStyle.Render("CAPTURE HEALTH") + "\n")
+	if len(m.profiles) == 0 {
+		b.WriteString(dimStyle.Render("Profiles: none configured") + "\n")
+	} else {
+		parts := make([]string, 0, len(m.profiles))
+		for _, p := range m.profiles {
+			name := p.Name
+			if name == "" {
+				name = "-"
+			}
+			state := "disabled"
+			if p.Enabled {
+				state = "enabled"
+			}
+			detail := fmt.Sprintf("%s %s pids=%s", name, state, formatCount(int64(len(p.MatchedPIDs))))
+			if p.ProbeState != "" {
+				detail += " probe=" + p.ProbeState
+			}
+			if p.LastError != "" {
+				detail += " err=" + p.LastError
+			}
+			parts = append(parts, detail)
+		}
+		b.WriteString("Profiles: " + strings.Join(parts, " | ") + "\n")
+	}
+	if len(m.engines) == 0 {
+		b.WriteString(dimStyle.Render("Engines: none reported") + "\n")
+	} else {
+		parts := make([]string, 0, len(m.engines))
+		for _, e := range m.engines {
+			name := e.Name
+			if name == "" {
+				name = "-"
+			}
+			state := e.State
+			if state == "" {
+				state = "unknown"
+			}
+			detail := name + "=" + state
+			if e.Detail != "" {
+				detail += " (" + e.Detail + ")"
+			}
+			parts = append(parts, detail)
+		}
+		b.WriteString("Engines: " + strings.Join(parts, " | ") + "\n")
+	}
+	return b.String()
+}
