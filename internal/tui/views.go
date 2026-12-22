@@ -45,12 +45,8 @@ func prevView(v ViewKind) ViewKind {
 	return ViewKind(n - 1)
 }
 
-// Temporary view placeholders until Tasks 6-7 replace each view with its full
-// renderer.
-func (m Model) viewTraffic() string {
-	return viewStub(ViewTraffic)
-}
-
+// Temporary view placeholder until Task 7 replaces the capture view with its
+// full renderer.
 func (m Model) viewCapture() string {
 	return viewStub(ViewCapture)
 }

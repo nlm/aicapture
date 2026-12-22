@@ -125,7 +125,7 @@ func TestTrafficControlsAndDashboardWidgets(t *testing.T) {
 	if len(flows) != 1 {
 		t.Fatalf("visible flows = %d, want 1", len(flows))
 	}
-	detail := flowDetailView(flows[0])
+	detail := m.trafficDetailView(flows[0])
 	for _, want := range []string{"Local: 10.0.0.2:55555", "api.scaleway.ai", "203.0.113.9:443", "crush", "other"} {
 		if !strings.Contains(detail, want) {
 			t.Fatalf("flow detail missing %q:\n%s", want, detail)
