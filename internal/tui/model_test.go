@@ -496,8 +496,8 @@ func TestDetailToggleAndRequestData(t *testing.T) {
 	if !m.showDetail {
 		t.Fatal("enter on Requests should show detail")
 	}
-	detail := detailView(m.visibleRequests()[0])
-	for _, want := range []string{"sent", "headers", "first token", "last token", "end", "gaps", "upstream failed"} {
+	detail := requestDetailView(m.visibleRequests()[0])
+	for _, want := range []string{"endpoint=", "waterfall", "headers=", "ttft=", "generation=", "total=", "gaps", "upstream failed"} {
 		if !strings.Contains(detail, want) {
 			t.Fatalf("detail view missing %q:\n%s", want, detail)
 		}
@@ -817,9 +817,6 @@ func TestAggregateSortAndHelpers(t *testing.T) {
 	}
 	if fmtInt64Ptr(nil) != "-" || fmtNumPtr(nil) != "-" || fmtMSPtr(nil) != "-" || fmtTime(time.Time{}) != "-" {
 		t.Fatal("nil formatting expected '-'")
-	}
-	if got := formatLiveRow(metrics.Record{}); !strings.Contains(got, "-/- -[0]") {
-		t.Fatalf("empty live row = %q", got)
 	}
 }
 
