@@ -7,16 +7,20 @@ import (
 	"io"
 	"math"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
 	"aicapture/internal/config"
+	"aicapture/internal/flowspy"
 	"aicapture/internal/live"
+	"aicapture/internal/probes"
 	"aicapture/internal/profiles"
 	"aicapture/internal/tui"
 )
@@ -177,7 +181,97 @@ func prepareTUI(configPath string, selected []string) (config.Config, *profiles.
 	if err != nil {
 		return config.Config{}, nil, nil, err
 	}
-	return cfg, set, profiles.NewMatcher(set, procFS{}), nil
+	return cfg, set, profiles.NewMatcher(set, profiles.ProcFS{}), nil
+}
+
+const (
+	tuiModeAll       = "all"
+	tuiModeInference = "inference"
+	tuiModeTraffic   = "traffic"
+)
+
+type tuiTrafficSink struct {
+	store *live.Store
+}
+
+func (s tuiTrafficSink) Emit(f live.Flow) {
+	if s.store != nil {
+		s.store.UpsertFlow(f)
+	}
+}
+
+func (tuiTrafficSink) Done() <-chan struct{} { return nil }
+
+func (tuiTrafficSink) Close(context.Context) error { return nil }
+
+type engineStatusBoard struct {
+	mu      sync.Mutex
+	store   *live.Store
+	probes  []live.EngineStatus
+	flow    *live.EngineStatus
+	extra   map[string]live.EngineStatus
+	extraOp []string
+}
+
+func newEngineStatusBoard(store *live.Store) *engineStatusBoard {
+	return &engineStatusBoard{store: store, extra: make(map[string]live.EngineStatus)}
+}
+
+func (b *engineStatusBoard) publishLocked() {
+	if b.store == nil {
+		return
+	}
+	out := make([]live.EngineStatus, 0, len(b.probes)+len(b.extraOp)+1)
+	out = append(out, b.probes...)
+	for _, name := range b.extraOp {
+		out = append(out, b.extra[name])
+	}
+	if b.flow != nil {
+		out = append(out, *b.flow)
+	}
+	b.store.SetEngineStatuses(out)
+}
+
+func (b *engineStatusBoard) SetProbes(statuses []probes.Status) {
+	converted := make([]live.EngineStatus, 0, len(statuses))
+	for _, st := range statuses {
+		state := "ok"
+		detail := ""
+		switch {
+		case st.Skipped:
+			state = "disabled"
+			detail = st.LastError
+		case st.LastError != "":
+			state = "error"
+			detail = st.LastError
+		case !st.Running:
+			state = "error"
+			detail = "not running"
+		}
+		converted = append(converted, live.EngineStatus{Name: st.Name, State: state, Detail: detail})
+	}
+	b.mu.Lock()
+	b.probes = converted
+	b.publishLocked()
+	b.mu.Unlock()
+}
+
+func (b *engineStatusBoard) SetFlow(state, detail string) {
+	b.mu.Lock()
+	status := live.EngineStatus{Name: "flow", State: state, Detail: detail}
+	b.flow = &status
+	b.publishLocked()
+	b.mu.Unlock()
+}
+
+func (b *engineStatusBoard) SetExtra(name, state, detail string) {
+	b.mu.Lock()
+	if _, ok := b.extra[name]; !ok {
+		b.extraOp = append(b.extraOp, name)
+	}
+	b.extra[name] = live.EngineStatus{Name: name, State: state, Detail: detail}
+	b.publishLocked()
+	b.mu.Unlock()
 }
 
 func runTUICmd(args []string, stdout, stderr io.Writer) int {
@@ -186,10 +280,16 @@ func runTUICmd(args []string, stdout, stderr io.Writer) int {
 	configPath := fs.String("config", "", "config file path")
 	var profileFlag multiFlag
 	fs.Var(&profileFlag, "profile", "profile to enable (repeatable or comma-separated)")
+	modeFlag := fs.String("mode", tuiModeAll, "tui mode: all, inference, or traffic")
 	sinceStr := fs.String("since", "15m", "initial time window")
 	resetConnections := fs.Bool("reset-connections", false, "reset existing TLS connections of gotls binaries after probe startup")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	mode := *modeFlag
+	if mode != tuiModeAll && mode != tuiModeInference && mode != tuiModeTraffic {
+		fmt.Fprintf(stderr, "aicapture tui: invalid mode %q: must be all, inference, or traffic\n", mode)
+		return 1
 	}
 	since, err := ParseSince(*sinceStr)
 	if err != nil {
@@ -205,23 +305,62 @@ func runTUICmd(args []string, stdout, stderr io.Writer) int {
 		cfg.ResetConnections = true
 	}
 	liveStore := live.New(live.Options{MaxAge: 24 * time.Hour})
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
+	board := newEngineStatusBoard(liveStore)
+	flowEnabled := mode != tuiModeInference
+	captureEnabled := mode != tuiModeTraffic
+
+	var collector *flowspy.Collector
+	if flowEnabled {
+		collector = newTrafficCollector(set, matcher, tuiTrafficSink{store: liveStore})
+	} else {
+		board.SetFlow("disabled", "traffic capture disabled by --mode inference")
+	}
+
 	hooks := captureHooks{
 		OnUpdate: liveStore.Save,
 		OnOps:    func(ev live.OpEvent) { liveStore.AddOp(ev) },
+		OnStatus: board.SetProbes,
+		OnInference: func(pid int64, remote netip.AddrPort, agent string) {
+			if collector != nil {
+				collector.MarkInference(pid, remote, agent)
+			}
+		},
 	}
-	go func() {
-		defer close(done)
-		if err := runCapture(ctx, cfg, set, matcher, discardSink{}, hooks, io.Discard); err != nil {
-			liveStore.AddOp(live.OpEvent{Time: time.Now(), Level: "error", Probe: "watch", Code: "capture_error", Message: err.Error()})
-		}
-	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	if captureEnabled {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := runCapture(ctx, cfg, set, matcher, discardSink{}, hooks, io.Discard); err != nil {
+				liveStore.AddOp(live.OpEvent{Time: time.Now(), Level: "error", Probe: "watch", Code: "capture_error", Message: err.Error()})
+				board.SetExtra("inference", "error", err.Error())
+			}
+		}()
+	}
+	if flowEnabled {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			src, err := flowSourceFactory()
+			if err != nil {
+				emitFlowOp(hooks.OnOps, io.Discard, "error", "collector_error", err.Error())
+				board.SetFlow("error", err.Error())
+				return
+			}
+			emitFlowOp(hooks.OnOps, io.Discard, "info", "collector_started", "flow collector started")
+			board.SetFlow("ok", "flow collector started")
+			if err := runFlowSource(ctx, src, collector, matcher, hooks.OnOps, io.Discard); err != nil {
+				board.SetFlow("error", err.Error())
+			}
+		}()
+	}
 	defer func() {
 		cancel()
-		<-done
+		wg.Wait()
 	}()
-	model := tui.NewModel(tui.NewLiveSource(liveStore), tui.Options{Since: since})
+	model := tui.NewModel(tui.NewLiveSource(liveStore), tui.Options{Since: since, Mode: mode})
 	if _, err := tea.NewProgram(model, tea.WithAltScreen()).Run(); err != nil {
 		fmt.Fprintf(stderr, "aicapture tui: %v\n", err)
 		return 1

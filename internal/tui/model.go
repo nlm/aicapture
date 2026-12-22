@@ -26,6 +26,7 @@ type flowSource interface {
 type Options struct {
 	Since time.Duration
 	Now   func() time.Time
+	Mode  string
 }
 
 type tickMsg time.Time
@@ -41,6 +42,7 @@ type dataMsg struct {
 type Model struct {
 	ds         DataSource
 	opts       Options
+	mode       string
 	tab        int
 	window     time.Duration
 	selected   int
@@ -72,8 +74,17 @@ var windowPresets = []time.Duration{
 
 var sortFields = []string{"ttft_p95", "total_p50", "tps_p50", "errors", "count"}
 
+func normalizeMode(mode string) string {
+	switch mode {
+	case "inference", "traffic":
+		return mode
+	default:
+		return "all"
+	}
+}
+
 func NewModel(ds DataSource, opts Options) Model {
-	m := Model{ds: ds, opts: opts, window: opts.Since}
+	m := Model{ds: ds, opts: opts, mode: normalizeMode(opts.Mode), window: opts.Since}
 	if m.window <= 0 {
 		m.window = 15 * time.Minute
 	}

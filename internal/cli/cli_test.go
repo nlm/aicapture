@@ -7,6 +7,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"aicapture/internal/live"
+	"aicapture/internal/probes"
 )
 
 func writeEmptyConfig(t *testing.T) string {
@@ -149,5 +152,97 @@ func TestCaptureSinkFlagOverridesInvalidConfigSink(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "exited during startup") {
 		t.Fatalf("capture did not proceed to startup with --sink json: %q", stderr.String())
+	}
+}
+
+func TestCaptureModeValidation(t *testing.T) {
+	t.Setenv("LANGFUSE_HOST", "")
+	t.Setenv("LANGFUSE_PUBLIC_KEY", "")
+	t.Setenv("LANGFUSE_SECRET_KEY", "")
+
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"capture", "--mode", "bogus", "--config", writeEmptyConfig(t)}, &stdout, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), "mode") {
+		t.Fatalf("bogus capture mode exit=%d stderr=%q", code, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = Run([]string{"capture", "--mode", "traffic", "--sink", "langfuse", "--config", writeEmptyConfig(t)}, &stdout, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), "langfuse") || !strings.Contains(stderr.String(), "inference-only") {
+		t.Fatalf("traffic langfuse sink exit=%d stderr=%q", code, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	cfgLangfuse := writeCLIConfig(t, "sink = \"langfuse\"\n")
+	code = Run([]string{"capture", "--mode", "traffic", "--config", cfgLangfuse}, &stdout, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), "inference-only") {
+		t.Fatalf("traffic config langfuse exit=%d stderr=%q", code, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = Run([]string{"tui", "--mode", "bogus", "--config", writeEmptyConfig(t)}, &stdout, &stderr)
+	if code != 1 && code != 2 {
+		t.Fatalf("bogus tui mode exit=%d, want 1 or 2 (stderr=%q)", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "mode") {
+		t.Fatalf("bogus tui mode stderr=%q", stderr.String())
+	}
+}
+
+func TestPrepareTUIMatcherScopesCurrentProcess(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := writeCLIConfig(t, "[profiles.selftest]\nenabled = true\nexecutables = [\""+exe+"\"]\n")
+	_, _, matcher, err := prepareTUI(cfgPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, pid := range matcher.ScopePIDs() {
+		if pid == int64(os.Getpid()) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("ScopePIDs = %v, missing current pid %d", matcher.ScopePIDs(), os.Getpid())
+	}
+}
+
+func TestEngineStatusBoard(t *testing.T) {
+	st := live.New(live.Options{})
+	board := newEngineStatusBoard(st)
+	board.SetProbes([]probes.Status{
+		{Name: "tls", Running: true},
+		{Name: "gnutls", Skipped: true, LastError: "not built"},
+	})
+	board.SetFlow("ok", "flow collector started")
+	statuses := st.EngineStatuses()
+	byName := make(map[string]live.EngineStatus, len(statuses))
+	for _, s := range statuses {
+		byName[s.Name] = s
+	}
+	if byName["tls"].State != "ok" || byName["gnutls"].State != "disabled" || byName["gnutls"].Detail != "not built" {
+		t.Fatalf("probe statuses = %+v", statuses)
+	}
+	if byName["flow"].State != "ok" || byName["flow"].Detail != "flow collector started" {
+		t.Fatalf("flow status = %+v", statuses)
+	}
+	board.SetFlow("error", "BTF missing")
+	statuses = st.EngineStatuses()
+	byName = make(map[string]live.EngineStatus, len(statuses))
+	for _, s := range statuses {
+		byName[s.Name] = s
+	}
+	if byName["flow"].State != "error" || byName["flow"].Detail != "BTF missing" {
+		t.Fatalf("flow error status = %+v", statuses)
+	}
+	if byName["tls"].State != "ok" {
+		t.Fatalf("probe statuses lost after flow update: %+v", statuses)
 	}
 }

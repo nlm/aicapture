@@ -618,3 +618,30 @@ func TestLiveSourceDelegates(t *testing.T) {
 		t.Fatalf("ListFlows = %+v", flows)
 	}
 }
+
+func TestModeBadgeAndDisabledPlaceholders(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	all := NewModel(&fakeSource{}, Options{Since: time.Hour, Now: func() time.Time { return now }})
+	if all.mode != "all" || !strings.Contains(all.View(), "mode:all") {
+		t.Fatalf("default mode view missing badge:\n%s", all.View())
+	}
+
+	traffic := NewModel(&fakeSource{}, Options{Since: time.Hour, Now: func() time.Time { return now }, Mode: "traffic"})
+	v := traffic.View()
+	if !strings.Contains(v, "mode:traffic") || !strings.Contains(v, "disabled") || !strings.Contains(v, "traffic mode") {
+		t.Fatalf("traffic mode view missing badge/placeholder:\n%s", v)
+	}
+	mm, _ := traffic.Update(keyMsg("4"))
+	traffic = mm.(Model)
+	if strings.Contains(traffic.View(), "Inference views are disabled") {
+		t.Fatalf("audit tab should stay enabled in traffic mode:\n%s", traffic.View())
+	}
+
+	inference := NewModel(&fakeSource{}, Options{Since: time.Hour, Now: func() time.Time { return now }, Mode: "inference"})
+	mm, _ = inference.Update(keyMsg("4"))
+	inference = mm.(Model)
+	v = inference.View()
+	if !strings.Contains(v, "mode:inference") || !strings.Contains(v, "disabled") || !strings.Contains(v, "inference mode") {
+		t.Fatalf("inference mode audit view missing badge/placeholder:\n%s", v)
+	}
+}

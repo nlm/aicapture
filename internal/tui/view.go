@@ -64,13 +64,25 @@ func (m Model) View() string {
 	} else {
 		switch m.tab {
 		case 0:
-			b.WriteString(m.viewLive())
+			if m.mode == "traffic" {
+				b.WriteString(disabledView("Inference views are disabled in traffic mode"))
+			} else {
+				b.WriteString(m.viewLive())
+			}
 		case 1:
-			b.WriteString(m.viewAggregate())
+			if m.mode == "traffic" {
+				b.WriteString(disabledView("Inference views are disabled in traffic mode"))
+			} else {
+				b.WriteString(m.viewAggregate())
+			}
 		case 2:
 			b.WriteString(m.viewOps())
 		case 3:
-			b.WriteString(m.viewAudit())
+			if m.mode == "inference" {
+				b.WriteString(disabledView("Traffic view is disabled in inference mode"))
+			} else {
+				b.WriteString(m.viewAudit())
+			}
 		}
 	}
 	if m.err != nil {
@@ -82,6 +94,10 @@ func (m Model) View() string {
 	b.WriteString("\n")
 	b.WriteString(m.footerView())
 	return b.String()
+}
+
+func disabledView(msg string) string {
+	return headerStyle.Render("Disabled") + "\n" + dimStyle.Render(msg) + "\n"
 }
 
 func (m Model) smallTerminalView() string {
@@ -139,6 +155,7 @@ func (m Model) statusBar() string {
 		"watch: " + m.watchAge(),
 		"probes: " + m.probeStatuses(),
 		tabName,
+		"mode:" + m.mode,
 		"window " + windowLabel(m.window),
 		"filter " + filter,
 	}

@@ -9,7 +9,6 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -17,6 +16,7 @@ import (
 	"aicapture/internal/config"
 	"aicapture/internal/connreset"
 	"aicapture/internal/ecapture"
+	"aicapture/internal/flowspy"
 	"aicapture/internal/jsonsink"
 	"aicapture/internal/langfuse"
 	"aicapture/internal/live"
@@ -24,12 +24,20 @@ import (
 	"aicapture/internal/pipeline"
 	"aicapture/internal/probes"
 	"aicapture/internal/profiles"
+	"aicapture/internal/trafficsink"
 )
 
 const (
 	captureShutdownTimeout = 5 * time.Second
 	jsonQueueSize          = 256
+
+	captureModeInference = "inference"
+	captureModeTraffic   = "traffic"
 )
+
+// flowSourceFactory constructs the flow collector source. Tests replace it
+// with a fake source.
+var flowSourceFactory = flowspy.NewBPFSource
 
 type SupervisorRunner interface {
 	Run(ctx context.Context, records chan<- ecapture.Record) error
@@ -106,67 +114,37 @@ func (discardSink) Emit(metrics.Record)         {}
 func (discardSink) Done() <-chan struct{}       { return nil }
 func (discardSink) Close(context.Context) error { return nil }
 
-// procFS reads host-namespace process metadata from /proc.
-type procFS struct{}
-
-func (procFS) Lookup(pid int64) (profiles.ProcInfo, bool) {
-	if pid <= 0 {
-		return profiles.ProcInfo{}, false
-	}
-	base := fmt.Sprintf("/proc/%d", pid)
-	raw, err := os.ReadFile(base + "/stat")
-	if err != nil {
-		return profiles.ProcInfo{}, false
-	}
-	line := string(raw)
-	left := strings.IndexByte(line, '(')
-	right := strings.LastIndexByte(line, ')')
-	if left < 0 || right < left {
-		return profiles.ProcInfo{}, false
-	}
-	comm := line[left+1 : right]
-	rest := strings.Fields(line[right+1:])
-	if len(rest) < 2 {
-		return profiles.ProcInfo{}, false
-	}
-	ppid, err := strconv.ParseInt(rest[1], 10, 64)
-	if err != nil {
-		ppid = 0
-	}
-	info := profiles.ProcInfo{PID: pid, PPID: ppid, Comm: comm}
-	if exe, err := os.Readlink(base + "/exe"); err == nil {
-		info.Exe = strings.TrimSuffix(exe, " (deleted)")
-	}
-	if cg, err := os.ReadFile(base + "/cgroup"); err == nil {
-		info.Cgroup = parseCgroupPath(string(cg))
-	}
-	return info, true
+// trafficSink receives live flow updates.
+type trafficSink interface {
+	Emit(live.Flow)
+	Done() <-chan struct{}
+	Close(context.Context) error
 }
 
-func parseCgroupPath(text string) string {
-	var fallback string
-	for _, line := range strings.Split(text, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		parts := strings.SplitN(line, ":", 3)
-		if len(parts) < 3 {
-			continue
-		}
-		path := strings.TrimSpace(parts[2])
-		if path == "" {
-			continue
-		}
-		if parts[0] == "0" && parts[1] == "" {
-			return path
-		}
-		if fallback == "" {
-			fallback = path
-		}
-	}
-	return fallback
+type trafficWriterSink struct {
+	w    *trafficsink.Writer
+	warn io.Writer
 }
+
+func newTrafficSink(out, warn io.Writer) trafficSink {
+	return &trafficWriterSink{w: trafficsink.NewWriter(out, jsonQueueSize), warn: warn}
+}
+
+func (s *trafficWriterSink) Emit(f live.Flow) {
+	if !s.w.Enqueue(f) && s.w.Err() == nil && s.warn != nil {
+		fmt.Fprintf(s.warn, "warning: traffic sink queue full; dropped flow %s\n", f.FlowID)
+	}
+}
+
+func (s *trafficWriterSink) Done() <-chan struct{} { return s.w.Done() }
+
+func (s *trafficWriterSink) Close(ctx context.Context) error { return s.w.Close(ctx) }
+
+type discardTrafficSink struct{}
+
+func (discardTrafficSink) Emit(live.Flow)              {}
+func (discardTrafficSink) Done() <-chan struct{}       { return nil }
+func (discardTrafficSink) Close(context.Context) error { return nil }
 
 func runCaptureCmd(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("capture", flag.ContinueOnError)
@@ -174,6 +152,7 @@ func runCaptureCmd(args []string, stdout, stderr io.Writer) int {
 	configPath := fs.String("config", "", "config file path")
 	var profileFlag multiFlag
 	fs.Var(&profileFlag, "profile", "profile to enable (repeatable or comma-separated)")
+	modeFlag := fs.String("mode", captureModeInference, "capture mode: inference or traffic")
 	sinkFlag := fs.String("sink", "", "capture sink: json or langfuse")
 	langfuseHost := fs.String("langfuse-host", "", "Langfuse host override (langfuse sink)")
 	_ = fs.Bool("foreground", true, "run in foreground")
@@ -182,6 +161,11 @@ func runCaptureCmd(args []string, stdout, stderr io.Writer) int {
 	resetConnections := fs.Bool("reset-connections", false, "reset existing TLS connections of gotls binaries after probe startup")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	mode := *modeFlag
+	if mode != captureModeInference && mode != captureModeTraffic {
+		fmt.Fprintf(stderr, "aicapture capture: invalid mode %q: must be inference or traffic\n", mode)
+		return 1
 	}
 	cfg, err := resolveConfig(*configPath)
 	if err != nil {
@@ -204,8 +188,12 @@ func runCaptureCmd(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "aicapture capture: %v\n", err)
 		return 1
 	}
+	if mode == captureModeTraffic && cfg.Sink == config.SinkLangfuse {
+		fmt.Fprintln(stderr, "aicapture capture: sink langfuse is inference-only; traffic mode requires --sink json")
+		return 1
+	}
 	var lfSettings config.LangfuseSettings
-	if cfg.Sink == config.SinkLangfuse {
+	if mode == captureModeInference && cfg.Sink == config.SinkLangfuse {
 		lfSettings, err = config.ResolveLangfuse(*langfuseHost, cfg, os.Getenv)
 		if err != nil {
 			fmt.Fprintf(stderr, "aicapture capture: %v\n", err)
@@ -217,7 +205,27 @@ func runCaptureCmd(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "aicapture capture: %v\n", err)
 		return 1
 	}
-	matcher := profiles.NewMatcher(set, procFS{})
+	matcher := profiles.NewMatcher(set, profiles.ProcFS{})
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if mode == captureModeTraffic {
+		sink := newTrafficSink(stdout, stderr)
+		signal.Ignore(syscall.SIGPIPE)
+		var opsStderr io.Writer = io.Discard
+		if cfg.Verbose {
+			opsStderr = stderr
+		}
+		runErr := runTraffic(ctx, set, matcher, sink, nil, opsStderr)
+		closeCode := closeCaptureSink(sink, stderr)
+		if runErr != nil {
+			fmt.Fprintf(stderr, "aicapture capture: %v\n", runErr)
+			fmt.Fprintln(stderr, "run 'aicapture doctor' to diagnose capability and probe failures")
+			return 1
+		}
+		return closeCode
+	}
 
 	var sink captureSink
 	switch cfg.Sink {
@@ -235,8 +243,6 @@ func runCaptureCmd(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	runErr := runCapture(ctx, cfg, set, matcher, sink, captureHooks{}, stderr)
 	closeCode := closeCaptureSink(sink, stderr)
 	if runErr != nil {
@@ -247,7 +253,11 @@ func runCaptureCmd(args []string, stdout, stderr io.Writer) int {
 	return closeCode
 }
 
-func closeCaptureSink(sink captureSink, stderr io.Writer) int {
+type sinkCloser interface {
+	Close(context.Context) error
+}
+
+func closeCaptureSink(sink sinkCloser, stderr io.Writer) int {
 	closeCtx, cancel := context.WithTimeout(context.Background(), captureShutdownTimeout)
 	defer cancel()
 	err := sink.Close(closeCtx)
@@ -261,6 +271,84 @@ func closeCaptureSink(sink captureSink, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "aicapture capture: close sink: %v\n", err)
 	}
 	return 1
+}
+
+func newTrafficCollector(set *profiles.Set, matcher *profiles.Matcher, sink trafficSink) *flowspy.Collector {
+	cfg := flowspy.CollectorConfig{
+		Attribute: func(pid int64, comm string) string {
+			if matcher == nil {
+				return ""
+			}
+			return matcher.Attribute(pid, comm)
+		},
+		ProvidersFor: func(agent string) (map[string]string, []string) {
+			if set == nil {
+				return nil, nil
+			}
+			return set.EffectiveProviders(agent), set.EffectiveEndpoints(agent)
+		},
+	}
+	return flowspy.NewCollector(cfg, func(f live.Flow) {
+		if sink != nil {
+			sink.Emit(f)
+		}
+	})
+}
+
+func emitFlowOp(onOps func(live.OpEvent), stderr io.Writer, level, code, message string) {
+	ev := live.OpEvent{Time: time.Now(), Level: level, Probe: "flow", Code: code, Message: message}
+	if onOps != nil {
+		onOps(ev)
+	}
+	if stderr != nil {
+		fmt.Fprintln(stderr, formatOpsLine(ev.Time, ev.Level, ev.Probe, ev.Code, ev.Message))
+	}
+}
+
+func runFlowSource(ctx context.Context, src flowspy.Source, collector *flowspy.Collector, matcher *profiles.Matcher, onOps func(live.OpEvent), stderr io.Writer) error {
+	if src == nil {
+		return errors.New("flowspy: nil source")
+	}
+	defer src.Close()
+	scope := func() []int64 {
+		if matcher == nil {
+			return nil
+		}
+		return matcher.ScopePIDs()
+	}
+	if err := collector.Run(ctx, src, scope); err != nil {
+		emitFlowOp(onOps, stderr, "error", "collector_error", err.Error())
+		return err
+	}
+	return nil
+}
+
+func runTraffic(ctx context.Context, set *profiles.Set, matcher *profiles.Matcher, sink trafficSink, onOps func(live.OpEvent), stderr io.Writer) error {
+	if sink == nil {
+		sink = discardTrafficSink{}
+	}
+	if stderr == nil {
+		stderr = io.Discard
+	}
+	collector := newTrafficCollector(set, matcher, sink)
+	src, err := flowSourceFactory()
+	if err != nil {
+		emitFlowOp(onOps, stderr, "error", "collector_error", err.Error())
+		return err
+	}
+	emitFlowOp(onOps, stderr, "info", "collector_started", "flow collector started")
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if done := sink.Done(); done != nil {
+		go func() {
+			select {
+			case <-done:
+				cancel()
+			case <-runCtx.Done():
+			}
+		}()
+	}
+	return runFlowSource(runCtx, src, collector, matcher, onOps, stderr)
 }
 
 func captureOpsEmitter(cfg config.Config, hooks captureHooks, stderr io.Writer) func(live.OpEvent) {

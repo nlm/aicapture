@@ -20,6 +20,7 @@ import (
 
 	"aicapture/internal/config"
 	"aicapture/internal/ecapture"
+	"aicapture/internal/flowspy"
 	"aicapture/internal/langfuse"
 	"aicapture/internal/metrics"
 	"aicapture/internal/profiles"
@@ -150,7 +151,7 @@ func TestCaptureCommandFailsWithDoctorHint(t *testing.T) {
 	bin := writeFakeEcapture(t, "ecapture", "case \"$*\" in *--help*) echo '--text-raw --text-source pcapng'; exit 0;; esac\nexit 1\n")
 	cfgPath := writeCLIConfig(t, "ecapture_bin = \""+bin+"\"\n")
 	var stdout, stderr bytes.Buffer
-	code := Run([]string{"capture", "--config", cfgPath}, &stdout, &stderr)
+	code := Run([]string{"capture", "--mode", "inference", "--config", cfgPath}, &stdout, &stderr)
 	if code != 1 {
 		t.Fatalf("capture exit=%d stderr=%q", code, stderr.String())
 	}
@@ -447,5 +448,126 @@ func TestCaptureLoopLangfuseFailureReported(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "langfuse export error") {
 		t.Fatalf("stderr missing export error: %q", stderr.String())
+	}
+}
+
+type fakeFlowSource struct {
+	events []flowspy.SocketEvent
+	scopes [][]int64
+	closed bool
+}
+
+func (f *fakeFlowSource) Run(ctx context.Context, emit func(flowspy.SocketEvent)) error {
+	for _, ev := range f.events {
+		emit(ev)
+	}
+	return nil
+}
+
+func (f *fakeFlowSource) SetScope(pids []int64) error {
+	f.scopes = append(f.scopes, append([]int64(nil), pids...))
+	return nil
+}
+
+func (f *fakeFlowSource) Close() error {
+	f.closed = true
+	return nil
+}
+
+type fakeProcLookup struct {
+	procs map[int64]profiles.ProcInfo
+}
+
+func (f fakeProcLookup) Lookup(pid int64) (profiles.ProcInfo, bool) {
+	p, ok := f.procs[pid]
+	return p, ok
+}
+
+func (f fakeProcLookup) List() []profiles.ProcInfo {
+	out := make([]profiles.ProcInfo, 0, len(f.procs))
+	for _, p := range f.procs {
+		out = append(out, p)
+	}
+	return out
+}
+
+func TestTrafficSinkFlowInput(t *testing.T) {
+	oldFactory := flowSourceFactory
+	t.Cleanup(func() { flowSourceFactory = oldFactory })
+
+	src := &fakeFlowSource{events: []flowspy.SocketEvent{{
+		Kind:       flowspy.EventSend,
+		Time:       time.Unix(100, 0),
+		PID:        42,
+		Comm:       "crush",
+		Protocol:   "tcp",
+		LocalAddr:  netip.MustParseAddrPort("10.0.0.2:55555"),
+		RemoteAddr: netip.MustParseAddrPort("203.0.113.9:443"),
+		Bytes:      123,
+	}}}
+	flowSourceFactory = func() (flowspy.Source, error) { return src, nil }
+
+	cfg := config.Defaults()
+	set, err := profiles.Resolve(cfg, []string{"crush"}, func(string) (string, error) { return "", os.ErrNotExist })
+	if err != nil {
+		t.Fatal(err)
+	}
+	matcher := profiles.NewMatcher(set, fakeProcLookup{procs: map[int64]profiles.ProcInfo{
+		42: {PID: 42, PPID: 1, Comm: "crush", Exe: "/usr/local/bin/crush"},
+	}})
+
+	var stdout, stderr bytes.Buffer
+	sink := newTrafficSink(&stdout, &stderr)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := runTraffic(ctx, set, matcher, sink, nil, io.Discard); err != nil {
+		t.Fatalf("runTraffic = %v", err)
+	}
+	if err := sink.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("stdout lines = %d: %q (stderr=%q)", len(lines), stdout.String(), stderr.String())
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &obj); err != nil {
+		t.Fatalf("stdout line not JSON: %v: %q", err, lines[0])
+	}
+	if obj["schema"] != "aicapture.traffic.v1" || obj["agent"] != "crush" || obj["bytes_out"] != float64(123) {
+		t.Fatalf("traffic record = %v", obj)
+	}
+	if len(src.scopes) == 0 {
+		t.Fatal("SetScope was never called")
+	}
+	found := false
+	for _, pid := range src.scopes[len(src.scopes)-1] {
+		if pid == 42 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("scope = %v, want pid 42", src.scopes[len(src.scopes)-1])
+	}
+	if !src.closed {
+		t.Fatal("source not closed")
+	}
+}
+
+func TestCaptureTrafficCollectorStartFailure(t *testing.T) {
+	oldFactory := flowSourceFactory
+	t.Cleanup(func() { flowSourceFactory = oldFactory })
+	flowSourceFactory = func() (flowspy.Source, error) { return nil, errors.New("BTF missing") }
+
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"capture", "--mode", "traffic", "--config", writeEmptyConfig(t)}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("traffic capture exit=%d stderr=%q", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "BTF missing") {
+		t.Fatalf("stderr missing collector error: %q", stderr.String())
+	}
+	if strings.Contains(stdout.String(), "aicapture.traffic.v1") {
+		t.Fatalf("unexpected traffic output on failure: %q", stdout.String())
 	}
 }
