@@ -291,6 +291,10 @@ func TestRequestDetailOverlaySanitizesAndWraps(t *testing.T) {
 		t.Fatalf("sanitized payload text missing:\n%s", out)
 	}
 	checkOverlayFrame(t, out, 80, 24)
+	plain := strings.Join(requestDetailLines(m.detailRecord, true, 80), "\n")
+	if strings.ContainsAny(plain, "\x1b\x01\x7f") {
+		t.Fatalf("plain detail lines leaked control bytes: %q", plain)
+	}
 }
 
 func TestRequestDetailOverlaySanitizesMetadata(t *testing.T) {
@@ -362,5 +366,108 @@ func TestRequestDetailOverlayCachesWrappedLines(t *testing.T) {
 		if w := lipgloss.Width(line); w > 60 {
 			t.Fatalf("resized cached line width %d exceeds 60: %q", w, line)
 		}
+	}
+}
+
+func TestHelpOverlayKeepsRequestDetailWordingAtMinimumWidth(t *testing.T) {
+	m := NewModel(&fakeSource{}, Options{})
+	m.width, m.height = 80, 24
+	m.help = true
+	out := stripANSI(m.helpView())
+	var line string
+	for _, l := range strings.Split(out, "\n") {
+		if strings.Contains(l, "Enter / F8") {
+			line = l
+			break
+		}
+	}
+	if line == "" {
+		t.Fatalf("help missing Enter / F8 line:\n%s", out)
+	}
+	for _, want := range []string{"full-screen", "(Requests)", "inline", "pane", "(Traffic)"} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("Enter / F8 help line missing %q: %q", want, line)
+		}
+	}
+	if strings.Contains(line, "…") {
+		t.Fatalf("Enter / F8 help line is clipped at 80 columns: %q", line)
+	}
+}
+
+func TestHelpOverlayBlocksDetailOpenAndEscClosesHelpFirst(t *testing.T) {
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	ds := &fakeSource{requests: []metrics.Record{{
+		ExchangeID: "e1", StartedAt: now.Add(-time.Minute), Finished: true,
+	}}}
+	m := NewModel(ds, Options{Since: 24 * time.Hour, Now: func() time.Time { return now }})
+	m.width, m.height = 80, 24
+	m = applyLoad(t, m, m.loadCmd())
+	m = key(t, m, "3")
+	m = key(t, m, "?")
+	if !m.help {
+		t.Fatal("help did not open")
+	}
+	for _, k := range []string{"enter", "f8"} {
+		m = key(t, m, k)
+		if m.detailOpen || !m.help {
+			t.Fatalf("%s while help open: help=%v detailOpen=%v", k, m.help, m.detailOpen)
+		}
+	}
+	m = key(t, m, "esc")
+	if m.help || m.detailOpen {
+		t.Fatalf("esc with help open: help=%v detailOpen=%v", m.help, m.detailOpen)
+	}
+
+	m.detailRecord = m.requests[0]
+	m.detailOpen = true
+	m.help = true
+	m = key(t, m, "esc")
+	if m.help || !m.detailOpen {
+		t.Fatalf("esc should close visible help before hidden detail: help=%v detailOpen=%v", m.help, m.detailOpen)
+	}
+	m = key(t, m, "esc")
+	if m.detailOpen {
+		t.Fatal("second esc did not close detail")
+	}
+}
+
+func TestRequestDetailOverlayClampsScrollOnResizeAndShorterPayload(t *testing.T) {
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	longPayload := strings.Repeat("long detail line\n", 80)
+	r := metrics.Record{
+		ExchangeID: "e1", StartedAt: now.Add(-time.Minute), Finished: true,
+		RequestPayload: []byte(longPayload),
+	}
+	ds := &fakeSource{requests: []metrics.Record{r}}
+	m := NewModel(ds, Options{Since: 24 * time.Hour, Now: func() time.Time { return now }, CapturePayloads: true})
+	m.width, m.height = 80, 24
+	m = applyLoad(t, m, m.loadCmd())
+	m = key(t, m, "3")
+	m = key(t, m, "enter")
+	m = key(t, m, "end")
+	if m.detailScroll == 0 {
+		t.Fatal("end did not scroll long payload")
+	}
+	mm, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 200})
+	m = mm.(Model)
+	if m.detailScroll != 0 {
+		t.Fatalf("resize to taller terminal did not clamp scroll: %d", m.detailScroll)
+	}
+	m = key(t, m, "esc")
+	m.width, m.height = 80, 24
+	m = key(t, m, "enter")
+	m = key(t, m, "end")
+	if m.detailScroll == 0 {
+		t.Fatal("end did not scroll before shorter payload update")
+	}
+	short := r
+	short.RequestPayload = []byte("SHORT_BODY")
+	ds.requests = []metrics.Record{short}
+	m = applyLoad(t, m, m.loadCmd())
+	if m.detailScroll != 0 {
+		t.Fatalf("shorter payload update did not clamp scroll: %d", m.detailScroll)
+	}
+	if !strings.Contains(strings.Join(m.detailCacheLines, "\n"), "SHORT_BODY") {
+		t.Fatal("detail cache did not update to shorter payload")
 	}
 }

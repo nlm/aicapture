@@ -500,6 +500,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m.handleFilterKey(msg)
 		}
+		if m.help {
+			switch msg.String() {
+			case "esc":
+				m.help = false
+				return m, nil
+			case "enter", "f8":
+				return m, nil
+			}
+		}
 		if m.detailOpen {
 			return m.handleDetailKey(msg)
 		}

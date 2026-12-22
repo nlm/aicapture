@@ -620,7 +620,7 @@ func (m Model) helpView() string {
 		"Up/Down j/k       Move selection; scroll request detail",
 		"PgUp / PgDn       Move selection 10 rows; request detail page",
 		"Home / End        Jump request detail to top / bottom",
-		"Enter / F8        Full-screen request detail (Requests); detail pane (Traffic)",
+		"Enter / F8        Detail: full-screen (Requests), inline pane (Traffic)",
 		"/ / F4            Filter active view",
 		"c                 Clear filter",
 		"w / F6            Cycle window 15m -> 1h -> 24h",

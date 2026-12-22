@@ -218,7 +218,16 @@ func (tuiTrafficSink) Done() <-chan struct{} { return nil }
 
 func (tuiTrafficSink) Close(context.Context) error { return nil }
 
-func runTUICmd(args []string, stdout, stderr io.Writer) int {
+type tuiArgs struct {
+	configPath       string
+	profiles         multiFlag
+	mode             string
+	since            time.Duration
+	resetConnections bool
+	capturePayloads  bool
+}
+
+func parseTUIArgs(args []string, stderr io.Writer) (tuiArgs, int) {
 	fs := flag.NewFlagSet("tui", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "", "config file path")
@@ -229,29 +238,54 @@ func runTUICmd(args []string, stdout, stderr io.Writer) int {
 	resetConnections := fs.Bool("reset-connections", false, "reset existing TLS connections of gotls binaries after probe startup")
 	capturePayloads := fs.Bool("capture-payloads", false, "capture request/response payloads in memory for the request detail view")
 	if err := fs.Parse(args); err != nil {
-		return 2
+		return tuiArgs{}, 2
 	}
 	mode := *modeFlag
 	if mode != tuiModeAll && mode != tuiModeInference && mode != tuiModeTraffic {
 		fmt.Fprintf(stderr, "aicapture tui: invalid mode %q: must be all, inference, or traffic\n", mode)
-		return 1
+		return tuiArgs{}, 1
 	}
 	since, err := ParseSince(*sinceStr)
 	if err != nil {
 		fmt.Fprintf(stderr, "aicapture tui: %v\n", err)
-		return 2
+		return tuiArgs{}, 2
 	}
-	cfg, set, matcher, err := prepareTUI(*configPath, profileFlag)
+	return tuiArgs{
+		configPath:       *configPath,
+		profiles:         profileFlag,
+		mode:             mode,
+		since:            since,
+		resetConnections: *resetConnections,
+		capturePayloads:  *capturePayloads,
+	}, 0
+}
+
+func applyTUIOverrides(cfg *config.Config, resetConnections, capturePayloads bool) {
+	if resetConnections {
+		cfg.ResetConnections = true
+	}
+	if capturePayloads {
+		cfg.CapturePayloads = true
+	}
+}
+
+func tuiModelOptions(cfg config.Config, since time.Duration, mode string) tui.Options {
+	return tui.Options{Since: since, Mode: mode, CapturePayloads: cfg.CapturePayloads}
+}
+
+func runTUICmd(args []string, stdout, stderr io.Writer) int {
+	parsed, code := parseTUIArgs(args, stderr)
+	if code != 0 {
+		return code
+	}
+	cfg, set, matcher, err := prepareTUI(parsed.configPath, parsed.profiles)
 	if err != nil {
 		fmt.Fprintf(stderr, "aicapture tui: %v\n", err)
 		return 1
 	}
-	if *resetConnections {
-		cfg.ResetConnections = true
-	}
-	if *capturePayloads {
-		cfg.CapturePayloads = true
-	}
+	applyTUIOverrides(&cfg, parsed.resetConnections, parsed.capturePayloads)
+	mode := parsed.mode
+	since := parsed.since
 	liveStore := live.New(live.Options{MaxAge: 24 * time.Hour})
 	status := newStatusState(liveStore)
 	flowEnabled := mode != tuiModeInference
@@ -336,7 +370,7 @@ func runTUICmd(args []string, stdout, stderr io.Writer) int {
 		cancel()
 		wg.Wait()
 	}()
-	model := tui.NewModel(tui.NewLiveSource(liveStore), tui.Options{Since: since, Mode: mode, CapturePayloads: cfg.CapturePayloads})
+	model := tui.NewModel(tui.NewLiveSource(liveStore), tuiModelOptions(cfg, since, mode))
 	if _, err := tea.NewProgram(model, tea.WithAltScreen()).Run(); err != nil {
 		fmt.Fprintf(stderr, "aicapture tui: %v\n", err)
 		return 1

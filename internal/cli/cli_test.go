@@ -246,3 +246,50 @@ func TestEngineStatusBoard(t *testing.T) {
 		t.Fatalf("probe statuses lost after flow update: %+v", statuses)
 	}
 }
+
+func TestTUICapturePayloadsFlagAndConfigReachModel(t *testing.T) {
+	var stderr bytes.Buffer
+	parsed, code := parseTUIArgs([]string{"--capture-payloads"}, &stderr)
+	if code != 0 || !parsed.capturePayloads {
+		t.Fatalf("parse --capture-payloads: code=%d parsed=%+v stderr=%q", code, parsed, stderr.String())
+	}
+	cfg, _, _, err := prepareTUI(writeEmptyConfig(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.CapturePayloads {
+		t.Fatal("capture_payloads should default to false")
+	}
+	applyTUIOverrides(&cfg, parsed.resetConnections, parsed.capturePayloads)
+	opts := tuiModelOptions(cfg, parsed.since, parsed.mode)
+	if !opts.CapturePayloads || opts.Mode != tuiModeAll || opts.Since != 15*time.Minute {
+		t.Fatalf("flag did not reach tui options: %+v", opts)
+	}
+
+	cfg, _, _, err = prepareTUI(writeCLIConfig(t, "capture_payloads = true\n"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, code = parseTUIArgs([]string{"--mode", "inference", "--since", "1h"}, &stderr)
+	if code != 0 || parsed.capturePayloads {
+		t.Fatalf("parse without flag: code=%d parsed=%+v stderr=%q", code, parsed, stderr.String())
+	}
+	applyTUIOverrides(&cfg, parsed.resetConnections, parsed.capturePayloads)
+	opts = tuiModelOptions(cfg, parsed.since, parsed.mode)
+	if !opts.CapturePayloads || opts.Mode != "inference" || opts.Since != time.Hour {
+		t.Fatalf("config capture_payloads did not reach tui options: %+v", opts)
+	}
+
+	cfg, _, _, err = prepareTUI(writeEmptyConfig(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, code = parseTUIArgs(nil, &stderr)
+	if code != 0 || parsed.capturePayloads {
+		t.Fatalf("parse defaults: code=%d parsed=%+v stderr=%q", code, parsed, stderr.String())
+	}
+	applyTUIOverrides(&cfg, parsed.resetConnections, parsed.capturePayloads)
+	if opts = tuiModelOptions(cfg, parsed.since, parsed.mode); opts.CapturePayloads {
+		t.Fatal("capture_payloads should stay false without config or flag")
+	}
+}

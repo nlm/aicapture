@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -118,6 +119,79 @@ func TestExtractorMarksTruncatedPayloads(t *testing.T) {
 	if bytes.Contains(final.RequestPayload, []byte("REQ_END!!")) {
 		t.Fatal("request payload included bytes past the cap")
 	}
+	if !strings.HasPrefix(string(final.ResponsePayload), "RES_START") {
+		t.Fatal("response payload missing prefix")
+	}
+	if bytes.Contains(final.ResponsePayload, []byte("RES_END!!")) {
+		t.Fatal("response payload included bytes past the cap")
+	}
+}
+
+func TestExtractorCapturesPartialPayloadsOnError(t *testing.T) {
+	t0 := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+
+	t.Run("partial response before error", func(t *testing.T) {
+		x := NewExtractor(Options{CapturePayloads: true, EndpointPatterns: []string{"/v1/chat/completions"}})
+		req := `{"model":"m","stream":true}`
+		partialResp := "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"
+		errEv := makeEvent(httpstream.EventError, "e1", t0.Add(4*time.Millisecond))
+		errEv.Err = fmt.Errorf("stream reset")
+		recs := handleAll(x,
+			reqHeaders(t0, "POST", "/v1/chat/completions", "api.openai.com"),
+			reqBody(t0.Add(time.Millisecond), req),
+			reqBodyComplete(t0.Add(time.Millisecond)),
+			respHeaders(t0.Add(2*time.Millisecond), 200, "text/event-stream"),
+			respBody(t0.Add(3*time.Millisecond), partialResp),
+			errEv,
+		)
+		if len(recs) < 2 {
+			t.Fatalf("records = %d, want at least 2: %+v", len(recs), recs)
+		}
+		final := recs[len(recs)-1]
+		if !final.Finished || !strings.Contains(final.Error, "stream reset") {
+			t.Fatalf("error record = %+v", final)
+		}
+		if string(final.RequestPayload) != req {
+			t.Fatalf("request payload = %q, want %q", final.RequestPayload, req)
+		}
+		if string(final.ResponsePayload) != partialResp {
+			t.Fatalf("response payload = %q, want %q", final.ResponsePayload, partialResp)
+		}
+		if final.RequestBytes != int64(len(req)) || final.ResponseBytes != int64(len(partialResp)) {
+			t.Fatalf("bytes = %d/%d, want %d/%d", final.RequestBytes, final.ResponseBytes, len(req), len(partialResp))
+		}
+		if final.RequestPayloadTruncated || final.ResponsePayloadTruncated {
+			t.Fatalf("unexpected truncation flags: %+v", final)
+		}
+	})
+
+	t.Run("incomplete request body error", func(t *testing.T) {
+		x := NewExtractor(Options{CapturePayloads: true, EndpointPatterns: []string{"/v1/chat/completions"}})
+		partialReq := `{"model":"gpt-4o-mini"`
+		errEv := makeEvent(httpstream.EventError, "e1", t0.Add(time.Second))
+		errEv.Err = fmt.Errorf("%w: request body", httpstream.ErrIncomplete)
+		recs := handleAll(x,
+			reqHeaders(t0, "POST", "/v1/chat/completions", "api.openai.com"),
+			reqBody(t0, partialReq),
+			errEv,
+		)
+		if len(recs) != 1 || !recs[0].Finished {
+			t.Fatalf("records = %+v, want one finished record", recs)
+		}
+		final := recs[0]
+		if string(final.RequestPayload) != partialReq {
+			t.Fatalf("request payload = %q, want %q", final.RequestPayload, partialReq)
+		}
+		if len(final.ResponsePayload) != 0 {
+			t.Fatalf("response payload = %q, want empty", final.ResponsePayload)
+		}
+		if final.RequestBytes != int64(len(partialReq)) || final.ResponseBytes != 0 {
+			t.Fatalf("bytes = %d/%d, want %d/0", final.RequestBytes, final.ResponseBytes, len(partialReq))
+		}
+		if final.RequestPayloadTruncated || final.ResponsePayloadTruncated {
+			t.Fatalf("unexpected truncation flags: %+v", final)
+		}
+	})
 }
 
 func TestExtractorCapturesSSEPayload(t *testing.T) {
