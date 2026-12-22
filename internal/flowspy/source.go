@@ -45,6 +45,12 @@ type WakeNotifier interface {
 	Wake() <-chan struct{}
 }
 
+// LossCounter is optionally implemented by Sources that can miss events.
+type LossCounter interface {
+	// Lost returns the socket events, and the processes, missed so far.
+	Lost() (events, processes int64)
+}
+
 // ExecNotifier is optionally implemented by Sources that report every program
 // start outside the scope, so that agents are seen from their first
 // connection on.

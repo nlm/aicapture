@@ -3,8 +3,11 @@ package flowspy
 import (
 	"context"
 	"net/netip"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"aicapture/internal/live"
@@ -554,4 +557,32 @@ func TestCollectorAddsNewAgentsAtOnce(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
+}
+
+type fakeLossSource struct {
+	*fakeSource
+	lost atomic.Int64
+}
+
+func (f *fakeLossSource) Lost() (int64, int64) { return f.lost.Load(), 1 }
+
+func TestCollectorReportsLossesOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var got [][2]int64
+		c := NewCollector(CollectorConfig{OnLoss: func(events, processes int64) { got = append(got, [2]int64{events, processes}) }}, nil)
+		src := &fakeLossSource{fakeSource: &fakeSource{block: true}}
+		src.lost.Store(5)
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error)
+		go func() { done <- c.Run(ctx, src, nil) }()
+		time.Sleep(3 * lossInterval)
+		src.lost.Store(7) // just before the end
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if want := [][2]int64{{5, 1}, {2, 0}}; !slices.Equal(got, want) {
+			t.Fatalf("got %v", got)
+		}
+	})
 }

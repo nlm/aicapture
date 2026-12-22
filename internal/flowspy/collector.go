@@ -17,6 +17,7 @@ const (
 	defaultIdleTimeout  = 60 * time.Second
 	defaultEmitInterval = 30 * time.Second
 	defaultDNSMapTTL    = 10 * time.Minute
+	lossInterval        = 10 * time.Second
 )
 
 // CollectorConfig configures a Collector. Zero durations take the defaults
@@ -29,7 +30,9 @@ type CollectorConfig struct {
 	// the agent itself.
 	ChildProcess func(pid int64, comm, agent string) string
 	// Destination labels a host that isn't known for inference.
-	Destination  func(host string) string
+	Destination func(host string) string
+	// OnLoss is told of socket events and processes missed since the last call.
+	OnLoss       func(events, processes int64)
 	Now          func() time.Time
 	IdleTimeout  time.Duration
 	EmitInterval time.Duration
@@ -566,8 +569,24 @@ func (c *Collector) Run(ctx context.Context, src Source, scope func() []int64) e
 		execs = en.Execs()
 	}
 
+	counter, _ := src.(LossCounter)
+	var lostEvents, lostProcesses int64
+	checkLosses := func() {
+		if counter == nil || c.cfg.OnLoss == nil {
+			return
+		}
+		events, processes := counter.Lost()
+		if events > lostEvents || processes > lostProcesses {
+			c.cfg.OnLoss(events-lostEvents, processes-lostProcesses)
+			lostEvents, lostProcesses = events, processes
+		}
+	}
+	defer checkLosses()
+
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	lossTicker := time.NewTicker(lossInterval)
+	defer lossTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -592,6 +611,8 @@ func (c *Collector) Run(ctx context.Context, src Source, scope func() []int64) e
 				return err
 			}
 			c.HandleEvent(ev)
+		case <-lossTicker.C:
+			checkLosses()
 		case <-ticker.C:
 			if err := applyScope(); err != nil {
 				return err

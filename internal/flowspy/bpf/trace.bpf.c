@@ -36,7 +36,9 @@ typedef __u32 __be32;
 #define EVENT_RECV 3
 #define EVENT_CLOSE 4
 #define EVENT_WAKE 5
-#define EVENT_EXEC 6
+
+#define LOST_EVENTS 0 /* the event buffer was full */
+#define LOST_SCOPE 1  /* the process list was full */
 
 #define FLAG_OPEN 1
 #define FLAG_PAYLOAD 2
@@ -58,6 +60,7 @@ typedef __u32 __be32;
 	__builtin_preserve_field_info(field, BPF_FIELD_EXISTS)
 
 #define BPF_MAP_TYPE_HASH 1
+#define BPF_MAP_TYPE_ARRAY 2
 #define BPF_MAP_TYPE_LRU_HASH 9
 #define BPF_MAP_TYPE_RINGBUF 27
 #define BPF_ANY 0
@@ -129,6 +132,7 @@ struct msghdr {
 };
 
 struct task_struct {
+	int pid;
 	int tgid;
 	struct task_struct *real_parent;
 };
@@ -221,8 +225,22 @@ struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__type(key, __u32);
 	__type(value, __u8);
-	__uint(max_entries, 4096);
+	__uint(max_entries, 32768);
 } scope_pids SEC(".maps");
+
+/* Program starts outside the scope. They come from anyone, so they must not
+ * take room from the events of agents. Each is a __u64 pid. */
+struct {
+	__uint(type, BPF_MAP_TYPE_RINGBUF);
+	__uint(max_entries, 1 << 16);
+} execs SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__type(key, __u32);
+	__type(value, __u64);
+	__uint(max_entries, 2);
+} lost SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
@@ -249,6 +267,14 @@ struct {
 	__uint(type, BPF_MAP_TYPE_RINGBUF);
 	__uint(max_entries, 1 << 20);
 } events SEC(".maps");
+
+static __always_inline void count_lost(__u32 what)
+{
+	__u64 *n = bpf_map_lookup_elem(&lost, &what);
+
+	if (n)
+		__sync_fetch_and_add(n, 1);
+}
 
 static __always_inline __u32 current_tgid(void)
 {
@@ -403,8 +429,10 @@ static __always_inline struct event *event_reserve(__u32 kind, __u32 tgid,
 {
 	struct event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
 
-	if (!e)
+	if (!e) {
+		count_lost(LOST_EVENTS);
 		return NULL;
+	}
 	e->ktime_ns = bpf_ktime_get_ns();
 	e->bytes = 0;
 	e->kind = kind;
@@ -614,9 +642,9 @@ static __always_inline void emit_open(__u32 tgid, const struct tuple *t)
 		bpf_ringbuf_submit(e, 0);
 }
 
-static __always_inline void emit_process(__u32 kind, __u32 tgid)
+static __always_inline void emit_wake(__u32 tgid)
 {
-	struct event *e = event_reserve(kind, tgid, NULL);
+	struct event *e = event_reserve(EVENT_WAKE, tgid, NULL);
 
 	if (e)
 		bpf_ringbuf_submit(e, 0);
@@ -909,13 +937,19 @@ int on_sched_process_exec(struct sched_exec_ctx *ctx)
 
 		if (!parent_in_scope()) {
 			/* Userspace has to tell whether this is an agent. */
-			emit_process(EVENT_EXEC, tgid);
+			__u64 *pid = bpf_ringbuf_reserve(&execs, sizeof(*pid), 0);
+
+			if (pid) { /* else the next look at /proc finds it */
+				*pid = tgid;
+				bpf_ringbuf_submit(pid, 0);
+			}
 			return 0;
 		}
 		/* Children can connect before userspace gets to add them. */
-		bpf_map_update_elem(&scope_pids, &tgid, &one, BPF_ANY);
+		if (bpf_map_update_elem(&scope_pids, &tgid, &one, BPF_ANY))
+			count_lost(LOST_SCOPE);
 	}
-	emit_process(EVENT_WAKE, tgid);
+	emit_wake(tgid);
 	return 0;
 }
 
@@ -933,6 +967,19 @@ int on_sched_process_exit(struct sched_exit_ctx *ctx)
 		return 0;
 	if (!in_scope(tgid))
 		return 0;
-	emit_process(EVENT_WAKE, tgid);
+	emit_wake(tgid);
+	return 0;
+}
+
+/* The process is gone for good. When it exits, its sockets are still to be
+ * closed, so that would be too early. */
+SEC("tp_btf/sched_process_free")
+int on_sched_process_free(unsigned long long *ctx)
+{
+	struct task_struct *task = (struct task_struct *)ctx[0];
+	__u32 pid = 0;
+
+	bpf_probe_read_kernel(&pid, sizeof(pid), __builtin_preserve_access_index(&task->pid));
+	bpf_map_delete_elem(&scope_pids, &pid);
 	return 0;
 }

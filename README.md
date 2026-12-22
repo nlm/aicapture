@@ -730,6 +730,9 @@ credentials are read only from the environment.
   traffic, usually because the machine was busy. The affected requests say so
   in `capture_error`, and later requests on the connection are still recorded.
   A chunk counts as lost once it is two seconds late.
+- **`traffic_lost`, `processes_unwatched`**: the traffic collector missed socket
+  events, so byte counts can be too low, or there were more processes than it can
+  watch (32,768).
 - **`connection_unreadable`**: the missing data included HTTP/2 headers, which
   later headers depend on, or the boundary between WebSocket messages. Requests on that connection are hidden until the
   agent opens a new one, because their values could be wrong.

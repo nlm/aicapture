@@ -310,3 +310,71 @@ func TestBPFSourceIntegrationSeesChildrenAtOnce(t *testing.T) {
 		t.Fatal("not seen")
 	}
 }
+
+func TestBPFSourceIntegrationScopeAndLosses(t *testing.T) {
+	if os.Getenv("AICAPTURE_BPF_INTEGRATION") != "1" {
+		t.Skip("set AICAPTURE_BPF_INTEGRATION=1 with root and BTF to run")
+	}
+	opened, err := NewBPFSource()
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := opened.(*bpfSource)
+	defer src.Close()
+	if err := src.SetScope([]int64{int64(os.Getpid())}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	block := make(chan struct{})
+	done := make(chan error, 1)
+	go func() { done <- src.Run(ctx, func(SocketEvent) { <-block }) }()
+	time.Sleep(200 * time.Millisecond)
+
+	// Finished children don't stay in the list.
+	for range 20 {
+		if err := exec.CommandContext(ctx, "true").Run(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(200 * time.Millisecond)
+	count := 0
+	var pid uint32
+	var one uint8
+	for iter := src.objs.ScopePids.Iterate(); iter.Next(&pid, &one); {
+		count++
+	}
+	if count != 1 {
+		t.Errorf("%d processes in scope", count)
+	}
+
+	// Nobody reads, so the buffer fills up.
+	conn, err := net.Dial("udp4", "127.0.0.1:9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for range 5000 {
+		conn.Write([]byte("x"))
+	}
+	if events, _ := src.Lost(); events == 0 {
+		t.Error("no losses counted")
+	}
+
+	// More processes than fit are not an error.
+	pids := make([]int64, 40000)
+	for i := range pids {
+		pids[i] = int64(i + 1)
+	}
+	if err := src.SetScope(pids); err != nil {
+		t.Errorf("full list: %v", err)
+	}
+	if _, processes := src.Lost(); processes == 0 {
+		t.Error("unwatched processes not counted")
+	}
+	close(block)
+	cancel()
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
+}

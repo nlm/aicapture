@@ -296,7 +296,7 @@ func runTUICmd(args []string, stdout, stderr io.Writer) int {
 
 	var collector *flowspy.Collector
 	if flowEnabled {
-		collector = newTrafficCollector(set, matcher, tuiTrafficSink{store: liveStore})
+		collector = newTrafficCollector(set, matcher, tuiTrafficSink{store: liveStore}, func(ev live.OpEvent) { liveStore.AddOp(ev) }, io.Discard)
 	} else {
 		status.SetFlow("disabled", "disabled by mode")
 	}
@@ -352,11 +352,11 @@ func runTUICmd(args []string, stdout, stderr io.Writer) int {
 			defer wg.Done()
 			src, err := flowSourceFactory()
 			if err != nil {
-				emitFlowOp(hooks.OnOps, io.Discard, "error", "collector_error", err.Error())
+				emitFlowOp(hooks.OnOps, io.Discard, "error", "collector_error", err.Error(), 0)
 				status.SetFlow("error", err.Error())
 				return
 			}
-			emitFlowOp(hooks.OnOps, io.Discard, "info", "collector_started", "flow collector started")
+			emitFlowOp(hooks.OnOps, io.Discard, "info", "collector_started", "flow collector started", 0)
 			status.SetFlow("ok", "flow collector started")
 			if err := runFlowSource(ctx, src, collector, matcher, hooks.OnOps, io.Discard); err != nil {
 				if ctx.Err() == nil {

@@ -245,12 +245,12 @@ func opsWriter(cfg config.Config, stderr io.Writer) io.Writer {
 // marked as readable. If one of them fails, both end.
 func runAll(ctx context.Context, set *profiles.Set, matcher *profiles.Matcher, e *exporter, openFlows func() (flowspy.Source, error), stderr io.Writer, capture func(context.Context, captureHooks) error) error {
 	coverage := newCoverageTracker(set, e.emitEvent)
-	collector := newTrafficCollector(set, matcher, flowTee{e.traffic(), coverage})
+	collector := newTrafficCollector(set, matcher, flowTee{e.traffic(), coverage}, coverage.op, stderr)
 	src, err := openFlows()
 	if err != nil {
 		return err
 	}
-	emitFlowOp(nil, stderr, "info", "collector_started", "flow collector started")
+	emitFlowOp(nil, stderr, "info", "collector_started", "flow collector started", 0)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var flowErr error
@@ -303,7 +303,7 @@ func closeCaptureSink(sink sinkCloser, stderr io.Writer) int {
 	return 1
 }
 
-func newTrafficCollector(set *profiles.Set, matcher *profiles.Matcher, sink trafficSink) *flowspy.Collector {
+func newTrafficCollector(set *profiles.Set, matcher *profiles.Matcher, sink trafficSink, onOps func(live.OpEvent), stderr io.Writer) *flowspy.Collector {
 	var cgroupMu sync.Mutex
 	cgroupCache := make(map[int64]string)
 	cgroupFor := func(pid int64) string {
@@ -336,6 +336,14 @@ func newTrafficCollector(set *profiles.Set, matcher *profiles.Matcher, sink traf
 		},
 		CgroupFor:    cgroupFor,
 		ChildProcess: matcher.ChildProcess,
+		OnLoss: func(events, processes int64) {
+			if events > 0 {
+				emitFlowOp(onOps, stderr, "warn", "traffic_lost", fmt.Sprintf("%d socket events missed, so byte counts can be too low", events), events)
+			}
+			if processes > 0 {
+				emitFlowOp(onOps, stderr, "warn", "processes_unwatched", fmt.Sprintf("%d processes not watched, because there are too many", processes), processes)
+			}
+		},
 	}
 	if set != nil {
 		cfg.Destination = set.DestinationLabel
@@ -347,8 +355,8 @@ func newTrafficCollector(set *profiles.Set, matcher *profiles.Matcher, sink traf
 	})
 }
 
-func emitFlowOp(onOps func(live.OpEvent), stderr io.Writer, level, code, message string) {
-	ev := live.OpEvent{Time: time.Now(), Level: level, Probe: "flow", Code: code, Message: message}
+func emitFlowOp(onOps func(live.OpEvent), stderr io.Writer, level, code, message string, count int64) {
+	ev := live.OpEvent{Time: time.Now(), Level: level, Probe: "flow", Code: code, Message: message, Count: count}
 	if onOps != nil {
 		onOps(ev)
 	}
@@ -369,7 +377,7 @@ func runFlowSource(ctx context.Context, src flowspy.Source, collector *flowspy.C
 		return matcher.ScopePIDs()
 	}
 	if err := collector.Run(ctx, src, scope); err != nil {
-		emitFlowOp(onOps, stderr, "error", "collector_error", err.Error())
+		emitFlowOp(onOps, stderr, "error", "collector_error", err.Error(), 0)
 		return err
 	}
 	return nil
@@ -382,13 +390,13 @@ func runTraffic(ctx context.Context, set *profiles.Set, matcher *profiles.Matche
 	if stderr == nil {
 		stderr = io.Discard
 	}
-	collector := newTrafficCollector(set, matcher, sink)
+	collector := newTrafficCollector(set, matcher, sink, onOps, stderr)
 	src, err := flowSourceFactory()
 	if err != nil {
-		emitFlowOp(onOps, stderr, "error", "collector_error", err.Error())
+		emitFlowOp(onOps, stderr, "error", "collector_error", err.Error(), 0)
 		return err
 	}
-	emitFlowOp(onOps, stderr, "info", "collector_started", "flow collector started")
+	emitFlowOp(onOps, stderr, "info", "collector_started", "flow collector started", 0)
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if done := sink.Done(); done != nil {

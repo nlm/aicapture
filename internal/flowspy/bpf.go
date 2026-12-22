@@ -19,7 +19,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unsafe"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -32,7 +31,6 @@ const (
 	defaultBTFPath = "/sys/kernel/btf/vmlinux"
 
 	bpfEventWake    = 5
-	bpfEventExec    = 6
 	payloadCap      = 1024
 	seedRescanEvery = 2 * time.Second
 )
@@ -56,6 +54,7 @@ type bpfSource struct {
 	refreshCh chan struct{}
 	wakeCh    chan struct{}
 	execCh    chan int64
+	unwatched int64               // processes that didn't fit in the scope
 	unlisted  map[uint32]struct{} // in the kernel's scope, but not in the last SetScope
 	stopCh    chan struct{}
 	status    BPFStatus
@@ -168,7 +167,7 @@ func (s *bpfSource) SetScope(pids []int64) error {
 		}
 		// The kernel adds the children of agents by itself, maybe after pids
 		// was put together. If so, they are in the next one.
-		if _, again := s.unlisted[k]; !again {
+		if _, again := s.unlisted[k]; !again && processExists(k) {
 			unlisted[k] = struct{}{}
 			continue
 		}
@@ -176,14 +175,13 @@ func (s *bpfSource) SetScope(pids []int64) error {
 			return fmt.Errorf("flowspy: remove pid %d from scope: %w", k, err)
 		}
 	}
-	one := uint8(1)
 	for k := range desired {
 		if _, ok := existing[k]; ok {
 			continue
 		}
 		k := k
-		if err := s.objs.ScopePids.Update(&k, &one, ebpf.UpdateAny); err != nil {
-			return fmt.Errorf("flowspy: add pid %d to scope: %w", k, err)
+		if err := s.addScopeLocked(k); err != nil {
+			return err
 		}
 	}
 
@@ -214,12 +212,63 @@ func (s *bpfSource) AddScope(pid int64) error {
 	if s.closed || s.objs == nil {
 		return errors.New("flowspy: source closed")
 	}
-	key, one := uint32(pid), uint8(1)
-	if err := s.objs.ScopePids.Update(&key, &one, ebpf.UpdateAny); err != nil {
-		return fmt.Errorf("flowspy: add pid %d to scope: %w", pid, err)
+	if err := s.addScopeLocked(uint32(pid)); err != nil {
+		return err
 	}
 	s.scope[pid] = struct{}{}
 	return nil
+}
+
+// addScopeLocked counts processes that there is no room for. Watching the
+// others goes on.
+func (s *bpfSource) addScopeLocked(pid uint32) error {
+	one := uint8(1)
+	err := s.objs.ScopePids.Update(&pid, &one, ebpf.UpdateAny)
+	if errors.Is(err, unix.E2BIG) {
+		s.unwatched++
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("flowspy: add pid %d to scope: %w", pid, err)
+	}
+	return nil
+}
+
+func processExists(pid uint32) bool {
+	_, err := os.Stat(fmt.Sprintf("/proc/%d", pid))
+	return err == nil
+}
+
+// Lost returns the socket events, and the processes, missed so far.
+func (s *bpfSource) Lost() (events, processes int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.objs == nil {
+		return 0, 0
+	}
+	var n [2]uint64
+	for i := range n {
+		if err := s.objs.Lost.Lookup(uint32(i), &n[i]); err != nil {
+			return 0, 0
+		}
+	}
+	return int64(n[0]), int64(n[1]) + s.unwatched
+}
+
+func (s *bpfSource) readExecs(reader *ringbuf.Reader) {
+	for {
+		rec, err := reader.Read()
+		if err != nil {
+			return // closed; SetScope still finds new agents
+		}
+		if len(rec.RawSample) < 8 {
+			continue
+		}
+		select {
+		case s.execCh <- int64(binary.NativeEndian.Uint64(rec.RawSample)):
+		default:
+		}
+	}
 }
 
 func (s *bpfSource) notifyWake() {
@@ -298,6 +347,7 @@ func attachBPFPrograms(objs *bpfObjects) ([]link.Link, error) {
 		{name: "sock_recvmsg exit", prog: objs.OnSockRecvmsgExit},
 		{name: "__sock_release", prog: objs.OnSockRelease},
 		{name: "sched_process_exec", prog: objs.OnSchedProcessExec, tpGroup: "sched", tpEvent: "sched_process_exec"},
+		{name: "sched_process_free", prog: objs.OnSchedProcessFree},
 		{name: "sched_process_exit", prog: objs.OnSchedProcessExit, tpGroup: "sched", tpEvent: "sched_process_exit"},
 	}
 	var links []link.Link
@@ -352,9 +402,18 @@ func (s *bpfSource) Run(ctx context.Context, emit func(SocketEvent)) error {
 		s.setError(err)
 		return fmt.Errorf("flow collector open ring buffer: %w", err)
 	}
+	execReader, err := ringbuf.NewReader(s.objs.Execs)
+	if err != nil {
+		_ = reader.Close()
+		s.running = false
+		s.mu.Unlock()
+		s.setError(err)
+		return fmt.Errorf("flow collector open exec buffer: %w", err)
+	}
 	links, err := attachBPFPrograms(s.objs)
 	if err != nil {
 		_ = reader.Close()
+		_ = execReader.Close()
 		s.running = false
 		s.mu.Unlock()
 		s.setError(err)
@@ -365,6 +424,8 @@ func (s *bpfSource) Run(ctx context.Context, emit func(SocketEvent)) error {
 	s.seeded = make(map[seedKey]seededSocket)
 	s.mu.Unlock()
 
+	go s.readExecs(execReader)
+	defer execReader.Close()
 	runDone := make(chan struct{})
 	defer func() {
 		close(runDone)
@@ -423,13 +484,6 @@ func (s *bpfSource) Run(ctx context.Context, emit func(SocketEvent)) error {
 		case <-ticker.C:
 			s.seedSockets(emit, false)
 		case raw := <-events:
-			if pid, ok := execEvent(raw); ok {
-				select {
-				case s.execCh <- pid:
-				default: // the next SetScope finds it
-				}
-				continue
-			}
 			ev, wake, ok := decodeBPFEvent(raw)
 			if !ok {
 				continue
@@ -451,15 +505,6 @@ func (s *bpfSource) Run(ctx context.Context, emit func(SocketEvent)) error {
 			return fmt.Errorf("flow collector ring buffer read: %w", err)
 		}
 	}
-}
-
-func execEvent(raw []byte) (int64, bool) {
-	var ev bpfEvent
-	if len(raw) < binary.Size(ev) {
-		return 0, false
-	}
-	kind := binary.NativeEndian.Uint32(raw[unsafe.Offsetof(ev.Kind):])
-	return int64(binary.NativeEndian.Uint32(raw[unsafe.Offsetof(ev.Pid):])), kind == bpfEventExec
 }
 
 func decodeBPFEvent(raw []byte) (SocketEvent, bool, bool) {

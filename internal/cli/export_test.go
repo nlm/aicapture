@@ -168,6 +168,8 @@ func TestCoverageEvents(t *testing.T) {
 	c.op(live.OpEvent{Code: "data_lost", Agent: "claude", Count: 2, Bytes: 10})
 	c.op(live.OpEvent{Code: "connection_unreadable", Agent: "codex", Count: 1})
 
+	c.op(live.OpEvent{Code: "traffic_lost", Count: 3})
+
 	start := time.Unix(100, 0)
 	flow := live.Flow{Agent: "gemini", Classification: live.ClassInference, BytesIn: 5, FirstSeen: start, LastSeen: start.Add(time.Second)}
 	c.flow(flow) // too early to tell
@@ -179,7 +181,7 @@ func TestCoverageEvents(t *testing.T) {
 	c.flow(flow)
 	want := []string{
 		"coverage claude decoded ", "coverage codex traffic_only ", "coverage crush decoded ", "coverage crush traffic_only ",
-		"data_loss claude  data_lost", "data_loss codex  connection_unreadable",
+		"data_loss claude  data_lost", "data_loss codex  connection_unreadable", "data_loss   traffic_lost",
 		"coverage gemini traffic_only ", "coverage gemini decoded ",
 	}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {

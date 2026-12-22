@@ -55,12 +55,15 @@ type bpfRecvSaved struct {
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
 	bpfMapEvents               = "events"
+	bpfMapExecs                = "execs"
 	bpfMapFlowState            = "flow_state"
+	bpfMapLost                 = "lost"
 	bpfMapRecvState            = "recv_state"
 	bpfMapScopePids            = "scope_pids"
 	bpfMapSendState            = "send_state"
 	bpfProgOnSchedProcessExec  = "on_sched_process_exec"
 	bpfProgOnSchedProcessExit  = "on_sched_process_exit"
+	bpfProgOnSchedProcessFree  = "on_sched_process_free"
 	bpfProgOnSockRecvmsgEntry  = "on_sock_recvmsg_entry"
 	bpfProgOnSockRecvmsgExit   = "on_sock_recvmsg_exit"
 	bpfProgOnSockRelease       = "on_sock_release"
@@ -118,6 +121,7 @@ type bpfSpecs struct {
 type bpfProgramSpecs struct {
 	OnSchedProcessExec  *ebpf.ProgramSpec `ebpf:"on_sched_process_exec"`
 	OnSchedProcessExit  *ebpf.ProgramSpec `ebpf:"on_sched_process_exit"`
+	OnSchedProcessFree  *ebpf.ProgramSpec `ebpf:"on_sched_process_free"`
 	OnSockRecvmsgEntry  *ebpf.ProgramSpec `ebpf:"on_sock_recvmsg_entry"`
 	OnSockRecvmsgExit   *ebpf.ProgramSpec `ebpf:"on_sock_recvmsg_exit"`
 	OnSockRelease       *ebpf.ProgramSpec `ebpf:"on_sock_release"`
@@ -135,7 +139,9 @@ type bpfProgramSpecs struct {
 // It can be passed ebpf.CollectionSpec.Assign.
 type bpfMapSpecs struct {
 	Events    *ebpf.MapSpec `ebpf:"events"`
+	Execs     *ebpf.MapSpec `ebpf:"execs"`
 	FlowState *ebpf.MapSpec `ebpf:"flow_state"`
+	Lost      *ebpf.MapSpec `ebpf:"lost"`
 	RecvState *ebpf.MapSpec `ebpf:"recv_state"`
 	ScopePids *ebpf.MapSpec `ebpf:"scope_pids"`
 	SendState *ebpf.MapSpec `ebpf:"send_state"`
@@ -169,7 +175,9 @@ func (o *bpfObjects) Close() error {
 // It can be passed to loadBpfObjects or ebpf.CollectionSpec.LoadAndAssign.
 type bpfMaps struct {
 	Events    *ebpf.Map `ebpf:"events"`
+	Execs     *ebpf.Map `ebpf:"execs"`
 	FlowState *ebpf.Map `ebpf:"flow_state"`
+	Lost      *ebpf.Map `ebpf:"lost"`
 	RecvState *ebpf.Map `ebpf:"recv_state"`
 	ScopePids *ebpf.Map `ebpf:"scope_pids"`
 	SendState *ebpf.Map `ebpf:"send_state"`
@@ -178,7 +186,9 @@ type bpfMaps struct {
 func (m *bpfMaps) Close() error {
 	return _BpfClose(
 		m.Events,
+		m.Execs,
 		m.FlowState,
+		m.Lost,
 		m.RecvState,
 		m.ScopePids,
 		m.SendState,
@@ -198,6 +208,7 @@ type bpfVariables struct {
 type bpfPrograms struct {
 	OnSchedProcessExec  *ebpf.Program `ebpf:"on_sched_process_exec"`
 	OnSchedProcessExit  *ebpf.Program `ebpf:"on_sched_process_exit"`
+	OnSchedProcessFree  *ebpf.Program `ebpf:"on_sched_process_free"`
 	OnSockRecvmsgEntry  *ebpf.Program `ebpf:"on_sock_recvmsg_entry"`
 	OnSockRecvmsgExit   *ebpf.Program `ebpf:"on_sock_recvmsg_exit"`
 	OnSockRelease       *ebpf.Program `ebpf:"on_sock_release"`
@@ -214,6 +225,7 @@ func (p *bpfPrograms) Close() error {
 	return _BpfClose(
 		p.OnSchedProcessExec,
 		p.OnSchedProcessExit,
+		p.OnSchedProcessFree,
 		p.OnSockRecvmsgEntry,
 		p.OnSockRecvmsgExit,
 		p.OnSockRelease,
