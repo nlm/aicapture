@@ -413,6 +413,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m = m.clampSelection()
 		return m, nil
 	case tea.KeyMsg:
+		if m.tooSmall() {
+			switch msg.String() {
+			case "q", "ctrl+c", "f10":
+				return m, tea.Quit
+			default:
+				return m, nil
+			}
+		}
 		if m.filtering {
 			if msg.Type == tea.KeyCtrlC {
 				return m, tea.Quit

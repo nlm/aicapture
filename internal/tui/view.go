@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -15,23 +14,22 @@ import (
 )
 
 var (
-	titleStyle  = lipgloss.NewStyle().Bold(true)
 	failedStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
 	slowStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("11"))
 
 	brandStyle       = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39"))
-	tabActiveStyle   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("16")).Background(lipgloss.Color("39")).Padding(0, 1)
-	tabInactiveStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("245")).Padding(0, 1)
-	meterLabelStyle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("245"))
+	tabActiveStyle   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("16")).Background(lipgloss.Color("39"))
+	tabInactiveStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
 	meterInfoStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("39"))
 	meterGoodStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("46"))
 	meterWarnStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("220"))
 	meterBadStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
 	meterEmptyStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("238"))
+	pausedStyle      = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("220"))
 	dimStyle         = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
 	headerStyle      = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("250"))
 	selectedStyle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("45"))
-	keyStyle         = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("16")).Background(lipgloss.Color("250"))
+	hintStyle        = lipgloss.NewStyle().Foreground(lipgloss.Color("250"))
 	detailBoxStyle   = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("240")).Padding(0, 1)
 	helpBoxStyle     = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("39")).Padding(1, 2)
 	levelInfoStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("46"))
@@ -44,23 +42,17 @@ const (
 	minTermHeight = 24
 )
 
+var viewPresets = []string{"1 Overview", "2 Inference", "3 Requests", "4 Traffic", "5 Capture"}
+
 func (m Model) View() string {
-	if m.width > 0 && m.height > 0 && (m.width < minTermWidth || m.height < minTermHeight) {
+	if m.tooSmall() {
 		return m.smallTerminalView()
 	}
 	var b strings.Builder
-	b.WriteString(m.headerView())
+	b.WriteString(m.topBarView())
 	b.WriteString("\n")
-	if m.view != ViewOverview {
-		b.WriteString(m.uvMeterView())
-		b.WriteString("\n")
-		b.WriteString(m.uvTimelineView())
-		b.WriteString("\n")
-		if !m.help {
-			b.WriteString(m.uvDashboardView())
-			b.WriteString("\n")
-		}
-	}
+	b.WriteString(m.statusStripView())
+	b.WriteString("\n")
 	if m.help {
 		b.WriteString(m.helpView())
 	} else if !m.modeAllows(m.view) {
@@ -90,6 +82,13 @@ func (m Model) View() string {
 	return b.String()
 }
 
+// tooSmall reports whether the terminal is below the 80x24 minimum. A terminal
+// whose size has not yet been reported (width or height zero) is not guarded.
+func (m Model) tooSmall() bool {
+	return m.width > 0 && m.height > 0 &&
+		(m.width < minTermWidth || m.height < minTermHeight)
+}
+
 func disabledView(msg string) string {
 	return headerStyle.Render("Disabled") + "\n" + dimStyle.Render(msg) + "\n"
 }
@@ -98,7 +97,7 @@ func (m Model) smallTerminalView() string {
 	msg := []string{
 		"Terminal too small",
 		fmt.Sprintf("need %dx%d, have %dx%d", minTermWidth, minTermHeight, m.width, m.height),
-		"Resize the window, or press q / F10 to quit",
+		"Resize the window, or press q / F10 / Ctrl+C to quit",
 	}
 	var b strings.Builder
 	top := (m.height - len(msg)) / 2
@@ -120,42 +119,158 @@ func (m Model) smallTerminalView() string {
 	return b.String()
 }
 
-func (m Model) headerView() string {
-	var b strings.Builder
-	b.WriteString(brandStyle.Render("aicapture"))
-	b.WriteString("  ")
-	tabs := []string{"1 Overview", "2 Inference", "3 Requests", "4 Traffic", "5 Capture"}
-	for i, t := range tabs {
-		if ViewKind(i) == m.view {
-			b.WriteString(tabActiveStyle.Render(t))
-		} else {
-			b.WriteString(tabInactiveStyle.Render(t))
-		}
-		b.WriteString(" ")
+func (m Model) clockLabel() string {
+	now := m.now
+	if now.IsZero() {
+		now = m.currentNow()
 	}
-	b.WriteString("\n")
-	b.WriteString(titleStyle.Render(m.statusBar()))
-	return b.String()
+	return now.Local().Format("15:04:05")
 }
 
-func (m Model) statusBar() string {
+// modeFromEngines infers a mode badge from reported engine statuses when the
+// model has no explicit mode set (for example a directly constructed Model).
+func (m Model) modeFromEngines() string {
+	if len(m.engines) == 0 {
+		return "all"
+	}
+	hasFlow, hasInference := false, false
+	for _, e := range m.engines {
+		if strings.EqualFold(strings.TrimSpace(e.Name), "flow") {
+			hasFlow = true
+		} else {
+			hasInference = true
+		}
+	}
+	switch {
+	case hasFlow && hasInference:
+		return "all"
+	case hasFlow:
+		return "traffic"
+	case hasInference:
+		return "inference"
+	default:
+		return "all"
+	}
+}
+
+func (m Model) modeBadge() string {
+	mode := m.mode
+	if mode == "" {
+		mode = m.modeFromEngines()
+	}
+	return "mode:" + normalizeMode(mode)
+}
+
+func (m Model) topBarView() string {
+	leftParts := make([]string, 0, len(viewPresets)+1)
+	leftParts = append(leftParts, brandStyle.Render("aicapture"))
+	for i, label := range viewPresets {
+		if ViewKind(i) == m.view {
+			leftParts = append(leftParts, tabActiveStyle.Render(label))
+		} else {
+			leftParts = append(leftParts, tabInactiveStyle.Render(label))
+		}
+	}
+	left := strings.Join(leftParts, " ")
+
+	clock := m.clockLabel()
+	badge := meterInfoStyle.Render(m.modeBadge())
+	rightParts := []string{clock, badge}
+	if m.paused {
+		rightParts = append(rightParts, pausedStyle.Render("paused"))
+	}
+	right := strings.Join(rightParts, "  ")
+
+	if m.width <= 0 {
+		return left + "  " + right
+	}
+	lw, rw := lipgloss.Width(left), lipgloss.Width(right)
+	if lw+1+rw <= m.width {
+		return left + strings.Repeat(" ", m.width-lw-rw) + right
+	}
+	// Narrow terminals collapse the clock and badges onto a second line
+	// rather than dropping them.
+	if lw <= m.width && rw <= m.width {
+		pad := m.width - rw
+		if pad < 0 {
+			pad = 0
+		}
+		return left + "\n" + strings.Repeat(" ", pad) + right
+	}
+	if lw <= m.width {
+		return left
+	}
+	return truncateRequestCell(stripANSI(left), m.width)
+}
+
+func (m Model) statusStripView() string {
 	filter := m.filter
 	if filter == "" {
 		filter = "-"
 	}
-	parts := []string{
-		"aicapture",
+	rest := strings.Join([]string{
+		"engines: " + m.engineHealthStrip(),
 		"watch: " + m.watchAge(),
-		"probes: " + m.probeStatuses(),
-		m.view.String(),
-		"mode:" + m.mode,
 		"window " + windowLabel(m.window),
 		"filter " + filter,
+	}, "  ")
+	profiles := m.profileStrip()
+	full := profiles + "  " + rest
+	if m.width <= 0 || lipgloss.Width(full) <= m.width {
+		return headerStyle.Render(full)
 	}
-	if m.paused {
-		parts = append(parts, "paused")
+	// Collapse to two compact strips on narrow terminals instead of dropping
+	// engine or window information.
+	return headerStyle.Render(truncateRequestCell(profiles, m.width)) + "\n" +
+		headerStyle.Render(truncateRequestCell(rest, m.width))
+}
+
+func (m Model) profileStrip() string {
+	if len(m.profiles) == 0 {
+		return "profiles: -"
 	}
-	return strings.Join(parts, " | ")
+	parts := make([]string, 0, len(m.profiles))
+	for _, p := range m.profiles {
+		if !p.Enabled {
+			continue
+		}
+		name := p.Name
+		if name == "" {
+			name = "-"
+		}
+		mark := "-"
+		if len(p.MatchedPIDs) > 0 {
+			mark = "*"
+		}
+		token := name + mark
+		if p.ProbeState != "" {
+			token += ":" + requestSanitize(p.ProbeState)
+		}
+		parts = append(parts, token)
+	}
+	if len(parts) == 0 {
+		return "profiles: -"
+	}
+	return "profiles: " + strings.Join(parts, " ")
+}
+
+func (m Model) engineHealthStrip() string {
+	if len(m.engines) == 0 {
+		return m.probeStatuses()
+	}
+	parts := make([]string, 0, len(m.engines))
+	for _, e := range m.engines {
+		name := e.Name
+		if name == "" {
+			name = "-"
+		}
+		state := e.State
+		if state == "" {
+			state = "unknown"
+		}
+		parts = append(parts, name+"="+requestSanitize(state))
+	}
+	return strings.Join(parts, " ")
 }
 
 func (m Model) watchAge() string {
@@ -275,36 +390,6 @@ func (m Model) collectSummary() requestSummary {
 	return s
 }
 
-func compactInt(v int64) string {
-	abs := v
-	if abs < 0 {
-		abs = -abs
-	}
-	switch {
-	case abs >= 1<<30:
-		return fmt.Sprintf("%.1fG", float64(v)/float64(1<<30))
-	case abs >= 1<<20:
-		return fmt.Sprintf("%.1fM", float64(v)/float64(1<<20))
-	case abs >= 1000:
-		return fmt.Sprintf("%.1fk", float64(v)/1000)
-	default:
-		return strconv.FormatInt(v, 10)
-	}
-}
-
-func fmtAvgMS(ms float64, n int) string {
-	if n == 0 {
-		return "-"
-	}
-	if ms >= 1000 {
-		return fmt.Sprintf("%.2fs", ms/1000)
-	}
-	if ms >= 10 {
-		return fmt.Sprintf("%.0fms", ms)
-	}
-	return fmt.Sprintf("%.1fms", ms)
-}
-
 func clamp01(v float64) float64 {
 	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
 		return 0
@@ -341,72 +426,6 @@ func errorBarStyle(frac float64) lipgloss.Style {
 	}
 }
 
-func latencyBarStyle(ms, limit float64) lipgloss.Style {
-	frac := ms / limit
-	switch {
-	case frac >= 0.8:
-		return meterBadStyle
-	case frac >= 0.4:
-		return meterWarnStyle
-	default:
-		return meterGoodStyle
-	}
-}
-
-type procSummary struct {
-	name          string
-	count, errors int
-	inTok, outTok int64
-}
-
-func (m Model) processSummary(limit int) []procSummary {
-	byName := make(map[string]*procSummary)
-	for _, r := range m.requests {
-		name := r.PName
-		if name == "" {
-			name = "-"
-		}
-		p := byName[name]
-		if p == nil {
-			p = &procSummary{name: name}
-			byName[name] = p
-		}
-		p.count++
-		if r.Error != "" || r.Status >= 400 {
-			p.errors++
-		}
-		if r.InputTokens != nil {
-			p.inTok += *r.InputTokens
-		}
-		if r.OutputTokens != nil {
-			p.outTok += *r.OutputTokens
-		} else if r.OutputTokensEstimated != nil {
-			p.outTok += *r.OutputTokensEstimated
-		}
-	}
-	out := make([]procSummary, 0, len(byName))
-	for _, p := range byName {
-		out = append(out, *p)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].count != out[j].count {
-			return out[i].count > out[j].count
-		}
-		return out[i].name < out[j].name
-	})
-	if limit > 0 && len(out) > limit {
-		out = out[:limit]
-	}
-	return out
-}
-
-func fmtAvgTPS(v float64, n int) string {
-	if n == 0 {
-		return "-"
-	}
-	return strconv.FormatFloat(v, 'f', 1, 64) + " tok/s"
-}
-
 func sparkline(vals []int) string {
 	levels := []rune{'·', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'}
 	maxVal := 0
@@ -432,33 +451,80 @@ func sparkline(vals []int) string {
 
 func (m Model) footerView() string {
 	hints := []struct{ key, label string }{
-		{"1-5", "Views"}, {"F1", "Help"}, {"F2", "Next view"}, {"F3", "Sort"}, {"F4", "Filter"},
-		{"F5", "Refresh"}, {"F6", "Window"}, {"F7", "Pause"}, {"F8", "Detail"},
-		{"F10", "Quit"},
+		{"1-5", "views"}, {"tab", "next"}, {"?", "help"}, {"q", "quit"},
+	}
+	switch m.view {
+	case ViewOverview:
+		hints = append(hints, struct{ key, label string }{"w", "window"}, struct{ key, label string }{"p", "pause"}, struct{ key, label string }{"r", "refresh"})
+	case ViewInference:
+		hints = append(hints,
+			struct{ key, label string }{"enter", "detail"},
+			struct{ key, label string }{"s", "sort"},
+			struct{ key, label string }{"/", "filter"},
+			struct{ key, label string }{"w", "window"},
+			struct{ key, label string }{"p", "pause"},
+		)
+	case ViewRequests:
+		hints = append(hints,
+			struct{ key, label string }{"enter", "detail"},
+			struct{ key, label string }{"/", "filter"},
+			struct{ key, label string }{"c", "clear"},
+			struct{ key, label string }{"w", "window"},
+			struct{ key, label string }{"p", "pause"},
+		)
+	case ViewTraffic:
+		hints = append(hints,
+			struct{ key, label string }{"enter", "detail"},
+			struct{ key, label string }{"s", "sort"},
+			struct{ key, label string }{"/", "filter"},
+			struct{ key, label string }{"c", "clear"},
+			struct{ key, label string }{"w", "window"},
+			struct{ key, label string }{"p", "pause"},
+		)
+	case ViewCapture:
+		hints = append(hints,
+			struct{ key, label string }{"/", "filter"},
+			struct{ key, label string }{"w", "window"},
+			struct{ key, label string }{"p", "pause"},
+			struct{ key, label string }{"r", "refresh"},
+		)
 	}
 	parts := make([]string, 0, len(hints))
+	used := 0
 	for _, h := range hints {
-		parts = append(parts, keyStyle.Render(h.key)+" "+dimStyle.Render(h.label))
+		part := hintStyle.Render(h.key + " " + h.label)
+		w := lipgloss.Width(part)
+		sep := 0
+		if len(parts) > 0 {
+			sep = 2
+		}
+		if m.width > 0 && used+sep+w > m.width {
+			break
+		}
+		parts = append(parts, part)
+		used += sep + w
 	}
-	return strings.Join(parts, " ")
+	return strings.Join(parts, "  ")
 }
 
 func (m Model) helpView() string {
 	lines := []string{
-		"Keys",
+		"Key Help",
+		"",
 		"1..5              Switch Overview / Inference / Requests / Traffic / Capture",
 		"Tab / Shift+Tab   Next / previous view (F2 next)",
 		"Up/Down j/k       Move selection",
 		"PgUp / PgDn       Move selection 10 rows",
-		"Enter / F8        Toggle request or flow detail",
+		"Enter / F8        Toggle detail pane (Requests, Traffic)",
 		"/ / F4            Filter active view",
 		"c                 Clear filter",
-		"w / F6            Cycle time window",
-		"s / F3            Cycle sort",
+		"w / F6            Cycle window 15m -> 1h -> 24h",
+		"s / F3            Cycle sort (Inference)",
+		"p / F7            Pause / resume refresh",
 		"r / F5            Refresh now",
-		"p / F7            Pause/resume",
-		"? / F1            Toggle help",
-		"q / F10           Quit",
+		"? / F1            Toggle help overlay",
+		"Esc               Close help overlay",
+		"q / F10 / Ctrl+C  Quit",
 	}
 	return helpBoxStyle.Render(strings.Join(lines, "\n"))
 }
@@ -486,34 +552,6 @@ func (m Model) visibleRange(total int) (int, int) {
 		start = total - avail
 	}
 	return start, start + avail
-}
-
-func fmtMSPtr(p *float64) string {
-	if p == nil {
-		return "-"
-	}
-	return strconv.FormatFloat(*p, 'f', -1, 64) + "ms"
-}
-
-func fmtNumPtr(p *float64) string {
-	if p == nil {
-		return "-"
-	}
-	return strconv.FormatFloat(*p, 'f', -1, 64)
-}
-
-func fmtInt64Ptr(p *int64) string {
-	if p == nil {
-		return "-"
-	}
-	return strconv.FormatInt(*p, 10)
-}
-
-func fmtTime(t time.Time) string {
-	if t.IsZero() {
-		return "-"
-	}
-	return t.Local().Format("15:04:05.000")
 }
 
 func (m Model) sortedRequests() []metrics.Record {
@@ -605,23 +643,6 @@ func (m Model) sortedAggregates() []live.AggregateRow {
 	return rows
 }
 
-func compactBytes(v int64) string {
-	abs := v
-	if abs < 0 {
-		abs = -abs
-	}
-	switch {
-	case abs >= 1<<30:
-		return fmt.Sprintf("%.1fG", float64(v)/float64(1<<30))
-	case abs >= 1<<20:
-		return fmt.Sprintf("%.1fM", float64(v)/float64(1<<20))
-	case abs >= 1<<10:
-		return fmt.Sprintf("%.1fK", float64(v)/1024)
-	default:
-		return fmt.Sprintf("%dB", v)
-	}
-}
-
 func (m Model) visibleFlows() []live.Flow {
 	flows := append([]live.Flow(nil), m.flows...)
 	if m.filter != "" {
@@ -649,6 +670,23 @@ func (m Model) visibleFlows() []live.Flow {
 	return flows
 }
 
-func flowHasIssue(f live.Flow) bool {
-	return f.Classification == ""
+// stripANSI removes ANSI escape sequences for the rare fallback where a
+// styled line must be plain-clipped to a very narrow width.
+func stripANSI(s string) string {
+	var b strings.Builder
+	inEsc := false
+	for _, r := range s {
+		if inEsc {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+				inEsc = false
+			}
+			continue
+		}
+		if r == 0x1b {
+			inEsc = true
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }

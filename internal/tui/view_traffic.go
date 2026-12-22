@@ -386,7 +386,7 @@ func (m Model) viewTraffic() string {
 		idx := selected
 		detail := m.trafficDetailView(flows[idx])
 		if w := baseWidth - 4; w > 0 {
-			detail = clipTrafficDetailLines(detail, w)
+			detail = clipDetailLines(detail, w)
 		}
 		b.WriteString("\n")
 		b.WriteString(detailBoxStyle.Render(strings.TrimSuffix(detail, "\n")))
@@ -394,7 +394,7 @@ func (m Model) viewTraffic() string {
 	return b.String()
 }
 
-func clipTrafficDetailLines(s string, width int) string {
+func clipDetailLines(s string, width int) string {
 	if width <= 0 {
 		return s
 	}

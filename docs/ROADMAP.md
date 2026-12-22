@@ -6,7 +6,7 @@ implementation reviews are listed here for future iterations.
 ## Deferred minors
 
 - **TUI diagnostics**: add a chunk-arrival gap sparkline, gap minimum,
-  aggregate gap/token columns, and error-rate sorting.
+  aggregate gap columns, and error-rate sorting.
 - **Parser warnings**: surface parser skip counts and unknown-kind warnings as
   periodic ops event rollups.
 - **Fuzz tests**: add fuzz targets for the eCapture record parser, SSE parser,

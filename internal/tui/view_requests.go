@@ -298,7 +298,11 @@ func (m Model) viewRequests() string {
 			idx = len(reqs) - 1
 		}
 		b.WriteString("\n")
-		b.WriteString(detailBoxStyle.Render(strings.TrimSuffix(requestDetailView(reqs[idx]), "\n")))
+		detail := strings.TrimSuffix(requestDetailView(reqs[idx]), "\n")
+		if w := m.width - 4; w > 0 {
+			detail = clipDetailLines(detail, w)
+		}
+		b.WriteString(detailBoxStyle.Render(detail))
 	}
 	return b.String()
 }

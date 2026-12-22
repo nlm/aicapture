@@ -196,8 +196,12 @@ func (m Model) viewCapture() string {
 	unparsed := captureUnparsedOps(m.ops)
 	unattributed := captureUnattributedRequests(m.requests)
 	probes := m.probeStatuses()
-	b.WriteString(fmt.Sprintf("Summary: unparsed: %d  unattributed: %d  probes: %s\n",
-		unparsed, unattributed, probes))
+	summary := fmt.Sprintf("Summary: unparsed: %d  unattributed: %d  probes: %s",
+		unparsed, unattributed, probes)
+	if width > 0 {
+		summary = truncateRequestCell(summary, width)
+	}
+	b.WriteString(summary + "\n")
 
 	b.WriteString(headerStyle.Render("Ops (newest first)") + "\n")
 	ops := captureSortedOps(m.ops)

@@ -815,9 +815,6 @@ func TestAggregateSortAndHelpers(t *testing.T) {
 	if isSlow(metrics.Record{}) {
 		t.Fatal("zero record should not be slow")
 	}
-	if fmtInt64Ptr(nil) != "-" || fmtNumPtr(nil) != "-" || fmtMSPtr(nil) != "-" || fmtTime(time.Time{}) != "-" {
-		t.Fatal("nil formatting expected '-'")
-	}
 }
 
 func TestWatchAgeFallbackAndProbeStates(t *testing.T) {

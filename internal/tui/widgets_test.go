@@ -11,7 +11,7 @@ import (
 	"aicapture/internal/metrics"
 )
 
-func TestHtopWidgetsAndHelp(t *testing.T) {
+func TestFrameWidgetsAndHelp(t *testing.T) {
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 	ttft := 250.0
 	total := 800.0
@@ -29,7 +29,7 @@ func TestHtopWidgetsAndHelp(t *testing.T) {
 	}
 	m := loaded(t, ds, now)
 	v := m.View()
-	for _, want := range []string{"REQ", "ERR", "TTFT", "TOK", "AGENTS", "F1", "F10", "[" + windowLabel(m.window) + "]"} {
+	for _, want := range []string{"REQ", "ERR", "TTFT", "TOK", "AGENTS", "q quit", "[" + windowLabel(m.window) + "]"} {
 		if !strings.Contains(v, want) {
 			t.Fatalf("view missing widget %q:\n%s", want, v)
 		}
@@ -94,7 +94,7 @@ func TestMinimumWindowSize(t *testing.T) {
 	}
 }
 
-func TestTrafficControlsAndDashboardWidgets(t *testing.T) {
+func TestTrafficControlsAndSummary(t *testing.T) {
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 	ds := &fakeSource{
 		flows: []live.Flow{{
@@ -112,9 +112,9 @@ func TestTrafficControlsAndDashboardWidgets(t *testing.T) {
 		t.Fatalf("view = %v", m.view)
 	}
 	v := m.View()
-	for _, want := range []string{"EXT", "LAT", "TOP", "PROBES", "ERRORS", "ACTIVE"} {
+	for _, want := range []string{"Traffic Summary", "Top endpoints", "Agent bytes"} {
 		if !strings.Contains(v, want) {
-			t.Fatalf("dashboard missing %q:\n%s", want, v)
+			t.Fatalf("traffic view missing %q:\n%s", want, v)
 		}
 	}
 	m = key(t, m, "enter")

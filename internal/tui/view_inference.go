@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/charmbracelet/lipgloss"
+
 	"aicapture/internal/live"
 )
 
@@ -95,7 +97,11 @@ func (m Model) viewInference() string {
 			maxTPS = *g.TPSP50
 		}
 	}
-	b.WriteString(headerStyle.Render("Agent Provider Model Stream Count Err% TTFT p50 TTFT p95 Total p50 Total p95 TPS p50 Tokens in/out Bars") + "\n")
+	header := "Agent Provider Model Stream Count Err% TTFT p50 TTFT p95 Total p50 Total p95 TPS p50 Tokens in/out Bars"
+	if m.width > 2 {
+		header = truncateRequestCell(header, m.width-2)
+	}
+	b.WriteString(headerStyle.Render(header) + "\n")
 	for i := start; i < end; i++ {
 		g := rows[i]
 		errFrac := inferenceErrorFrac(g)
@@ -123,16 +129,21 @@ func (m Model) viewInference() string {
 			inferenceMillis(g.TotalP50), inferenceMillis(g.TotalP95),
 			inferenceRate(g.TPSP50),
 			inferenceTokens(g))
-		line += " " + renderBar(errFrac, 6, errorBarStyle(errFrac))
+		bars := " " + renderBar(errFrac, 6, errorBarStyle(errFrac))
 		if maxTotal > 0 && g.TotalP50 != nil && finiteFloat(*g.TotalP50) && *g.TotalP50 > 0 {
-			line += " " + renderBar(*g.TotalP50/maxTotal, 8, meterWarnStyle)
+			bars += " " + renderBar(*g.TotalP50/maxTotal, 8, meterWarnStyle)
 		} else {
-			line += " " + renderBar(0, 8, meterWarnStyle)
+			bars += " " + renderBar(0, 8, meterWarnStyle)
 		}
 		if maxTPS > 0 && g.TPSP50 != nil && finiteFloat(*g.TPSP50) && *g.TPSP50 > 0 {
-			line += " " + renderBar(*g.TPSP50/maxTPS, 8, meterGoodStyle)
+			bars += " " + renderBar(*g.TPSP50/maxTPS, 8, meterGoodStyle)
 		} else {
-			line += " " + renderBar(0, 8, meterGoodStyle)
+			bars += " " + renderBar(0, 8, meterGoodStyle)
+		}
+		if m.width > 0 && lipgloss.Width(line)+lipgloss.Width(bars)+2 > m.width {
+			line = truncateRequestCell(line, m.width-2)
+		} else {
+			line += bars
 		}
 		if i == m.selected {
 			line = selectedStyle.Render("> ") + line
@@ -150,7 +161,11 @@ func (m Model) viewInference() string {
 			idx = len(rows) - 1
 		}
 		b.WriteString("\n")
-		b.WriteString(detailBoxStyle.Render(strings.TrimSuffix(inferenceDetailView(rows[idx]), "\n")))
+		detail := strings.TrimSuffix(inferenceDetailView(rows[idx]), "\n")
+		if w := m.width - 4; w > 0 {
+			detail = clipDetailLines(detail, w)
+		}
+		b.WriteString(detailBoxStyle.Render(detail))
 	}
 	return b.String()
 }
