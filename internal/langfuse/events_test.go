@@ -198,3 +198,20 @@ func TestEventsIDsDeterministicUUIDFormat(t *testing.T) {
 		t.Fatal("event IDs must depend on exchange")
 	}
 }
+
+func TestEventsMetadataOmitsPayloads(t *testing.T) {
+	r := metrics.Record{
+		ExchangeID:      "e1",
+		RequestPayload:  []byte("SECRET_REQ"),
+		ResponsePayload: []byte("SECRET_RESP"),
+		PayloadsEvicted: true,
+	}
+	raw, err := json.Marshal(Events(r))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	if strings.Contains(text, "SECRET_REQ") || strings.Contains(text, "SECRET_RESP") {
+		t.Fatalf("langfuse events leaked payloads: %s", text)
+	}
+}

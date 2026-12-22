@@ -230,3 +230,22 @@ func TestWriterQueueFullNonBlocking(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestEncodeOmitsPayloads(t *testing.T) {
+	r := metrics.Record{
+		ExchangeID:      "e1",
+		RequestPayload:  []byte("SECRET_REQ"),
+		ResponsePayload: []byte("SECRET_RESP"),
+		PayloadsEvicted: true,
+	}
+	raw, err := Encode(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	for _, want := range []string{"SECRET_REQ", "SECRET_RESP", "request_payload", "response_payload", "payloads_evicted"} {
+		if strings.Contains(text, want) {
+			t.Fatalf("encoded record contains %q: %s", want, text)
+		}
+	}
+}

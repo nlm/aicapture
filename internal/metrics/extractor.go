@@ -23,6 +23,7 @@ type Options struct {
 	Providers          map[string]string
 	EndpointPatterns   []string
 	DetectAnyModelJSON bool
+	CapturePayloads    bool
 }
 
 const maxRetiredExchanges = 4096
@@ -262,6 +263,10 @@ func (x *Extractor) handleRequestBodyComplete(ev httpstream.Event) []Record {
 		RequestBytes:  st.reqBytes,
 		RequestSentAt: st.requestSentAt,
 	}
+	if x.opt.CapturePayloads {
+		pending.RequestPayload = append([]byte(nil), st.reqBuf...)
+		pending.RequestPayloadTruncated = st.reqBytes > int64(len(st.reqBuf))
+	}
 	records := []Record{pending}
 	if st.respComplete {
 		records = append(records, x.finalize(ev.ExchangeID, st, st.respEndAt))
@@ -467,6 +472,12 @@ func (x *Extractor) finalize(exchangeID string, st *exchangeState, endAt time.Ti
 		LastTokenAt:       st.lastTokenAt,
 		EndAt:             endAt,
 		StopReason:        st.stopReason,
+	}
+	if x.opt.CapturePayloads {
+		rec.RequestPayload = append([]byte(nil), st.reqBuf...)
+		rec.ResponsePayload = append([]byte(nil), st.respBuf...)
+		rec.RequestPayloadTruncated = st.reqBytes > int64(len(st.reqBuf))
+		rec.ResponsePayloadTruncated = st.respBytes > int64(len(st.respBuf))
 	}
 	baseStart := st.requestSentAt
 	if baseStart.IsZero() {

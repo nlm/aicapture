@@ -54,6 +54,12 @@ type Record struct {
 	OutputTPS *float64
 
 	StopReason string
+
+	RequestPayload           []byte
+	ResponsePayload          []byte
+	RequestPayloadTruncated  bool
+	ResponsePayloadTruncated bool
+	PayloadsEvicted          bool
 }
 
 func Percentile(sorted []float64, p float64) float64 {
