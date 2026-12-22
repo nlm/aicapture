@@ -1,5 +1,5 @@
 [Unit]
-Description=aicapture HTTPS inference API observer
+Description=aicapture AI agent inference and traffic observer
 Documentation=file:/usr/share/doc/aicapture/README.md
 After=network-online.target
 Wants=network-online.target
@@ -13,15 +13,20 @@ Type=simple
 User=aicapture
 Group=aicapture
 
-# Required checks gate startup. Prefix with '-' (ExecStartPre=-...) if you want
-# doctor warnings to be non-fatal.
+# Required checks gate startup, including kernel 5.8+ and BTF at
+# /sys/kernel/btf/vmlinux for the eBPF flow collector. Prefix with '-'
+# (ExecStartPre=-...) if you want doctor warnings to be non-fatal.
 ExecStartPre=/usr/local/bin/aicapture doctor --config /etc/aicapture/config.toml
+# Defaults to --mode inference. Add --mode traffic to stream the traffic audit
+# JSONL sink, or run `aicapture tui` interactively for live views.
 ExecStart=/usr/local/bin/aicapture capture --config /etc/aicapture/config.toml
 
 Restart=on-failure
 RestartSec=5
 
 AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_SYS_PTRACE CAP_NET_ADMIN
+# Raise the memlock limit for the in-process eBPF flow collector.
+LimitMEMLOCK=infinity
 ConfigurationDirectory=aicapture
 ConfigurationDirectoryMode=0750
 

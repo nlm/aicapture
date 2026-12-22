@@ -1,17 +1,24 @@
 # aicapture
 
-`aicapture` is a Linux-local, out-of-data-path observer for HTTPS inference API
-calls made by AI coding agents such as Crush, Claude Code, OpenCode, Codex,
-Aider, and Gemini CLI. It observes decrypted TLS traffic with eCapture, records
+`aicapture` is a Linux-local, out-of-data-path observer for AI coding agents
+such as Crush, Claude Code, OpenCode, Codex, Aider, and Gemini CLI. It
+observes decrypted TLS inference API traffic with eCapture, records
 per-request latency, streaming, token, and error metrics, and attributes each
-request to an agent profile.
+request to an agent profile. It can also audit external connections of
+profiled agents (and their descendants) with a process-scoped eBPF flow
+collector that records destinations, DNS names, SNI/HTTP host, bytes,
+protocol, and classification.
 
 - `aicapture capture` captures traffic and streams records to the configured
-  sink: JSONL on stdout (default) or Langfuse.
+  sink: JSONL on stdout (default) or Langfuse. `--mode inference` (default)
+  streams inference records (`aicapture.request.v1`); `--mode traffic` runs
+  the flow collector and streams traffic records (`aicapture.traffic.v1`).
 - `aicapture tui` is an interactive live dashboard. It always runs capture
   in-memory, needs no separate `capture` process, and writes no local data.
+  `--mode all|inference|traffic` selects which engines run (default `all`).
   Its default initial time window is `15m`.
-- `aicapture doctor` checks prerequisites, profiles, and configuration.
+- `aicapture doctor` checks prerequisites, profiles, kernel/BTF support, and
+  configuration.
 
 ## Purpose and non-goals
 
@@ -37,6 +44,43 @@ Recognized calls are POST requests matching the configured endpoint patterns
 streaming (SSE) and non-streaming JSON responses are supported over HTTP/1.1 and
 HTTP/2.
 
+## Traffic audit
+
+The traffic audit engine is a process-scoped CO-RE eBPF collector loaded
+in-process (no separate daemon). It observes TCP and UDP socket lifecycle and
+byte/packet counts for enabled profiles and their descendants only; traffic
+from disabled or unknown processes is not captured, and no host-wide traffic
+is recorded. It seeds already-open sockets for scoped processes at startup so
+agents started before `aicapture` are visible. Host-namespace processes are in
+scope; agents inside containers or other namespaces are out of scope.
+
+Each flow record includes the profile (`agent`), PID/comm/cgroup, protocol
+(`tcp`/`udp`), local and remote addresses, byte and packet counts, first/last
+seen times, and classification. The display host is resolved by priority:
+TLS SNI or QUIC SNI / plaintext HTTP `Host`, then a DNS answer mapping for the
+remote IP, otherwise empty. `host_source` is `sni`, `quic_sni`, `http_host`,
+`dns`, or empty, and `dns_names` lists names learned for that flow. A flow is
+classified `inference` when correlated with a decoded inference exchange
+(`inference_decoded: true`), or when its host matches a configured provider
+key or the host portion of an endpoint pattern without decoded correlation
+(`inference_decoded: false`, undecoded inference); path-only patterns cannot
+classify undecoded flows. Everything else is `other`.
+
+Loopback is excluded from exported flows. The one exception is DNS traffic
+(remote port 53, UDP or TCP) from a scoped process to a loopback stub resolver
+such as `127.0.0.53` or `127.0.0.11`: it is observed only to parse qnames and
+A/AAAA answers for IP-to-name mapping and is never emitted as a flow record.
+DNS over HTTPS/TLS is not decoded; those connections appear as ordinary flows
+to the resolver, with labels from destination SNI/HTTP Host.
+
+Payload copies are bounded (first client payload bytes up to 1024 bytes, and
+DNS-sized receive payloads) and used only transiently to extract DNS qname,
+TLS SNI, QUIC SNI (best effort), and plaintext HTTP `Host`; the bytes are
+discarded after parsing. No bodies, header values, or URL paths are stored or
+exported. Flow updates are emitted on open, at least every 30 seconds while
+active, and on close or after an idle timeout (60 seconds). The BPF maps,
+ring buffer, and userspace flow table are bounded.
+
 ## Requirements
 
 - Linux with Go 1.26.8 or newer to build (no CGO).
@@ -46,6 +90,12 @@ HTTP/2.
   The `tls`, `gotls`, and `gnutls` modules are supported for v1.
 - Capture privileges: run `capture` or `tui` as root, or grant the service
   `CAP_BPF CAP_PERFMON CAP_SYS_PTRACE CAP_NET_ADMIN` (kernel 5.8+).
+- Traffic audit collector: Linux kernel 5.8+ with readable kernel BTF at
+  `/sys/kernel/btf/vmlinux` (CO-RE eBPF, loaded in-process). Host-namespace
+  processes only. `capture --mode traffic` and `tui --mode all|traffic` need
+  these; `doctor` verifies them as required `kernel` and `btf` checks.
+  `capture --mode inference` and `tui --mode inference` run only the eCapture
+  inference path.
 
 Build and test:
 
@@ -96,7 +146,8 @@ detect_any_model_json = false
 
 # Capture sink: "json" (default) or "langfuse".
 # json writes one JSON object per line to stdout and diagnostics to stderr.
-# langfuse batches trace/generation events to the Langfuse ingestion API.
+# langfuse batches trace/generation events to the Langfuse ingestion API and is
+# valid only for inference mode; capture --mode traffic rejects langfuse.
 # Sink validation applies to capture and doctor. tui never writes to a sink and
 # ignores this setting, including invalid or legacy values.
 sink = "json"
@@ -213,8 +264,14 @@ basename), then profile name order.
 Inference capture records all recognized requests because eCapture probes are
 host-wide. Each record's `agent` is the name of the matching enabled profile,
 or an empty string when no enabled profile matches (unattributed). Disabling a
-profile limits attribution and its `gotls` probes; traffic from disabled or
-unknown processes is still captured with an empty `agent` (`""`).
+profile limits attribution and its `gotls` probes; inference traffic from
+disabled or unknown processes is still captured with an empty `agent` (`""`).
+
+Traffic audit capture is strictly scoped to enabled profiles and their
+descendants. Events for processes that attribute to no enabled profile are
+dropped without creating a flow or DNS mapping, and every traffic record's
+`agent` is a matching enabled profile name. Disabling a profile or passing
+`--profile` also limits which processes the flow collector observes.
 
 **Go TLS (`gotls`) caveat:** `ecapture gotls` uses pcapng packet capture and
 needs the TLS handshake to decrypt a connection. Connections opened before the
@@ -239,6 +296,11 @@ non-root config defaults.
 
 Under systemd, `capture`'s default JSONL sink writes one JSON object per line
 to stdout (collected by journald), while diagnostics and warnings go to stderr.
+The unit sets `LimitMEMLOCK=infinity` for the eBPF flow collector and runs
+`aicapture doctor` as `ExecStartPre` so missing kernel 5.8+/BTF support is
+caught before startup. Use `capture --mode traffic` to stream the traffic audit
+JSONL sink, or run `aicapture tui` interactively for live inference and
+traffic views.
 
 To run as root instead, remove `User=`, `Group=`, and `AmbientCapabilities=` from
 the unit and point `--config` at the root default
@@ -270,6 +332,7 @@ oldest entries evicted first.
 
 ```bash
 sudo aicapture capture --config /etc/aicapture/config.toml
+sudo aicapture capture --mode traffic --config /etc/aicapture/config.toml
 sudo aicapture capture --profile crush --profile claude
 sudo aicapture capture --verbose   # or -v: startup info, probe logs, ops, heartbeats
 sudo aicapture capture --reset-connections   # reset existing :443 sockets of gotls binaries
@@ -280,10 +343,15 @@ sudo aicapture capture --sink langfuse --config /etc/aicapture/config.toml --lan
 Flags:
 
 - `--config PATH`: config file path.
+- `--mode inference|traffic`: capture mode (default `inference`); unknown modes
+  exit non-zero. `inference` runs the eCapture probes and inference pipeline.
+  `traffic` runs only the process-scoped eBPF flow collector and streams
+  `aicapture.traffic.v1` JSONL; `langfuse` sink is rejected in traffic mode.
 - `--profile NAME`: enable only the named profile(s) for this run; repeatable or
   comma-separated. Unknown names exit non-zero.
 - `--sink json|langfuse`: select the capture sink, overriding config `sink`
-  (including when the configured sink is invalid or legacy).
+  (including when the configured sink is invalid or legacy). `traffic` mode
+  requires `json`.
 - `--langfuse-host URL`: override `LANGFUSE_HOST` and `[langfuse] host` for the
   `langfuse` sink. Precedence is flag, then environment, then config.
 - `--foreground`: run in the foreground (default true).
@@ -292,48 +360,101 @@ Flags:
 - `--reset-connections`: reset existing port-443 sockets owned by configured
   `gotls` binaries after probe startup.
 
-`capture` starts the configured probes and runs the record pipeline into the
-selected sink. With `--verbose`/`-v` (or `verbose = true` in config), startup
-summary, supervisor/pipeline ops events, and heartbeat lines go to stderr.
-Diagnostics and warnings always go to stderr so they never mix with sink output.
-It writes a heartbeat ops event every 10 seconds, unparsed-transport rollups
-every 60 seconds, and sweeps idle connections every 30 seconds. Startup checks
+`capture --mode inference` (the default) starts the configured eCapture probes
+and runs the inference record pipeline into the selected sink. With
+`--verbose`/`-v` (or `verbose = true` in config), startup summary,
+supervisor/pipeline ops events, and heartbeat lines go to stderr. Diagnostics
+and warnings always go to stderr so they never mix with sink output. It writes
+a heartbeat ops event every 10 seconds, unparsed-transport rollups every 60
+seconds, and sweeps idle connections every 30 seconds. Startup checks
 `ecapture tls --help` for `--text-raw` and `--text-source`; a failed check emits
 a warning and an `ecapture_check` ops event but the supervisor is still
 attempted.
 
+`capture --mode traffic` runs the eBPF flow collector only (no eCapture
+probes), scoped to enabled profiles and descendants, and writes one
+`aicapture.traffic.v1` JSON object per line to stdout. Flow updates are emitted
+on open, at least every 30 seconds while active, and on close or idle timeout.
+Collector or BPF load/BTF failures exit non-zero and are written to stderr (and
+as `flow` ops events when verbose); run `aicapture doctor` to diagnose them.
+See [Traffic audit](#traffic-audit) for scoping, host resolution, and privacy.
+
 Sinks:
 
-- `json` (default): writes one compact JSON object per line to stdout using
-  schema `aicapture.request.v1`, with an additive `agent` field (the matching
-  enabled profile name, or `""` when unattributed). Diagnostics go to stderr.
-  The process ignores `SIGPIPE` and treats a closed stdout pipe as a clean
+- `json` (default): writes one compact JSON object per line to stdout.
+  Inference mode uses schema `aicapture.request.v1` with an additive `agent`
+  field (the matching enabled profile name, or `""` when unattributed); traffic
+  mode uses schema `aicapture.traffic.v1`. Diagnostics go to stderr. The
+  process ignores `SIGPIPE` and treats a closed stdout pipe as a clean
   shutdown. No local files are created.
-- `langfuse`: sends `trace-create` and `generation-create` ingestion events in
-  batches to `<host>/api/public/ingestion` using HTTP basic auth from
+- `langfuse`: inference mode only; rejected in traffic mode. Sends
+  `trace-create` and `generation-create` ingestion events in batches to
+  `<host>/api/public/ingestion` using HTTP basic auth from
   `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY`, with bounded retries and the
   host from `--langfuse-host` / `LANGFUSE_HOST` / `[langfuse] host`. The agent
   name is included in trace metadata (`agent`) and generation metadata. Its
   state stays in memory; export failures are written to stderr.
 
+### JSONL schemas
+
+Inference JSONL (`capture --mode inference --sink json`, schema
+`aicapture.request.v1`) keeps the existing request metadata fields (timings,
+status, bytes, token counts, model, provider, endpoint, PID/process name, error
+text, and additive `agent`). See [Metric definitions](#metric-definitions).
+
+Traffic JSONL (`capture --mode traffic`, schema `aicapture.traffic.v1`) emits
+one upsert record per flow update. `dns_names` is always a JSON array (empty
+when no names are known). `host_source` is `sni`, `quic_sni`, `http_host`,
+`dns`, or empty; `classification` is `inference` or `other`.
+
+```json
+{
+  "schema": "aicapture.traffic.v1",
+  "flow_id": "string",
+  "agent": "crush",
+  "pid": 1234,
+  "comm": "crush",
+  "cgroup": "",
+  "protocol": "tcp",
+  "local_addr": "10.0.0.5:43210",
+  "remote_addr": "140.82.112.25:443",
+  "host": "api.anthropic.com",
+  "host_source": "sni",
+  "dns_names": ["api.anthropic.com"],
+  "first_seen_ms": 0,
+  "last_seen_ms": 0,
+  "bytes_out": 0,
+  "bytes_in": 0,
+  "packets_out": 0,
+  "packets_in": 0,
+  "classification": "inference",
+  "inference_decoded": true
+}
+```
+
 ### `aicapture tui`
 
 ```bash
 sudo aicapture tui                              # live capture, in-memory, no daemon needed
-sudo aicapture tui --since 15m --config /etc/aicapture/config.toml
-sudo aicapture tui --profile crush --since 1h
+sudo aicapture tui --mode traffic --since 15m --config /etc/aicapture/config.toml
+sudo aicapture tui --mode inference --profile crush --since 1h
 ```
 
-`tui` is always live and in-memory. It runs the configured probes and metric
-pipeline itself, polling every second, so launching `aicapture tui` alone shows
-live agent traffic without starting `capture`, using a sink, or persisting
-anything. `tui` ignores config `sink` entirely, including invalid or legacy
-values; sink validation applies to `capture` and `doctor`. The initial time
-window is `15m` by default; `--since` accepts a Go duration or a day suffix
-(`d`), and `w`/`F6` cycles `15m` -> `1h` -> `24h`.
+`tui` is always live and in-memory. It runs the inference probes and/or the
+eBPF flow collector itself, polling every second, so launching `aicapture tui`
+alone shows live agent traffic without starting `capture`, using a sink, or
+persisting anything. `--mode all` (default) runs both engines, `--mode
+inference` runs only inference capture (traffic views show a disabled
+placeholder), and `--mode traffic` runs only the flow collector (inference
+views show a disabled placeholder). `tui` ignores config `sink` entirely,
+including invalid or legacy values; sink validation applies to `capture` and
+`doctor`, and a `langfuse` config does not make `tui --mode traffic` fail. The
+initial time window is `15m` by default; `--since` accepts a Go duration or a
+day suffix (`d`), and `w`/`F6` cycles `15m` -> `1h` -> `24h`.
 
 Flags: `--config PATH`, `--profile NAME` (repeatable or comma-separated),
-`--since DURATION` (default `15m`), and `--reset-connections`.
+`--mode all|inference|traffic` (default `all`), `--since DURATION` (default
+`15m`), and `--reset-connections`.
 
 The htop-inspired header shows request/error/pending/stream/token meters,
 average latency and TPS gauges, per-process bars, an REQ/ERR/TOK activity
@@ -350,9 +471,10 @@ Tabs are **Live** (scrollable requests with latency bars and detail pane),
 (colored probe/progress events), and **Audit** (external traffic flow view
 with detail pane and filtering). The status bar shows capture heartbeat age,
 probe status, active tab, time window, and filter; the footer shows function-key
-shortcuts. The Audit tab renders flows from the live store; the in-process
-traffic collector that populates external flows is part of the upcoming agent
-observability work (see [Upcoming](#upcoming)).
+shortcuts. The Audit tab renders live flows from the in-process traffic
+collector (from `live.Flow` records in the live store), including host/host
+source, DNS names, bytes, protocol, classification, and undecoded inference
+markers; engine status shows `flow` health alongside probe health.
 
 Keys:
 
@@ -378,7 +500,9 @@ aicapture doctor --config /etc/aicapture/config.toml --langfuse-host https://clo
 ```
 
 `--langfuse-host` overrides the Langfuse host for the `langfuse` sink check.
-Checks config validity, capabilities (root is OK), `ecapture tls --help` for
+Checks config validity, capabilities (root is OK), kernel release (`kernel`
+required check: major.minor 5.8 or newer for the flow collector), kernel BTF at
+`/sys/kernel/btf/vmlinux` (`btf` required check), `ecapture tls --help` for
 `--text-raw`/`--text-source`, resolved `gotls` binaries and configured profile
 `gotls` entries, profile executable lookups, and the configured capture
 interface when set. Per-sink checks depend on `sink`: `langfuse` performs a
@@ -431,11 +555,8 @@ checks.
 
 ## Upcoming
 
-This is the core agent observability release. Follow-up plans add:
+Follow-up work adds:
 
-- An in-process, profile-scoped eBPF traffic collector for DNS/QUIC/plaintext
-  and non-443 external destination auditing, `capture --mode traffic`, and
-  traffic records using schema `aicapture.traffic.v1`.
 - A btop-style TUI rebuild with Overview, Inference, Requests, Traffic, and
   Capture views, shared number/duration formatting, and profile/engine health
   panels.
@@ -443,14 +564,26 @@ This is the core agent observability release. Follow-up plans add:
 ## Privacy
 
 `aicapture` never persists request or response bodies, header values, cookies,
-API keys, or `Authorization` tokens. Bodies and headers are held in memory only
-long enough to extract model, stream flag, usage, stop reason, and error
-information, then discarded. Only requests matching configured endpoint
-patterns (or the optional any-model JSON rule) are recorded. Records hold only
-metadata: timings, sizes, token counts, status/error text, PID/process name,
-agent profile name, and probe ops events. The `json` and `langfuse` sinks emit
-only those request metadata fields; bodies, header values, and API keys are
-never included. Langfuse credentials are read only from the environment.
+API keys, `Authorization` tokens, or URL paths/queries for non-inference
+traffic. Inference bodies and headers are held in memory only long enough to
+extract model, stream flag, usage, stop reason, and error information, then
+discarded. Only inference requests matching configured endpoint patterns (or
+the optional any-model JSON rule) are recorded. Inference records hold only
+metadata: timings, sizes, token counts, status/error text, endpoint path,
+PID/process name, agent profile name, and probe ops events.
+
+The traffic audit collector is scoped to enabled profiles and descendants and
+exports only flow metadata: agent/profile, PID/comm/cgroup, protocol, local
+and remote addresses, resolved host name and source (`sni`, `quic_sni`,
+`http_host`, `dns`, or empty), `dns_names`, byte and packet counts, timings,
+classification, and `inference_decoded`. To extract names, the BPF program
+copies only bounded first-payload/DNS-sized bytes into userspace; they are
+parsed for DNS qname, TLS/QUIC SNI, and plaintext HTTP `Host` and then
+discarded, never stored or exported. Loopback DNS answers observed for
+IP-to-name mapping are held in memory only and are never emitted as flows. The
+`json` and `langfuse` sinks emit only the metadata fields described above;
+bodies, header values, paths, and API keys are never included. Langfuse
+credentials are read only from the environment.
 
 ## Troubleshooting
 
@@ -471,6 +604,18 @@ never included. Langfuse credentials are read only from the environment.
 - **Permission errors**: run `capture` or `tui` as root or with the four
   ambient capabilities listed above; `doctor` shows missing capabilities for
   non-root users.
+- **Traffic collector failure / doctor `btf` or `kernel` failure**: the flow
+  collector requires Linux kernel 5.8+ and readable kernel BTF at
+  `/sys/kernel/btf/vmlinux`. `capture --mode traffic` exits non-zero on BPF
+  load/BTF/permission failure; in `tui --mode all`, inference capture continues
+  in a degraded state while the flow engine status shows the error. Verify with
+  `aicapture doctor` and check `/sys/kernel/btf/vmlinux`.
+- **Missing or wrong host names in traffic audit**: hosts come from TLS/QUIC
+  SNI, plaintext HTTP `Host`, then DNS answers for port 53 (including loopback
+  stub resolvers, used only for mapping and never exported as flows). DNS over
+  HTTPS/TLS is not decoded, and QUIC SNI extraction is best effort; such flows
+  appear with empty host or destination SNI/Host labels. Only enabled profile
+  processes and descendants are observed.
 - **Unexpected or missing `agent` in output**: the `agent` field is the matching
   enabled profile name and is empty when no enabled profile matches the
   request's process or its ancestors. Check the profile's `executables`/`cgroup`

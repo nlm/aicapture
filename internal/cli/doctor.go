@@ -21,14 +21,15 @@ type CheckResult struct {
 }
 
 type DoctorEnv struct {
-	UID          int
-	CapEff       uint64
-	Stat         func(string) (os.FileInfo, error)
-	LookPath     func(string) (string, error)
-	CheckEcap    func() CheckResult
-	Interfaces   []string
-	Getenv       func(string) string
-	LangfuseHost string
+	UID           int
+	CapEff        uint64
+	Stat          func(string) (os.FileInfo, error)
+	LookPath      func(string) (string, error)
+	CheckEcap     func() CheckResult
+	Interfaces    []string
+	Getenv        func(string) string
+	LangfuseHost  string
+	KernelRelease string
 }
 
 func ParseCapEff(status string) uint64 {
@@ -129,6 +130,17 @@ func RunChecks(cfg config.Config, set *profiles.Set, env DoctorEnv) []CheckResul
 			results = append(results, CheckResult{Name: "capabilities", Required: true, OK: false, Detail: "missing " + strings.Join(missing, ", ")})
 		}
 	}
+
+	const btfPath = "/sys/kernel/btf/vmlinux"
+	if fi, err := stat(btfPath); err != nil {
+		results = append(results, CheckResult{Name: "btf", Required: true, OK: false, Detail: "BTF unavailable at " + btfPath + ": " + err.Error()})
+	} else if fi != nil && fi.IsDir() {
+		results = append(results, CheckResult{Name: "btf", Required: true, OK: false, Detail: "BTF path " + btfPath + " is a directory"})
+	} else {
+		results = append(results, CheckResult{Name: "btf", Required: true, OK: true, Detail: "BTF available at " + btfPath})
+	}
+
+	results = append(results, checkKernelRelease(env.KernelRelease))
 
 	if env.CheckEcap != nil {
 		res := env.CheckEcap()
@@ -246,6 +258,59 @@ func RunChecks(cfg config.Config, set *profiles.Set, env DoctorEnv) []CheckResul
 		}
 	}
 	return results
+}
+
+func checkKernelRelease(release string) CheckResult {
+	res := CheckResult{Name: "kernel", Required: true}
+	release = strings.TrimSpace(release)
+	if release == "" {
+		res.OK = true
+		res.Detail = "kernel release unavailable; flow collector requires 5.8+"
+		return res
+	}
+	major, minor, ok := parseKernelMajorMinor(release)
+	if !ok {
+		res.Detail = fmt.Sprintf("cannot parse kernel release %q; flow collector requires 5.8+", release)
+		return res
+	}
+	if major < 5 || (major == 5 && minor < 8) {
+		res.Detail = fmt.Sprintf("kernel %s is older than 5.8 required for the flow collector", release)
+		return res
+	}
+	res.OK = true
+	res.Detail = fmt.Sprintf("kernel %s (>= 5.8)", release)
+	return res
+}
+
+func parseKernelMajorMinor(release string) (int, int, bool) {
+	parts := strings.Split(release, ".")
+	if len(parts) < 2 {
+		return 0, 0, false
+	}
+	major, ok := parseLeadingInt(parts[0])
+	if !ok {
+		return 0, 0, false
+	}
+	minor, ok := parseLeadingInt(parts[1])
+	if !ok {
+		return 0, 0, false
+	}
+	return major, minor, true
+}
+
+func parseLeadingInt(s string) (int, bool) {
+	end := 0
+	for end < len(s) && s[end] >= '0' && s[end] <= '9' {
+		end++
+	}
+	if end == 0 {
+		return 0, false
+	}
+	v, err := strconv.Atoi(s[:end])
+	if err != nil {
+		return 0, false
+	}
+	return v, true
 }
 
 func cleanedPath(path string) string {

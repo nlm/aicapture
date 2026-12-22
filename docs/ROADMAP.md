@@ -1,12 +1,12 @@
 # aicapture roadmap
 
-Deferred polish and follow-up items from the v1 implementation review are listed
-here for future iterations.
+Deferred polish and follow-up items from the v1 and agent observability
+implementation reviews are listed here for future iterations.
 
 ## Deferred minors
 
-- **TUI diagnostics**: add a chunk-arrival gap sparkline, gap minimum, aggregate
-  gap/token columns, and error-rate sorting.
+- **TUI diagnostics**: add a chunk-arrival gap sparkline, gap minimum,
+  aggregate gap/token columns, and error-rate sorting.
 - **Parser warnings**: surface parser skip counts and unknown-kind warnings as
   periodic ops event rollups.
 - **Fuzz tests**: add fuzz targets for the eCapture record parser, SSE parser,
@@ -20,15 +20,24 @@ here for future iterations.
 - **HPACK settings**: honor peer `SETTINGS_HEADER_TABLE_SIZE` updates instead of
   fixing HTTP/2 HPACK decoders at 4096 bytes.
 
+## Traffic collector follow-ups
+
+- **QUIC detail**: QUIC Initial SNI extraction stays best effort; HTTP/3/QUIC
+  payloads are not decrypted and do not produce inference metrics.
+- **Seeding coverage**: already-open sockets are seeded from `/proc` for scoped
+  host PIDs; consider additional seed sources for long-lived sockets.
+- **Compatibility matrix**: validate CO-RE object layouts and socket tracing
+  across more kernel versions around the pre-6.3 `iov_iter` split and record a
+  supported kernel matrix.
+
 ## Out-of-scope futures
 
 - Multi-sink fan-out.
 - Durable Langfuse outbox.
-- `export-langfuse` backfill.
 - `traceparent` correlation.
 
 ## Follow-up checks
 
-- Consider preflight verification for a pinned eCapture version range, kernel
-  BTF availability, and probe symbol resolution once a validated eCapture range
-  is established.
+- Consider preflight verification for a pinned eCapture version range and probe
+  symbol resolution once a validated eCapture range is established.
+- Add privileged BPF integration coverage in CI on a BTF-capable kernel.

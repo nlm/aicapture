@@ -124,6 +124,20 @@ func listInterfaceNames() []string {
 	return names
 }
 
+func readKernelRelease() string {
+	if data, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
+		if release := strings.TrimSpace(string(data)); release != "" {
+			return release
+		}
+	}
+	if out, err := execRun("uname", "-r"); err == nil {
+		if release := strings.TrimSpace(string(out)); release != "" {
+			return release
+		}
+	}
+	return ""
+}
+
 func runDoctorCmd(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -142,13 +156,14 @@ func runDoctorCmd(args []string, stdout, stderr io.Writer) int {
 		capEff = ParseCapEff(string(data))
 	}
 	env := DoctorEnv{
-		UID:          os.Geteuid(),
-		CapEff:       capEff,
-		Stat:         os.Stat,
-		LookPath:     exec.LookPath,
-		Interfaces:   listInterfaceNames(),
-		Getenv:       os.Getenv,
-		LangfuseHost: *langfuseHost,
+		UID:           os.Geteuid(),
+		CapEff:        capEff,
+		Stat:          os.Stat,
+		LookPath:      exec.LookPath,
+		Interfaces:    listInterfaceNames(),
+		Getenv:        os.Getenv,
+		LangfuseHost:  *langfuseHost,
+		KernelRelease: readKernelRelease(),
 		CheckEcap: func() CheckResult {
 			return CheckEcapture(cfg.EcapBin, execRun)
 		},

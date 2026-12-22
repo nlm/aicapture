@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"aicapture/internal/config"
 	"aicapture/internal/profiles"
@@ -78,9 +79,10 @@ func TestRunChecksAndFormat(t *testing.T) {
 	cfg.Profiles["crush"] = config.Profile{Executables: []string{"crush"}, GoTLS: []string{missing}}
 	set := resolvedSet(t, cfg, func(string) (string, error) { return missing, nil })
 	env := DoctorEnv{
-		UID:    0,
-		CapEff: ^uint64(0),
-		Stat:   os.Stat,
+		UID:           0,
+		CapEff:        ^uint64(0),
+		Stat:          os.Stat,
+		KernelRelease: "6.8.0-40-generic",
 		CheckEcap: func() CheckResult {
 			return CheckResult{Name: "ecapture", OK: true, Required: true, Detail: "ok"}
 		},
@@ -217,7 +219,7 @@ func TestDoctorSinkChecks(t *testing.T) {
 
 	defaultCfg := config.Defaults()
 	defaultResults := RunChecks(defaultCfg, resolvedSet(t, defaultCfg, noLookup), DoctorEnv{
-		UID: 0, CapEff: ^uint64(0), Stat: os.Stat, CheckEcap: ecap, Getenv: envMap(nil),
+		UID: 0, CapEff: ^uint64(0), Stat: os.Stat, CheckEcap: ecap, Getenv: envMap(nil), KernelRelease: "6.8.0-40-generic",
 	})
 	if find(defaultResults, "db_dir") != nil {
 		t.Fatalf("default json sink must not run db_dir check: %+v", defaultResults)
@@ -228,7 +230,7 @@ func TestDoctorSinkChecks(t *testing.T) {
 
 	jsonCfg := baseCfg(config.SinkJSON)
 	jsonResults := RunChecks(jsonCfg, resolvedSet(t, jsonCfg, noLookup), DoctorEnv{
-		UID: 0, CapEff: ^uint64(0), Stat: os.Stat, CheckEcap: ecap, Getenv: envMap(nil),
+		UID: 0, CapEff: ^uint64(0), Stat: os.Stat, CheckEcap: ecap, Getenv: envMap(nil), KernelRelease: "6.8.0-40-generic",
 	})
 	if find(jsonResults, "db_dir") != nil {
 		t.Fatalf("json sink must not run db_dir check: %+v", jsonResults)
@@ -244,7 +246,7 @@ func TestDoctorSinkChecks(t *testing.T) {
 	})
 	lfCfg := baseCfg(config.SinkLangfuse)
 	lfResults := RunChecks(lfCfg, resolvedSet(t, lfCfg, noLookup), DoctorEnv{
-		UID: 0, CapEff: ^uint64(0), Stat: os.Stat, CheckEcap: ecap, Getenv: lfEnv,
+		UID: 0, CapEff: ^uint64(0), Stat: os.Stat, CheckEcap: ecap, Getenv: lfEnv, KernelRelease: "6.8.0-40-generic",
 	})
 	if find(lfResults, "db_dir") != nil {
 		t.Fatalf("langfuse sink must not run db_dir check: %+v", lfResults)
@@ -263,7 +265,7 @@ func TestDoctorSinkChecks(t *testing.T) {
 	}
 
 	missingResults := RunChecks(lfCfg, resolvedSet(t, lfCfg, noLookup), DoctorEnv{
-		UID: 0, CapEff: ^uint64(0), Stat: os.Stat, CheckEcap: ecap,
+		UID: 0, CapEff: ^uint64(0), Stat: os.Stat, CheckEcap: ecap, KernelRelease: "6.8.0-40-generic",
 		Getenv: envMap(map[string]string{"LANGFUSE_HOST": "https://langfuse.example"}),
 	})
 	missingLF := find(missingResults, "langfuse")
@@ -273,7 +275,7 @@ func TestDoctorSinkChecks(t *testing.T) {
 
 	sqliteCfg := baseCfg("sqlite")
 	sqliteResults := RunChecks(sqliteCfg, resolvedSet(t, sqliteCfg, noLookup), DoctorEnv{
-		UID: 0, CapEff: ^uint64(0), Stat: os.Stat, CheckEcap: ecap, Getenv: envMap(nil),
+		UID: 0, CapEff: ^uint64(0), Stat: os.Stat, CheckEcap: ecap, Getenv: envMap(nil), KernelRelease: "6.8.0-40-generic",
 	})
 	if find(sqliteResults, "db_dir") != nil {
 		t.Fatalf("sqlite sink must not run db_dir check: %+v", sqliteResults)
@@ -295,9 +297,10 @@ func TestDoctorChecksProfileGoTLS(t *testing.T) {
 		t.Fatal(err)
 	}
 	results := RunChecks(cfg, set, DoctorEnv{
-		UID:    0,
-		CapEff: ^uint64(0),
-		Stat:   os.Stat,
+		UID:           0,
+		CapEff:        ^uint64(0),
+		Stat:          os.Stat,
+		KernelRelease: "6.8.0-40-generic",
 		CheckEcap: func() CheckResult {
 			return CheckResult{Name: "ecapture", OK: true, Required: true}
 		},
@@ -325,10 +328,11 @@ func TestDoctorConfiguredMissingGoTLSFailsUnderRealLookup(t *testing.T) {
 		t.Fatalf("resolution should discard missing gotls entry, got %v", got)
 	}
 	results := RunChecks(cfg, set, DoctorEnv{
-		UID:      0,
-		CapEff:   ^uint64(0),
-		Stat:     os.Stat,
-		LookPath: exec.LookPath,
+		UID:           0,
+		CapEff:        ^uint64(0),
+		Stat:          os.Stat,
+		LookPath:      exec.LookPath,
+		KernelRelease: "6.8.0-40-generic",
 		CheckEcap: func() CheckResult {
 			return CheckResult{Name: "ecapture", OK: true, Required: true}
 		},
@@ -348,9 +352,10 @@ func TestDoctorProfileLookupChecks(t *testing.T) {
 	cfg := config.Defaults()
 	set := resolvedSet(t, cfg, noLookup)
 	results := RunChecks(cfg, set, DoctorEnv{
-		UID:    0,
-		CapEff: ^uint64(0),
-		Stat:   os.Stat,
+		UID:           0,
+		CapEff:        ^uint64(0),
+		Stat:          os.Stat,
+		KernelRelease: "6.8.0-40-generic",
 		CheckEcap: func() CheckResult {
 			return CheckResult{Name: "ecapture", OK: true, Required: true}
 		},
@@ -376,4 +381,65 @@ func TestDoctorProfileLookupChecks(t *testing.T) {
 	if claudeRes == nil || claudeRes.OK || claudeRes.Required {
 		t.Fatalf("profile:claude check = %+v (%+v)", claudeRes, results)
 	}
+}
+
+func mustResolveProfiles(t *testing.T, cfg config.Config) *profiles.Set {
+	t.Helper()
+	return resolvedSet(t, cfg, noLookup)
+}
+
+func baseDoctorEnv() DoctorEnv {
+	return DoctorEnv{
+		UID:           0,
+		CapEff:        ^uint64(0),
+		Stat:          os.Stat,
+		KernelRelease: "6.8.0-40-generic",
+		CheckEcap: func() CheckResult {
+			return CheckResult{Name: "ecapture", Required: true, OK: true, Detail: "ok"}
+		},
+	}
+}
+
+func mustHave(t *testing.T, results []CheckResult, name string, required, ok bool) {
+	t.Helper()
+	for _, r := range results {
+		if r.Name != name {
+			continue
+		}
+		if r.Required != required || r.OK != ok {
+			t.Fatalf("check %q = %+v, want required=%v ok=%v (all %+v)", name, r, required, ok, results)
+		}
+		return
+	}
+	t.Fatalf("check %q missing: %+v", name, results)
+}
+
+type fakeFileInfo struct{ name string }
+
+func (f fakeFileInfo) Name() string       { return f.name }
+func (f fakeFileInfo) Size() int64        { return 1 }
+func (f fakeFileInfo) Mode() os.FileMode  { return 0 }
+func (f fakeFileInfo) ModTime() time.Time { return time.Time{} }
+func (f fakeFileInfo) IsDir() bool        { return false }
+func (f fakeFileInfo) Sys() any           { return nil }
+
+func TestDoctorBTFAndKernelChecks(t *testing.T) {
+	cfg := config.Defaults()
+	set := mustResolveProfiles(t, cfg)
+	env := baseDoctorEnv()
+	env.Stat = func(p string) (os.FileInfo, error) {
+		if p == "/sys/kernel/btf/vmlinux" {
+			return fakeFileInfo{name: "vmlinux"}, nil
+		}
+		return nil, os.ErrNotExist
+	}
+	env.KernelRelease = "6.8.0-40-generic"
+	res := RunChecks(cfg, set, env)
+	mustHave(t, res, "btf", true, true)
+	mustHave(t, res, "kernel", true, true)
+	env.KernelRelease = "4.19.0"
+	env.Stat = func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }
+	res = RunChecks(cfg, set, env)
+	mustHave(t, res, "btf", true, false)
+	mustHave(t, res, "kernel", true, false)
 }
