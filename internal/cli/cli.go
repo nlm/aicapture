@@ -181,6 +181,9 @@ func runDoctorCmd(args []string, stdout, stderr io.Writer) int {
 		results = append(results, CheckResult{Name: "profiles", Required: true, OK: false, Detail: err.Error()})
 	} else {
 		results = RunChecks(cfg, set, env)
+		if cfg.Probes.Bundled {
+			results = append(results, checkCoverage(set, defaultCoverageEnv())...)
+		}
 	}
 	FormatChecks(results, stdout)
 	for _, r := range results {

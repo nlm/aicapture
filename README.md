@@ -2,7 +2,8 @@
 
 `aicapture` is a Linux-local, out-of-data-path observer for AI coding agents
 such as Crush, Claude Code, OpenCode, Codex, Aider, and Gemini CLI. It
-observes decrypted TLS inference API traffic with eCapture, records
+observes decrypted TLS inference API traffic with eCapture and, for agents that
+bring their own TLS library, with its own eBPF probes. It records
 per-request latency, streaming, token, and error metrics, and attributes each
 request to an agent profile. It can also audit external connections of
 profiled agents (and their descendants) with a process-scoped eBPF flow
@@ -24,7 +25,7 @@ protocol, and classification.
 
 `aicapture` is transparent to the agent: there is no proxy, no MITM CA, no DNS
 interception, and no base-URL or environment-variable changes. It observes
-traffic after TLS decryption inside eCapture and never blocks, modifies, or
+traffic after TLS decryption inside the agent and never blocks, modifies, or
 replays requests.
 
 Non-goals in v1:
@@ -39,10 +40,27 @@ Non-goals in v1:
 
 Recognized calls are POST requests matching the configured endpoint patterns
 (defaults: `/v1/chat/completions`, `/v1/completions`, `/v1/responses`,
-`/v1/messages`), or any POST JSON body with a `model` string when
+`/backend-api/codex/responses`, `/v1/messages`, and four Gemini patterns), or any POST JSON body with a `model` string when
 `detect_any_model_json` is enabled. Both OpenAI-compatible and Anthropic
 streaming (SSE) and non-streaming JSON responses are supported over HTTP/1.1 and
-HTTP/2.
+HTTP/2, and so are Responses API turns over WebSockets, as Codex uses them.
+
+## How each agent is read
+
+| Agent | TLS library | Read by |
+| --- | --- | --- |
+| Claude Code, OpenCode | BoringSSL inside the program | built-in probes (`bundled`) |
+| Codex | AWS-LC inside the program | built-in probes (`bundled`) |
+| Crush | Go | `ecapture gotls` |
+| Aider, Gemini CLI | depends on the Python or Node.js build | `ecapture tls` if it uses the system's OpenSSL |
+
+`aicapture doctor` prints a `coverage:` line for each installed agent. The
+built-in probes find the library's functions by their code, because these
+programs have no symbols. If a new version of an agent changes too much, its
+line says `traffic only`: connections are still visible in the traffic audit,
+but there are no requests, tokens, or timings, and none are guessed. New and
+updated programs are picked up within seconds. This needs x86-64 and Linux
+5.17 or newer; elsewhere the rest works without it.
 
 ## Traffic audit
 
@@ -142,8 +160,8 @@ ecapture_bin = "ecapture"
 # Print probe/ops diagnostics to stderr (same as capture --verbose).
 verbose = false
 
-# After a gotls probe starts, reset established port-443 sockets owned by that
-# gotls binary so it reconnects and gotls can decrypt it (same as
+# After a gotls probe or the one for Codex starts, reset the established port-443
+# sockets of that program so it reconnects and can be read (same as
 # --reset-connections). Requires root/CAP_NET_ADMIN and may abort in-flight
 # requests.
 reset_connections = false
@@ -174,6 +192,7 @@ endpoint_patterns = [
   "/v1/chat/completions",
   "/v1/completions",
   "/v1/responses",
+  "/backend-api/codex/responses",   # Codex with a ChatGPT login
   "/v1/messages",
   # plus the four default Gemini patterns (generateContent and
   # streamGenerateContent); setting this list replaces all of the defaults
@@ -195,6 +214,7 @@ host = ""
 [probes]
 tls = true        # OpenSSL/BoringSSL probe; required
 gnutls = false    # GnuTLS probe; optional
+bundled = true    # built-in probes for agents with their own TLS library
 
 # Profiles. Built-ins always exist; entries with the same name override only
 # the fields they set (omitted or empty fields keep the built-in values).
@@ -295,7 +315,9 @@ opens a new TLS connection (restarting the target process forces this). Pass
 `--reset-connections` to `capture` or `tui` (or set `reset_connections = true`)
 to reset matching established port-443 sockets owned by configured `gotls`
 binaries after their probe starts; this forces reconnects but aborts in-flight
-requests and requires root/`CAP_NET_ADMIN`.
+requests and requires root/`CAP_NET_ADMIN`. The same goes for a Codex that was
+already running, because HTTP/2 and WebSockets can only be read from their
+start. Claude Code and OpenCode are readable from their next request.
 
 ## Deployment
 
@@ -372,7 +394,7 @@ Flags:
 - `--verbose` / `-v`: print startup summary, supervisor/pipeline ops events
   (including eCapture probe logs), and heartbeat lines to stderr.
 - `--reset-connections`: reset existing port-443 sockets owned by configured
-  `gotls` binaries after probe startup.
+  `gotls` binaries and by Codex after probe startup.
 
 `capture --mode inference` (the default) starts the configured eCapture probes
 and runs the inference record pipeline into the selected sink. With
@@ -672,8 +694,11 @@ credentials are read only from the environment.
   in `capture_error`, and later requests on the connection are still recorded.
   A chunk counts as lost once it is two seconds late.
 - **`connection_unreadable`**: the missing data included HTTP/2 headers, which
-  later headers depend on. Requests on that connection are hidden until the
+  later headers depend on, or the boundary between WebSocket messages. Requests on that connection are hidden until the
   agent opens a new one, because their values could be wrong.
+- **`connection_joined`**: an agent was already connected when capture started.
+  HTTP/1 connections are readable from the next request, others once the agent
+  reconnects (see `--reset-connections`).
 - **Compressed bodies**: gzip, deflate, brotli, and zstd are decoded for POST
   requests, up to 64 MiB per body, 8 MiB per captured chunk, and 64 bodies at a
   time. Beyond that, or with another encoding, status, sizes, and timings are

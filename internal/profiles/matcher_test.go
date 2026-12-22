@@ -1,6 +1,9 @@
 package profiles
 
 import (
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 
 	"aicapture/internal/config"
@@ -117,4 +120,47 @@ func equalInts(a, b []int) bool {
 		}
 	}
 	return true
+}
+
+func TestExecutablesFindsInstalledAndRunningPrograms(t *testing.T) {
+	dir := t.TempDir()
+	installed := filepath.Join(dir, "versions", "2.0")
+	if err := os.MkdirAll(filepath.Dir(installed), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(installed, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "claude")
+	if err := os.Symlink(installed, link); err != nil {
+		t.Fatal(err)
+	}
+	set, err := Resolve(config.Config{Profiles: map[string]config.Profile{"claude": {Executables: []string{"claude"}}}}, nil, func(string) (string, error) { return link, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	procs := listLookup{
+		{PID: 10, Comm: "claude", Exe: "/old/versions/1.0"}, // still running after an update
+		{PID: 11, PPID: 10, Comm: "git", Exe: "/usr/bin/git"},
+		{PID: 12, Comm: "claude", Exe: "/old/versions/1.0"},
+	}
+	m := NewMatcher(set, procs)
+	m.lookPath = func(string) (string, error) { return link, nil }
+	got := m.Executables()
+	want := []Executable{{Profile: "claude", Path: installed, Open: installed}, {Profile: "claude", Path: "/old/versions/1.0", Open: "/proc/10/exe"}}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %+v\nwant %+v", got, want)
+	}
+}
+
+type listLookup []ProcInfo
+
+func (l listLookup) List() []ProcInfo { return l }
+func (l listLookup) Lookup(pid int64) (ProcInfo, bool) {
+	for _, p := range l {
+		if p.PID == pid {
+			return p, true
+		}
+	}
+	return ProcInfo{}, false
 }

@@ -1,6 +1,7 @@
 package profiles
 
 import (
+	"fmt"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -32,6 +33,8 @@ type Matcher struct {
 	set    *Set
 	lookup ProcLookup
 	rules  []matcherRule
+
+	lookPath func(string) (string, error)
 }
 
 // ProcInfo returns process metadata for pid from the matcher's lookup.
@@ -44,7 +47,7 @@ func (m *Matcher) ProcInfo(pid int64) (ProcInfo, bool) {
 
 // NewMatcher builds a matcher over the enabled profiles in set.
 func NewMatcher(set *Set, lookup ProcLookup) *Matcher {
-	m := &Matcher{set: set, lookup: lookup}
+	m := &Matcher{set: set, lookup: lookup, lookPath: DefaultLookup}
 	if set == nil {
 		return m
 	}
@@ -245,6 +248,49 @@ func (m *Matcher) scopedProcs() []scopedProc {
 		out = append(out, scopedProc{pid: p.PID, profile: name})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].pid < out[j].pid })
+	return out
+}
+
+// Executable is a program file that belongs to a profile. Open is where to
+// read it, which for a running program works even if the file was replaced.
+type Executable struct {
+	Profile string
+	Path    string
+	Open    string
+}
+
+// Executables lists the installed and the running programs of all enabled
+// profiles, without the other programs that they start.
+func (m *Matcher) Executables() []Executable {
+	if m == nil {
+		return nil
+	}
+	var out []Executable
+	seen := map[Executable]bool{}
+	add := func(profile, path, open string) {
+		if key := (Executable{Profile: profile, Path: path}); path != "" && !seen[key] {
+			seen[key] = true
+			out = append(out, Executable{Profile: profile, Path: path, Open: open})
+		}
+	}
+	var procs []ProcInfo
+	if enum, ok := m.lookup.(ProcEnumerator); ok {
+		procs = enum.List()
+	}
+	for _, rule := range m.rules {
+		for _, pattern := range rule.profile.Executables {
+			for _, path := range resolveExecutableCandidates(pattern, m.lookPath) {
+				if real, err := filepath.EvalSymlinks(path); err == nil {
+					add(rule.name, real, real)
+				}
+			}
+			for _, p := range procs {
+				if _, ok := matchExecutable(pattern, p); ok {
+					add(rule.name, p.Exe, fmt.Sprintf("/proc/%d/exe", p.PID))
+				}
+			}
+		}
+	}
 	return out
 }
 

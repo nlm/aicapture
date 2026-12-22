@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"aicapture/internal/bundledtls"
 	"aicapture/internal/config"
 	"aicapture/internal/live"
 	"aicapture/internal/probes"
@@ -73,7 +74,7 @@ func profileStatusesWithOps(set *profiles.Set, matcher *profiles.Matcher, ops []
 		if matcher != nil {
 			matched = matchedByProfile[name]
 		}
-		state, lastErr := profileProbeState(prof, ops)
+		state, lastErr := profileProbeState(name, prof, ops)
 		out = append(out, live.ProfileStatus{
 			Name:        name,
 			Enabled:     true,
@@ -88,13 +89,13 @@ func profileStatusesWithOps(set *profiles.Set, matcher *profiles.Matcher, ops []
 	return out
 }
 
-func profileProbeState(prof config.Profile, ops []live.OpEvent) (string, string) {
+func profileProbeState(name string, prof config.Profile, ops []live.OpEvent) (string, string) {
 	state := "configured"
 	lastErr := ""
 	var latest time.Time
 	haveLatest := false
 	for _, op := range ops {
-		if !probeMatchesProfile(op.Probe, prof) {
+		if op.Probe != bundledtls.StatusName(name) && !probeMatchesProfile(op.Probe, prof) {
 			continue
 		}
 		next := ""

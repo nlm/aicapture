@@ -421,7 +421,11 @@ func runCapture(ctx context.Context, cfg config.Config, set *profiles.Set, match
 			}
 		},
 	})
-	return runCaptureLoop(ctx, cfg, set, matcher, sup, sink, hooks, stderr)
+	var runner SupervisorRunner = sup
+	if cfg.Probes.Bundled {
+		runner = withBundledTLS(ctx, sup, cfg, matcher, emitOps)
+	}
+	return runCaptureLoop(ctx, cfg, set, matcher, runner, sink, hooks, stderr)
 }
 
 const resetConnectionsDelay = time.Second
