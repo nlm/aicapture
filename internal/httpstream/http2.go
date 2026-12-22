@@ -285,6 +285,9 @@ func (c *http2Conn) breakConn(direction string, lost int64, at time.Time) {
 		st.stop()
 		c.emitError(id, ErrDataLost, at)
 	}
+	for _, st := range c.streams {
+		st.stop()
+	}
 	c.streams, c.reqBuf, c.respBuf = nil, nil, nil
 	c.sink(Event{Time: at, Probe: c.probe, ConnectionID: c.connID, PID: c.pid, PName: c.pname, Kind: EventGap, Direction: direction, Err: ErrDataLost})
 }
@@ -572,6 +575,7 @@ func (c *http2Conn) finishHeaders(direction string, streamID uint32, block []byt
 			}
 		} else if endStream && !st.reqEnded {
 			st.reqEnded = true
+			st.reqBody.stop()
 			c.emitStream(streamID, EventRequestBodyComplete, at, nil)
 		}
 		return true

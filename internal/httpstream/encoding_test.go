@@ -223,9 +223,10 @@ func TestDecodersAreReleasedWhenConnectionsEnd(t *testing.T) {
 	t0 := time.Unix(5000, 0)
 	_, sink := collectEvents()
 	h1 := newHTTP1Conn("c1", sink)
-	h1.feed("request", []byte("POST / HTTP/1.1\r\nHost: h\r\nContent-Encoding: gzip\r\nContent-Length: 9\r\n\r\n"), t0, 1, "p")
+	h1.feed("request", []byte("POST / HTTP/1.1\r\nHost: h\r\nContent-Encoding: gzip\r\nContent-Length: 9\r\n\r\n\x1f"), t0, 1, "p")
 	h2 := newHTTP2Conn("c2", sink)
 	h2.feed("request", h2Frame(h2HeadersFrame, tfEndHeaders, 1, encodeH2(t, ":method", "POST", ":path", "/", "content-encoding", "zstd")), t0, 1, "p")
+	h2.feed("request", h2Frame(h2DataFrame, 0, 1, []byte{0x28}), t0, 1, "p")
 	if got := activeDecoders.Load(); got != before+2 {
 		t.Fatalf("active decoders = %d, want %d", got, before+2)
 	}
@@ -250,5 +251,52 @@ func TestOnlyPOSTBodiesAreDecoded(t *testing.T) {
 	h2.feed("response", h2Frame(h2HeadersFrame, tfEndHeaders, 1, encodeH2(t, ":status", "200", "content-encoding", "br")), t0, 1, "p")
 	if activeDecoders.Load() != before || hasKind(*got, EventDecodeError) {
 		t.Fatalf("a GET response was decoded: %v", kinds(*got))
+	}
+}
+
+func h2Post(t *testing.T, id uint32, flags byte) []byte {
+	return h2Frame(h2HeadersFrame, tfEndHeaders|flags, id, encodeH2(t, ":method", "POST", ":path", "/", "content-encoding", "gzip"))
+}
+
+func TestHTTP2ReleasesDecodersHoweverTheStreamEnds(t *testing.T) {
+	t0 := time.Unix(5000, 0)
+	body := encodeParts(t, "gzip", "abc")[0]
+	response := h2Frame(h2HeadersFrame, tfEndHeaders|tfEndStream, 1, encodeH2(t, ":status", "200"))
+	for name, run := range map[string]func(c *http2Conn){
+		"request trailers": func(c *http2Conn) {
+			c.feed("request", h2Post(t, 1, 0), t0, 1, "p")
+			c.feed("request", h2Frame(h2DataFrame, 0, 1, body), t0, 1, "p")
+			c.feed("request", h2Frame(h2HeadersFrame, tfEndHeaders|tfEndStream, 1, encodeH2(t, "x", "y")), t0, 1, "p")
+		},
+		"response seen before the request": func(c *http2Conn) {
+			c.feed("response", response, t0, 1, "p")
+			c.feed("request", h2Post(t, 1, 0), t0, 1, "p")
+			c.feed("request", h2Frame(h2DataFrame, 0, 1, body), t0, 1, "p")
+		},
+		"broken connection": func(c *http2Conn) {
+			c.feed("request", h2Post(t, 1, 0), t0, 1, "p")
+			c.feed("request", h2Frame(h2DataFrame, 0, 1, body), t0, 1, "p")
+			c.breakConn("response", 0, t0)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			before := activeDecoders.Load()
+			_, sink := collectEvents()
+			run(newHTTP2Conn("c", sink))
+			if got := activeDecoders.Load(); got != before {
+				t.Fatalf("%d decoders still held", got-before)
+			}
+		})
+	}
+}
+
+func TestHeadersAloneDoNotTakeADecoder(t *testing.T) {
+	before := activeDecoders.Load()
+	_, sink := collectEvents()
+	c := newHTTP2Conn("c", sink)
+	defer c.close(time.Unix(5000, 0))
+	c.feed("request", h2Post(t, 1, 0), time.Unix(5000, 0), 1, "p")
+	if got := activeDecoders.Load(); got != before {
+		t.Fatalf("active decoders = %d, want %d", got, before)
 	}
 }

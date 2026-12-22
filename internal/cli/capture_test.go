@@ -572,3 +572,10 @@ func TestCaptureTrafficCollectorStartFailure(t *testing.T) {
 		t.Fatalf("unexpected traffic output on failure: %q", stdout.String())
 	}
 }
+
+func TestOpsLineIsSafeOnATerminal(t *testing.T) {
+	line := formatOpsLine(time.Unix(0, 0), "warn", "tls", "x", "a\x1b[2Jb\nc\u009bd é")
+	if strings.ContainsAny(line, "\x1b\n\u009b") || !strings.Contains(line, "é") {
+		t.Fatalf("line = %q", line)
+	}
+}

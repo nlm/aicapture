@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"aicapture/internal/ecapture"
+	"aicapture/internal/httpstream"
 	"aicapture/internal/live"
 	"aicapture/internal/metrics"
 )
@@ -58,6 +59,16 @@ func TestLostChunkOnlyAffectsItsOwnRequest(t *testing.T) {
 	}
 	p.Close()
 	if len(ops) != 1 || ops[0].Code != "data_lost" || ops[0].Count != 1 || !strings.Contains(ops[0].Message, "60 bytes") {
+		t.Fatalf("ops = %+v", ops)
+	}
+}
+
+func TestUnreadableConnectionWarningQuotesProcessName(t *testing.T) {
+	var ops []live.OpEvent
+	opts := pipelineOptions()
+	opts.OnOps = func(e live.OpEvent) { ops = append(ops, e) }
+	NewPipeline(opts).handleEvent(httpstream.Event{Kind: httpstream.EventGap, Err: httpstream.ErrDataLost, PName: "a\x1b[2J"})
+	if len(ops) != 1 || strings.Contains(ops[0].Message, "\x1b") {
 		t.Fatalf("ops = %+v", ops)
 	}
 }

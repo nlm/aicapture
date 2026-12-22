@@ -65,6 +65,10 @@ func openDecoder(encoding string) (func(r io.Reader) (io.Reader, func(), error),
 	return nil, false
 }
 
+func unsupportedEncoding(encoding string) error {
+	return fmt.Errorf("unsupported content-encoding: %s", encoding)
+}
+
 // bodyDecoder decompresses a body piece by piece, returning at once whatever
 // each piece decodes to. The decompressors only know how to pull from a
 // reader, so they run in a coroutine that pauses when it runs out of input.
@@ -80,7 +84,7 @@ type bodyDecoder struct {
 func newBodyDecoder(encoding string) (*bodyDecoder, error) {
 	open, ok := openDecoder(encoding)
 	if !ok {
-		return nil, fmt.Errorf("unsupported content-encoding: %s", encoding)
+		return nil, unsupportedEncoding(encoding)
 	}
 	if activeDecoders.Add(1) > maxActiveDecoders {
 		activeDecoders.Add(-1)
@@ -166,8 +170,10 @@ const encodingIgnored = "ignored"
 
 // bodyStream turns the bytes of one body as sent into the bytes it holds.
 type bodyStream struct {
-	encoded bool
-	dec     *bodyDecoder // nil once the body can't be decoded
+	encoded  bool
+	encoding string       // what to decode, or empty for sizes only
+	dec      *bodyDecoder // opened by the first bytes of the body
+	stopped  bool
 }
 
 func (b *bodyStream) start(encoding string) error {
@@ -178,9 +184,11 @@ func (b *bodyStream) start(encoding string) error {
 	if encoding == encodingIgnored {
 		return nil
 	}
-	dec, err := newBodyDecoder(encoding)
-	b.dec = dec
-	return err
+	if _, ok := openDecoder(encoding); !ok {
+		return unsupportedEncoding(encoding)
+	}
+	b.encoding = encoding
+	return nil
 }
 
 // decode sets the body fields of a chunk event. An error means that the rest
@@ -191,10 +199,16 @@ func (b *bodyStream) decode(wire []byte, ev *Event) error {
 		return nil
 	}
 	ev.EncodedSize = len(wire)
-	if b.dec == nil {
+	if b.encoding == "" || b.stopped {
 		return nil
 	}
 	var err error
+	if b.dec == nil {
+		if b.dec, err = newBodyDecoder(b.encoding); err != nil {
+			b.stop()
+			return err
+		}
+	}
 	ev.Data, err = b.dec.feed(wire)
 	if err != nil {
 		b.stop()
@@ -206,8 +220,9 @@ func (b *bodyStream) decode(wire []byte, ev *Event) error {
 // can't be read from the middle.
 func (b *bodyStream) skip() { b.stop() }
 
-// stop releases the decoder. Every started body must be stopped.
+// stop releases the decoder for good. Every started body must be stopped.
 func (b *bodyStream) stop() {
+	b.stopped = true
 	if b.dec != nil {
 		b.dec.close()
 		b.dec = nil

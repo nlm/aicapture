@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -108,7 +109,14 @@ func formatOpsLine(at time.Time, level, probe, code, message string) string {
 	if message != "" {
 		line += " " + message
 	}
-	return line
+	// Messages can hold text from other processes, so keep it from controlling
+	// the terminal.
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, line)
 }
 
 func listInterfaceNames() []string {
