@@ -17,10 +17,11 @@ const (
 )
 
 const (
-	defaultMaxAge      = 24 * time.Hour
-	defaultMaxRequests = 5000
-	defaultMaxFlows    = 5000
-	defaultMaxOps      = 2000
+	defaultMaxAge                = 24 * time.Hour
+	defaultMaxRequests           = 5000
+	defaultMaxFlows              = 5000
+	defaultMaxOps                = 2000
+	defaultMaxPayloadBytes int64 = 64 << 20
 )
 
 type OpEvent struct {
@@ -103,21 +104,23 @@ type AggregateRow struct {
 }
 
 type Options struct {
-	MaxAge      time.Duration
-	MaxRequests int
-	MaxFlows    int
-	MaxOps      int
-	Now         func() time.Time
+	MaxAge          time.Duration
+	MaxRequests     int
+	MaxFlows        int
+	MaxOps          int
+	MaxPayloadBytes int64
+	Now             func() time.Time
 }
 
 type Store struct {
-	mu       sync.Mutex
-	opt      Options
-	requests map[string]metrics.Record
-	flows    map[string]Flow
-	ops      []OpEvent
-	profiles []ProfileStatus
-	engines  []EngineStatus
+	mu           sync.Mutex
+	opt          Options
+	requests     map[string]metrics.Record
+	flows        map[string]Flow
+	ops          []OpEvent
+	profiles     []ProfileStatus
+	engines      []EngineStatus
+	payloadBytes int64
 }
 
 func New(opt Options) *Store {
@@ -136,6 +139,9 @@ func New(opt Options) *Store {
 	if opt.MaxOps <= 0 {
 		opt.MaxOps = defaultMaxOps
 	}
+	if opt.MaxPayloadBytes <= 0 {
+		opt.MaxPayloadBytes = defaultMaxPayloadBytes
+	}
 	return &Store{
 		opt:      opt,
 		requests: make(map[string]metrics.Record),
@@ -153,8 +159,60 @@ func (s *Store) now() time.Time {
 func (s *Store) Save(r metrics.Record) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if r.RequestPayload != nil {
+		r.RequestPayload = append([]byte(nil), r.RequestPayload...)
+	}
+	if r.ResponsePayload != nil {
+		r.ResponsePayload = append([]byte(nil), r.ResponsePayload...)
+	}
+	if old, ok := s.requests[r.ExchangeID]; ok {
+		s.payloadBytes -= recordPayloadSize(old)
+	}
 	s.requests[r.ExchangeID] = r
+	s.payloadBytes += recordPayloadSize(r)
 	s.pruneRequestsLocked(s.now())
+	s.prunePayloadsLocked()
+}
+
+func recordPayloadSize(r metrics.Record) int64 {
+	return int64(len(r.RequestPayload) + len(r.ResponsePayload))
+}
+
+func (s *Store) prunePayloadsLocked() {
+	if s.payloadBytes <= s.opt.MaxPayloadBytes {
+		return
+	}
+	type entry struct {
+		id string
+		at time.Time
+	}
+	entries := make([]entry, 0, len(s.requests))
+	for id, r := range s.requests {
+		if recordPayloadSize(r) == 0 {
+			continue
+		}
+		entries = append(entries, entry{id: id, at: r.StartedAt})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if !entries[i].at.Equal(entries[j].at) {
+			return entries[i].at.Before(entries[j].at)
+		}
+		return entries[i].id < entries[j].id
+	})
+	for _, e := range entries {
+		if s.payloadBytes <= s.opt.MaxPayloadBytes {
+			return
+		}
+		r, ok := s.requests[e.id]
+		if !ok {
+			continue
+		}
+		s.payloadBytes -= recordPayloadSize(r)
+		r.RequestPayload = nil
+		r.ResponsePayload = nil
+		r.PayloadsEvicted = true
+		s.requests[e.id] = r
+	}
 }
 
 func (s *Store) UpsertFlow(f Flow) {
@@ -214,6 +272,7 @@ func (s *Store) pruneRequestsLocked(now time.Time) {
 	cutoff := now.Add(-s.opt.MaxAge)
 	for id, r := range s.requests {
 		if !r.StartedAt.IsZero() && r.StartedAt.Before(cutoff) {
+			s.payloadBytes -= recordPayloadSize(r)
 			delete(s.requests, id)
 		}
 	}
@@ -235,6 +294,9 @@ func (s *Store) pruneRequestsLocked(now time.Time) {
 		return entries[i].id < entries[j].id
 	})
 	for i := 0; i < len(entries)-s.opt.MaxRequests; i++ {
+		if r, ok := s.requests[entries[i].id]; ok {
+			s.payloadBytes -= recordPayloadSize(r)
+		}
 		delete(s.requests, entries[i].id)
 	}
 }
