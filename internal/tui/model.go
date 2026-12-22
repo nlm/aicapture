@@ -186,6 +186,8 @@ func (m Model) itemCount() int {
 		return len(m.visibleRequests())
 	case ViewTraffic:
 		return len(m.visibleFlows())
+	case ViewCapture:
+		return len(m.ops)
 	default:
 		return 0
 	}

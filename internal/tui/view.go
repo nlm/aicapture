@@ -605,44 +605,6 @@ func (m Model) sortedAggregates() []live.AggregateRow {
 	return rows
 }
 
-func (m Model) viewOps() string {
-	var b strings.Builder
-	b.WriteString(headerStyle.Render("Ops") + "\n")
-	if len(m.ops) == 0 {
-		b.WriteString("no ops events\n")
-		return b.String()
-	}
-	ops := append([]live.OpEvent(nil), m.ops...)
-	sort.SliceStable(ops, func(i, j int) bool { return ops[i].Time.After(ops[j].Time) })
-	start, end := m.visibleRange(len(ops))
-	if start > 0 || end < len(ops) {
-		b.WriteString(dimStyle.Render(fmt.Sprintf("rows %d-%d of %d", start+1, end, len(ops))) + "\n")
-	}
-	b.WriteString(headerStyle.Render("Time Level Probe Code Message") + "\n")
-	for i := start; i < end; i++ {
-		op := ops[i]
-		ts := "-"
-		if !op.Time.IsZero() {
-			ts = op.Time.Local().Format("15:04:05")
-		}
-		levelStyle := levelInfoStyle
-		switch strings.ToLower(op.Level) {
-		case "warn", "warning":
-			levelStyle = levelWarnStyle
-		case "error", "fatal":
-			levelStyle = levelErrorStyle
-		}
-		line := fmt.Sprintf("%s %s %s %s %s", ts, levelStyle.Render(op.Level), op.Probe, op.Code, op.Message)
-		if i == m.selected {
-			line = selectedStyle.Render("> ") + line
-		} else {
-			line = "  " + line
-		}
-		b.WriteString(line + "\n")
-	}
-	return b.String()
-}
-
 func compactBytes(v int64) string {
 	abs := v
 	if abs < 0 {

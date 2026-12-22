@@ -584,7 +584,7 @@ func TestItemCountAndInit(t *testing.T) {
 		ViewInference: 1,
 		ViewRequests:  1,
 		ViewTraffic:   1,
-		ViewCapture:   0,
+		ViewCapture:   2,
 	}
 	for view, want := range cases {
 		m.view = view

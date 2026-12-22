@@ -44,13 +44,3 @@ func prevView(v ViewKind) ViewKind {
 	}
 	return ViewKind(n - 1)
 }
-
-// Temporary view placeholder until Task 7 replaces the capture view with its
-// full renderer.
-func (m Model) viewCapture() string {
-	return viewStub(ViewCapture)
-}
-
-func viewStub(v ViewKind) string {
-	return headerStyle.Render(v.String()) + "\n" + dimStyle.Render(v.String()+" view coming soon") + "\n"
-}
