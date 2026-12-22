@@ -44,12 +44,7 @@ func requestOrDash(s string) string {
 }
 
 func requestSanitize(s string) string {
-	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return ' '
-		}
-		return r
-	}, s)
+	return sanitizeMetadata(s)
 }
 
 func requestHasError(r metrics.Record) bool {
@@ -224,15 +219,18 @@ func requestDetailView(r metrics.Record) string {
 	if r.Stream {
 		stream = "stream"
 	}
-	pidComm := fmt.Sprintf("%d/%s", r.PID, requestOrDash(r.PName))
+	field := func(s string) string {
+		return requestOrDash(sanitizeMetadata(s))
+	}
+	pidComm := fmt.Sprintf("%d/%s", r.PID, field(r.PName))
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("agent=%s pid/comm=%s host=%s endpoint=%s provider/model=%s stream=%s status=%s\n",
-		requestOrDash(r.Agent), pidComm, requestOrDash(r.Host), requestOrDash(r.Endpoint),
-		requestOrDash(r.Provider)+"/"+requestOrDash(r.Model), stream, requestStatus(r)))
+		field(r.Agent), pidComm, field(r.Host), field(r.Endpoint),
+		field(r.Provider)+"/"+field(r.Model), stream, requestStatus(r)))
 	b.WriteString(fmt.Sprintf("method=%s protocol=%s reasoning=%v stop_reason=%s\n",
-		requestOrDash(r.Method), requestOrDash(r.Protocol), r.HasReasoning, requestOrDash(r.StopReason)))
+		field(r.Method), field(r.Protocol), r.HasReasoning, field(r.StopReason)))
 	b.WriteString(fmt.Sprintf("exchange=%s connection=%s stream_id=%s\n",
-		requestOrDash(r.ExchangeID), requestOrDash(r.ConnectionID), requestOrDash(r.StreamID)))
+		field(r.ExchangeID), field(r.ConnectionID), field(r.StreamID)))
 	b.WriteString(fmt.Sprintf("waterfall headers=%s ttft=%s generation=%s total=%s\n",
 		requestMillis(r.HeadersMS), requestMillis(r.TTFTMS),
 		requestMillis(r.GenerationMS), requestMillis(r.TotalMS)))
@@ -260,7 +258,7 @@ func requestDetailView(r metrics.Record) string {
 		b.WriteString("pending: request in flight\n")
 	}
 	if r.Error != "" {
-		b.WriteString("error: " + requestSanitize(r.Error) + "\n")
+		b.WriteString("error: " + sanitizeMetadata(r.Error) + "\n")
 	} else if r.Status >= 400 {
 		b.WriteString(fmt.Sprintf("error: status %d\n", r.Status))
 	}

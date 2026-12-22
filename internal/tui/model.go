@@ -61,9 +61,15 @@ type Model struct {
 	detailOpen   bool
 	detailRecord metrics.Record
 	detailScroll int
-	help         bool
-	width        int
-	height       int
+
+	detailCacheValid   bool
+	detailCacheLines   []string
+	detailCacheRecord  metrics.Record
+	detailCacheWidth   int
+	detailCacheCapture bool
+	help               bool
+	width              int
+	height             int
 
 	filter      string
 	filtering   bool
@@ -437,6 +443,7 @@ func (m Model) switchView(v ViewKind) (tea.Model, tea.Cmd) {
 	m.detailOpen = false
 	m.detailRecord = metrics.Record{}
 	m.detailScroll = 0
+	m.clearDetailCache()
 	m.filter = ""
 	m.filterInput = ""
 	if hadFilter {
@@ -450,7 +457,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
-		m = m.clampDetailScroll()
+		if m.detailOpen {
+			m = m.clampDetailScroll()
+		}
 		return m, nil
 	case tickMsg:
 		m.now = time.Time(msg)
@@ -473,8 +482,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m = m.clampSelection()
 		if m.detailOpen {
 			m = m.refreshDetailRecord()
+			m = m.clampDetailScroll()
 		}
-		m = m.clampDetailScroll()
 		return m, nil
 	case tea.KeyMsg:
 		if m.tooSmall() {

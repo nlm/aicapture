@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
 	"aicapture/internal/metrics"
@@ -290,4 +291,76 @@ func TestRequestDetailOverlaySanitizesAndWraps(t *testing.T) {
 		t.Fatalf("sanitized payload text missing:\n%s", out)
 	}
 	checkOverlayFrame(t, out, 80, 24)
+}
+
+func TestRequestDetailOverlaySanitizesMetadata(t *testing.T) {
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	r := metrics.Record{
+		ExchangeID: "ex\x1b]52;c;ZXZpbA==\x07",
+		StartedAt:  now.Add(-time.Minute), Finished: true,
+		Model:      "evil\x1b]52;c;ZXZpbA==\x07\x1b[31mRED",
+		StopReason: "stop\x1b[0m\x07",
+		Host:       "host\x1b[2J",
+		Endpoint:   "/v1/chat\x1b[31m",
+		PName:      "comm\x1b]0;title\x07",
+		Error:      "bad\x1b[31mERR\x01\x7f",
+	}
+	lines := requestDetailLines(r, false, 1000)
+	plain := strings.Join(lines, "\n")
+	if strings.ContainsAny(plain, "\x1b\x07\x01\x7f") {
+		t.Fatalf("detail metadata leaked control bytes: %q", plain)
+	}
+	for _, want := range []string{"evil", "RED", "stop", "host", "bad", "ERR"} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("sanitized metadata missing %q:\n%s", want, plain)
+		}
+	}
+	if strings.Contains(plain, "]52;c;") {
+		t.Fatalf("OSC sequence content survived metadata sanitization: %q", plain)
+	}
+}
+
+func TestRequestDetailOverlayCachesWrappedLines(t *testing.T) {
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	payload := strings.Repeat("payload line abcdefghijklmnopqrstuvwxyz\n", 200)
+	r := metrics.Record{
+		ExchangeID: "e1", StartedAt: now.Add(-time.Minute), Finished: true,
+		RequestPayload: []byte(payload),
+	}
+	ds := &fakeSource{requests: []metrics.Record{r}}
+	m := NewModel(ds, Options{Since: 24 * time.Hour, Now: func() time.Time { return now }, CapturePayloads: true})
+	m.width, m.height = 80, 24
+	m = applyLoad(t, m, m.loadCmd())
+	m = key(t, m, "3")
+	m = key(t, m, "enter")
+	if !m.detailCacheValid || len(m.detailCacheLines) == 0 {
+		t.Fatal("detail cache was not populated on open")
+	}
+	cached := m.detailCacheLines
+	m = key(t, m, "down")
+	if len(m.detailCacheLines) != len(cached) || &m.detailCacheLines[0] != &cached[0] {
+		t.Fatal("scrolling rebuilt wrapped detail lines")
+	}
+	ds.requests = []metrics.Record{r}
+	m = applyLoad(t, m, m.loadCmd())
+	if len(m.detailCacheLines) != len(cached) || &m.detailCacheLines[0] != &cached[0] {
+		t.Fatal("unchanged live refresh rebuilt wrapped detail lines")
+	}
+	updated := r
+	updated.ResponsePayload = []byte("NEW_RESPONSE")
+	ds.requests = []metrics.Record{updated}
+	m = applyLoad(t, m, m.loadCmd())
+	if !strings.Contains(strings.Join(m.detailCacheLines, "\n"), "NEW_RESPONSE") {
+		t.Fatal("updated record did not invalidate detail cache")
+	}
+	mm, _ := m.Update(tea.WindowSizeMsg{Width: 60, Height: 24})
+	m = mm.(Model)
+	if m.detailCacheWidth != 60 {
+		t.Fatalf("resize did not refresh cache width: got %d", m.detailCacheWidth)
+	}
+	for _, line := range m.detailCacheLines {
+		if w := lipgloss.Width(line); w > 60 {
+			t.Fatalf("resized cached line width %d exceeds 60: %q", w, line)
+		}
+	}
 }

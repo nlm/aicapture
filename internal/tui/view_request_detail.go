@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
@@ -66,18 +67,23 @@ func stripEscapeSequences(s string) string {
 	return b.String()
 }
 
-func sanitizePayload(data []byte) string {
-	s := strings.ToValidUTF8(string(data), "\uFFFD")
+func sanitizeText(s string, multiline bool) string {
+	s = strings.ToValidUTF8(s, "\uFFFD")
 	s = stripEscapeSequences(s)
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	s = strings.ReplaceAll(s, "\r", "\n")
+	if multiline {
+		s = strings.ReplaceAll(s, "\r\n", "\n")
+		s = strings.ReplaceAll(s, "\r", "\n")
+	}
 	var b strings.Builder
+	b.Grow(len(s))
 	for _, r := range s {
 		switch {
-		case r == '\n':
+		case multiline && r == '\n':
 			b.WriteRune(r)
-		case r == '\t':
+		case multiline && r == '\t':
 			b.WriteString("    ")
+		case !multiline && (r == '\n' || r == '\r' || r == '\t'):
+			b.WriteByte(' ')
 		case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
 			b.WriteByte(' ')
 		default:
@@ -85,6 +91,14 @@ func sanitizePayload(data []byte) string {
 		}
 	}
 	return b.String()
+}
+
+func sanitizeMetadata(s string) string {
+	return sanitizeText(s, false)
+}
+
+func sanitizePayload(data []byte) string {
+	return sanitizeText(string(data), true)
 }
 
 func wrapDetailText(text string, width int) []string {
@@ -98,9 +112,13 @@ func wrapDetailText(text string, width int) []string {
 			continue
 		}
 		var b strings.Builder
+		b.Grow(len(raw))
 		curWidth := 0
 		for _, r := range raw {
-			rw := lipgloss.Width(string(r))
+			rw := 1
+			if r < 0x20 || r >= 0x7f {
+				rw = lipgloss.Width(string(r))
+			}
 			if curWidth > 0 && curWidth+rw > width {
 				out = append(out, b.String())
 				b.Reset()
@@ -169,16 +187,65 @@ func (m Model) detailBodyHeight() int {
 	return h
 }
 
-func (m Model) detailLines() []string {
-	lines := requestDetailLines(m.detailRecord, m.opts.CapturePayloads, m.detailWrapWidth())
-	if len(lines) == 0 {
-		return []string{"no request selected"}
+func sameDetailPayload(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
 	}
-	return lines
+	if len(a) == 0 {
+		return true
+	}
+	return &a[0] == &b[0]
+}
+
+func sameDetailRecord(a, b metrics.Record) bool {
+	if !sameDetailPayload(a.RequestPayload, b.RequestPayload) ||
+		!sameDetailPayload(a.ResponsePayload, b.ResponsePayload) {
+		return false
+	}
+	a.RequestPayload = nil
+	a.ResponsePayload = nil
+	b.RequestPayload = nil
+	b.ResponsePayload = nil
+	return reflect.DeepEqual(a, b)
+}
+
+func (m *Model) clearDetailCache() {
+	m.detailCacheValid = false
+	m.detailCacheLines = nil
+	m.detailCacheRecord = metrics.Record{}
+	m.detailCacheWidth = 0
+	m.detailCacheCapture = false
+}
+
+func (m *Model) ensureDetailCache() {
+	width := m.detailWrapWidth()
+	if m.detailCacheValid &&
+		m.detailCacheWidth == width &&
+		m.detailCacheCapture == m.opts.CapturePayloads &&
+		sameDetailRecord(m.detailCacheRecord, m.detailRecord) {
+		return
+	}
+	lines := requestDetailLines(m.detailRecord, m.opts.CapturePayloads, width)
+	if len(lines) == 0 {
+		lines = []string{"no request selected"}
+	}
+	m.detailCacheLines = lines
+	m.detailCacheRecord = m.detailRecord
+	m.detailCacheWidth = width
+	m.detailCacheCapture = m.opts.CapturePayloads
+	m.detailCacheValid = true
+}
+
+func (m Model) detailLines() []string {
+	cache := m
+	cache.ensureDetailCache()
+	return cache.detailCacheLines
 }
 
 func (m Model) detailMaxScroll() int {
-	max := len(m.detailLines()) - m.detailBodyHeight()
+	cache := m
+	cache.ensureDetailCache()
+	max := len(cache.detailCacheLines) - cache.detailBodyHeight()
 	if max < 0 {
 		return 0
 	}
@@ -186,10 +253,14 @@ func (m Model) detailMaxScroll() int {
 }
 
 func (m Model) clampDetailScroll() Model {
+	m.ensureDetailCache()
 	if m.detailScroll < 0 {
 		m.detailScroll = 0
 	}
-	if max := m.detailMaxScroll(); m.detailScroll > max {
+	if max := len(m.detailCacheLines) - m.detailBodyHeight(); m.detailScroll > max {
+		if max < 0 {
+			max = 0
+		}
 		m.detailScroll = max
 	}
 	return m
@@ -207,12 +278,14 @@ func (m Model) openDetail() Model {
 	m.detailRecord = reqs[idx]
 	m.detailOpen = true
 	m.detailScroll = 0
-	return m
+	m.clearDetailCache()
+	return m.clampDetailScroll()
 }
 
 func (m Model) closeDetail() Model {
 	m.detailOpen = false
 	m.detailScroll = 0
+	m.clearDetailCache()
 	return m
 }
 
@@ -222,7 +295,10 @@ func (m Model) refreshDetailRecord() Model {
 	}
 	for _, r := range m.requests {
 		if r.ExchangeID == m.detailRecord.ExchangeID {
-			m.detailRecord = r
+			if !sameDetailRecord(m.detailRecord, r) {
+				m.detailRecord = r
+				m.detailCacheValid = false
+			}
 			return m
 		}
 	}
@@ -256,7 +332,9 @@ func (m Model) handleDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) viewRequestDetail() string {
-	lines := m.detailLines()
+	cache := m
+	cache.ensureDetailCache()
+	lines := cache.detailCacheLines
 	bodyHeight := m.detailBodyHeight()
 	scroll := m.detailScroll
 	if max := len(lines) - bodyHeight; scroll > max {
