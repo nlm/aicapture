@@ -1,7 +1,10 @@
 package httpstream
 
 import (
+	"bytes"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -12,8 +15,16 @@ const h2ClientPreface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 
 var http1Methods = []string{"GET ", "POST ", "PUT ", "HEAD ", "DELETE ", "PATCH ", "OPTIONS ", "CONNECT ", "TRACE "}
 
+const (
+	gapTimeout      = 2 * time.Second
+	maxPendingBytes = 4 << 20
+)
+
 type connParser interface {
 	feed(direction string, data []byte, at time.Time, pid int64, pname string)
+	// gap tells the parser that the next lost bytes of a direction will never
+	// arrive, and that feed continues after them.
+	gap(direction string, lost int64, at time.Time)
 	close(at time.Time)
 	setProbe(probe string)
 }
@@ -32,6 +43,7 @@ type pendingChunk struct {
 type deferredFeed struct {
 	direction string
 	data      []byte
+	lost      int64 // set for a gap, which has no data
 	at        time.Time
 	pid       int64
 	pname     string
@@ -48,6 +60,10 @@ type connState struct {
 	pname        string
 	deferred     []deferredFeed
 	hadData      bool
+	pendingBytes map[string]int
+	gapSince     map[string]time.Time
+	joinedLate   bool      // the start of the connection was not captured
+	droppedAt    time.Time // of the last response chunk ignored for that reason
 }
 
 type Reassembler struct {
@@ -84,7 +100,9 @@ func (r *Reassembler) Feed(rec ecapture.Record) {
 				"request":  {},
 				"response": {},
 			},
-			next: map[string]uint64{"request": 0, "response": 0},
+			next:         map[string]uint64{"request": 0, "response": 0},
+			pendingBytes: map[string]int{},
+			gapSince:     map[string]time.Time{},
 		}
 		r.conns[rec.ConnectionID] = s
 	}
@@ -101,19 +119,14 @@ func (r *Reassembler) Feed(rec ecapture.Record) {
 			return
 		}
 		s.hadData = true
-		if rec.Offset < s.next[dir] {
-			return
-		}
-		if _, exists := s.pending[dir][rec.Offset]; exists {
-			return
-		}
-		s.pending[dir][rec.Offset] = pendingChunk{
-			data:  append([]byte(nil), rec.Data...),
+		s.hold(dir, rec.Offset, pendingChunk{
+			data:  bytes.Clone(rec.Data),
 			at:    rec.Time,
 			pid:   rec.PID,
 			pname: rec.PName,
-		}
+		})
 		r.drain(rec.ConnectionID, s, dir)
+		r.skipOldGaps(rec.ConnectionID, s, s.lastActivity)
 	case "stream_end":
 		r.drain(rec.ConnectionID, s, "request")
 		if r.conns[rec.ConnectionID] != s {
@@ -138,14 +151,95 @@ func (r *Reassembler) drain(connID string, s *connState, dir string) {
 		}
 		ch, ok := s.pending[dir][s.next[dir]]
 		if !ok {
+			if len(s.pending[dir]) == 0 {
+				delete(s.gapSince, dir)
+			}
 			return
 		}
 		delete(s.pending[dir], s.next[dir])
+		s.pendingBytes[dir] -= len(ch.data)
 		s.next[dir] += uint64(len(ch.data))
 		if !r.deliver(connID, s, dir, ch.data, ch.at, ch.pid, ch.pname) {
 			return
 		}
 	}
+}
+
+// hold keeps a chunk until the ones before it arrive, leaving out any part
+// that was already delivered.
+func (s *connState) hold(dir string, offset uint64, ch pendingChunk) {
+	if done := s.next[dir]; offset < done {
+		if offset+uint64(len(ch.data)) <= done {
+			return
+		}
+		ch.data = ch.data[done-offset:]
+		offset = done
+	}
+	if old, exists := s.pending[dir][offset]; len(ch.data) == 0 || exists && len(old.data) >= len(ch.data) {
+		return
+	} else if exists {
+		s.pendingBytes[dir] -= len(old.data)
+	}
+	s.pending[dir][offset] = ch
+	s.pendingBytes[dir] += len(ch.data)
+}
+
+var directions = []string{"request", "response"}
+
+// skipOldGaps gives up on missing data once it is clearly not just late.
+func (r *Reassembler) skipOldGaps(connID string, s *connState, now time.Time) {
+	for _, dir := range directions {
+		for r.conns[connID] == s && len(s.pending[dir]) > 0 {
+			since, waiting := s.gapSince[dir]
+			if !waiting {
+				// The gap has been there since the first chunk after it.
+				since = now
+				for _, ch := range s.pending[dir] {
+					if ch.at.Before(since) {
+						since = ch.at
+					}
+				}
+				s.gapSince[dir] = since
+			}
+			if now.Sub(since) < gapTimeout && s.pendingBytes[dir] <= maxPendingBytes {
+				break
+			}
+			r.skipGap(connID, s, dir)
+		}
+	}
+}
+
+// skipGap moves a direction past its missing bytes and delivers what follows.
+func (r *Reassembler) skipGap(connID string, s *connState, dir string) {
+	offsets := slices.Sorted(maps.Keys(s.pending[dir]))
+	first := s.pending[dir][offsets[0]]
+	lost := int64(offsets[0] - s.next[dir])
+	s.next[dir] = offsets[0]
+	delete(s.gapSince, dir)
+	switch {
+	case s.parser != nil:
+		r.sink(Event{Time: first.at, Probe: s.probeName, ConnectionID: connID, PID: s.pid, PName: s.pname, Kind: EventGap, Lost: lost, Direction: dir})
+		s.parser.gap(dir, lost, first.at)
+	case dir == "request":
+		for _, d := range s.deferred {
+			if d.direction == "response" {
+				s.droppedAt = d.at
+			}
+		}
+		s.probe, s.deferred, s.joinedLate = nil, nil, true
+	case !s.joinedLate:
+		s.deferred = append(s.deferred, deferredFeed{direction: dir, lost: lost, at: first.at})
+	}
+	r.drain(connID, s, dir)
+	// Chunks that overlapped the one just delivered need trimming.
+	for _, off := range offsets[1:] {
+		if ch, ok := s.pending[dir][off]; ok && off < s.next[dir] {
+			delete(s.pending[dir], off)
+			s.pendingBytes[dir] -= len(ch.data)
+			s.hold(dir, off, ch)
+		}
+	}
+	r.drain(connID, s, dir)
 }
 
 func (r *Reassembler) deliver(connID string, s *connState, dir string, data []byte, at time.Time, pid int64, pname string) bool {
@@ -183,7 +277,11 @@ func (r *Reassembler) deliver(connID string, s *connState, dir string, data []by
 				s.parser.feed("request", payload, at, pid, pname)
 			}
 		case parseH1:
-			s.parser = newHTTP1Conn(connID, r.sink)
+			h1 := newHTTP1Conn(connID, r.sink)
+			h1.respLost = s.joinedLate
+			h1.joinedLate = s.joinedLate && s.next["response"] == 0
+			h1.droppedAt = s.droppedAt
+			s.parser = h1
 			s.parser.setProbe(s.probeName)
 			payload := append([]byte(nil), s.probe...)
 			s.probe = nil
@@ -192,6 +290,10 @@ func (r *Reassembler) deliver(connID string, s *connState, dir string, data []by
 		deferred := s.deferred
 		s.deferred = nil
 		for _, d := range deferred {
+			if d.lost > 0 {
+				s.parser.gap(d.direction, d.lost, d.at)
+				continue
+			}
 			s.parser.feed(d.direction, d.data, d.at, d.pid, d.pname)
 		}
 		return true
@@ -234,6 +336,14 @@ func chooseParser(probe []byte) parserKind {
 }
 
 func (r *Reassembler) closeConn(connID string, s *connState, at time.Time) {
+	for _, dir := range directions {
+		for r.conns[connID] == s && len(s.pending[dir]) > 0 {
+			r.skipGap(connID, s, dir)
+		}
+	}
+	if r.conns[connID] != s {
+		return // the rest turned out not to be HTTP
+	}
 	if s.parser != nil {
 		s.parser.close(at)
 		return
@@ -260,6 +370,7 @@ func (r *Reassembler) Sweep(now time.Time, idle time.Duration) {
 			delete(r.conns, connID)
 			continue
 		}
+		r.skipOldGaps(connID, s, now)
 		if sw, ok := s.parser.(idleSweeper); ok {
 			sw.sweepIdle(now, idle)
 		}

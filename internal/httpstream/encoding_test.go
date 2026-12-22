@@ -183,3 +183,72 @@ func TestBodyDecoderStopsAtSizeLimit(t *testing.T) {
 		t.Fatalf("got %d bytes, err %v", len(out), err)
 	}
 }
+
+func TestDecoderLimitsOutputPerPiece(t *testing.T) {
+	bomb := bytes.Join(encodeParts(t, "gzip", strings.Repeat("a", maxDecodedPiece+1)), nil)
+	d, err := newBodyDecoder("gzip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.close()
+	if out, err := d.feed(bomb); !errors.Is(err, errDecodedTooLarge) || len(out) > maxDecodedPiece {
+		t.Fatalf("got %d bytes, err %v", len(out), err)
+	}
+}
+
+func TestActiveDecodersAreLimitedAndReleased(t *testing.T) {
+	before := activeDecoders.Load()
+	var open []*bodyDecoder
+	for {
+		d, err := newBodyDecoder("gzip")
+		if err != nil {
+			break
+		}
+		open = append(open, d)
+		if len(open) > maxActiveDecoders {
+			t.Fatal("no limit on active decoders")
+		}
+	}
+	for _, d := range open {
+		d.close()
+		d.close() // closing twice must not free a second slot
+	}
+	if got := activeDecoders.Load(); got != before {
+		t.Fatalf("active decoders = %d, want %d", got, before)
+	}
+}
+
+func TestDecodersAreReleasedWhenConnectionsEnd(t *testing.T) {
+	before := activeDecoders.Load()
+	t0 := time.Unix(5000, 0)
+	_, sink := collectEvents()
+	h1 := newHTTP1Conn("c1", sink)
+	h1.feed("request", []byte("POST / HTTP/1.1\r\nHost: h\r\nContent-Encoding: gzip\r\nContent-Length: 9\r\n\r\n"), t0, 1, "p")
+	h2 := newHTTP2Conn("c2", sink)
+	h2.feed("request", h2Frame(h2HeadersFrame, tfEndHeaders, 1, encodeH2(t, ":method", "POST", ":path", "/", "content-encoding", "zstd")), t0, 1, "p")
+	if got := activeDecoders.Load(); got != before+2 {
+		t.Fatalf("active decoders = %d, want %d", got, before+2)
+	}
+	h1.close(t0)
+	h2.close(t0)
+	if got := activeDecoders.Load(); got != before {
+		t.Fatalf("active decoders after close = %d, want %d", got, before)
+	}
+}
+
+// Inference calls are always POST. Capture is host-wide, so decoding every
+// page and download would only cost memory.
+func TestOnlyPOSTBodiesAreDecoded(t *testing.T) {
+	before := activeDecoders.Load()
+	t0 := time.Unix(5000, 0)
+	got, sink := collectEvents()
+	h1 := newHTTP1Conn("c1", sink)
+	h1.feed("request", []byte("GET / HTTP/1.1\r\nHost: h\r\n\r\n"), t0, 1, "p")
+	h1.feed("response", []byte("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 9\r\n\r\nabc"), t0, 1, "p")
+	h2 := newHTTP2Conn("c2", sink)
+	h2.feed("request", h2Frame(h2HeadersFrame, tfEndHeaders|tfEndStream, 1, encodeH2(t, ":method", "GET", ":path", "/")), t0, 1, "p")
+	h2.feed("response", h2Frame(h2HeadersFrame, tfEndHeaders, 1, encodeH2(t, ":status", "200", "content-encoding", "br")), t0, 1, "p")
+	if activeDecoders.Load() != before || hasKind(*got, EventDecodeError) {
+		t.Fatalf("a GET response was decoded: %v", kinds(*got))
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"mime"
 	"net"
@@ -87,6 +88,26 @@ type exchangeState struct {
 	transportErr string
 	bodyErrMsg   string
 	captureErr   string
+
+	lostBytes    int64
+	reqLost      bool
+	respLost     bool
+	sentUnknown  bool // the request's end was only inferred
+	firstUnknown bool // tokens may be missing before the first one seen
+	lastUnknown  bool // tokens may be missing after the last one seen
+	endUnknown   bool
+}
+
+// captureError describes everything that went wrong while observing.
+func (st *exchangeState) captureError() string {
+	if st.lostBytes == 0 {
+		return st.captureErr
+	}
+	lost := fmt.Sprintf("%d bytes missing from capture", st.lostBytes)
+	if st.captureErr == "" {
+		return lost
+	}
+	return lost + "; " + st.captureErr
 }
 
 func NewExtractor(opt Options) *Extractor {
@@ -115,6 +136,8 @@ func (x *Extractor) Handle(ev httpstream.Event) []Record {
 		return x.handleResponseBodyComplete(ev)
 	case httpstream.EventDecodeError:
 		return x.handleDecodeError(ev)
+	case httpstream.EventDataLost:
+		return x.handleDataLost(ev)
 	case httpstream.EventError:
 		return x.handleError(ev)
 	default:
@@ -244,7 +267,11 @@ func (x *Extractor) handleRequestBodyComplete(ev httpstream.Event) []Record {
 	if st.recognized {
 		return nil
 	}
-	st.requestSentAt = ev.Time
+	if st.reqLost && !st.respHeadersAt.IsZero() {
+		st.sentUnknown = true
+	} else {
+		st.requestSentAt = ev.Time
+	}
 	applyRequestJSON(st)
 	detect := x.opt.DetectAnyModelJSON && strings.EqualFold(st.method, "POST") && st.model != ""
 	if !st.candidate && !detect {
@@ -370,11 +397,13 @@ func (x *Extractor) handleSSE(ev httpstream.Event) []Record {
 	if out.Content {
 		if st.firstTokenAt.IsZero() {
 			st.firstTokenAt = ev.Time
-		} else {
+			st.firstUnknown = st.respLost
+		} else if !st.lastUnknown {
 			gap := ev.Time.Sub(st.lastTokenAt).Seconds() * 1000
 			st.gaps = append(st.gaps, gap)
 		}
 		st.lastTokenAt = ev.Time
+		st.lastUnknown = false
 		st.chunks++
 		st.runes += out.Runes
 	}
@@ -420,6 +449,21 @@ func (x *Extractor) handleDecodeError(ev httpstream.Event) []Record {
 	return nil
 }
 
+func (x *Extractor) handleDataLost(ev httpstream.Event) []Record {
+	st := x.getState(ev.ExchangeID)
+	if st == nil {
+		return nil
+	}
+	st.lostBytes += ev.Lost
+	if ev.Direction == "request" {
+		st.reqLost = true
+	} else {
+		st.respLost = true
+		st.lastUnknown = true
+	}
+	return nil
+}
+
 func (x *Extractor) handleError(ev httpstream.Event) []Record {
 	st := x.getState(ev.ExchangeID)
 	if st == nil {
@@ -442,7 +486,13 @@ func (x *Extractor) handleError(ev httpstream.Event) []Record {
 		}
 		st.recognized = true
 	}
-	if st.transportErr == "" {
+	lost := errors.Is(ev.Err, httpstream.ErrDataLost)
+	if lost || st.lostBytes > 0 && errors.Is(ev.Err, httpstream.ErrIncomplete) {
+		st.endUnknown = true
+		if st.lostBytes == 0 && st.captureErr == "" {
+			st.captureErr = ev.Err.Error()
+		}
+	} else if st.transportErr == "" {
 		if ev.Err != nil {
 			st.transportErr = ev.Err.Error()
 		} else {
@@ -491,28 +541,29 @@ func (x *Extractor) finalize(exchangeID string, st *exchangeState, endAt time.Ti
 		rec.RequestPayloadTruncated = st.reqDecoded > int64(len(st.reqBuf))
 		rec.ResponsePayloadTruncated = st.respDecoded > int64(len(st.respBuf))
 	}
+	captureErr := st.captureError()
 	baseStart := st.requestSentAt
 	if baseStart.IsZero() {
 		baseStart = st.startedAt
 	}
-	if !st.respHeadersAt.IsZero() && !baseStart.IsZero() {
+	if !st.respHeadersAt.IsZero() && !baseStart.IsZero() && !st.sentUnknown {
 		v := st.respHeadersAt.Sub(baseStart).Seconds() * 1000
 		rec.HeadersMS = &v
 	}
-	if !st.requestSentAt.IsZero() && !endAt.IsZero() {
+	if !st.requestSentAt.IsZero() && !endAt.IsZero() && !st.endUnknown {
 		v := endAt.Sub(st.requestSentAt).Seconds() * 1000
 		rec.TotalMS = &v
 	}
 	if st.stream {
-		if !st.firstTokenAt.IsZero() && !st.requestSentAt.IsZero() {
+		if !st.firstTokenAt.IsZero() && !st.requestSentAt.IsZero() && !st.firstUnknown {
 			v := st.firstTokenAt.Sub(st.requestSentAt).Seconds() * 1000
 			rec.TTFTMS = &v
 		}
-		if !st.firstTokenAt.IsZero() && !st.lastTokenAt.IsZero() {
+		if !st.firstTokenAt.IsZero() && !st.lastTokenAt.IsZero() && !st.firstUnknown && !st.lastUnknown {
 			v := st.lastTokenAt.Sub(st.firstTokenAt).Seconds() * 1000
 			rec.GenerationMS = &v
 		}
-		if st.captureErr == "" || st.chunks > 0 {
+		if !st.respLost && (captureErr == "" || st.chunks > 0) {
 			rec.Chunks = new(st.chunks)
 		}
 		if len(st.gaps) > 0 {
@@ -531,10 +582,11 @@ func (x *Extractor) finalize(exchangeID string, st *exchangeState, endAt time.Ti
 	rec.CacheWriteTokens = st.usage.CacheWrite
 	if st.usage.Output != nil {
 		rec.OutputTokens = st.usage.Output
-	} else if st.captureErr == "" {
+	} else if captureErr == "" {
 		rec.OutputTokensEstimated = new(int64(st.runes / 4))
 	}
-	if st.stream && rec.GenerationMS != nil && *rec.GenerationMS > 0 {
+	knownOutput := rec.OutputTokens != nil || rec.OutputTokensEstimated != nil
+	if st.stream && knownOutput && rec.GenerationMS != nil && *rec.GenerationMS > 0 {
 		var tokens int64
 		if rec.OutputTokens != nil {
 			tokens = *rec.OutputTokens
@@ -545,7 +597,7 @@ func (x *Extractor) finalize(exchangeID string, st *exchangeState, endAt time.Ti
 		rec.OutputTPS = &v
 	}
 	rec.Error = computeError(st)
-	rec.CaptureError = st.captureErr
+	rec.CaptureError = captureErr
 	return rec
 }
 

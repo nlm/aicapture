@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"mime"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -106,7 +107,42 @@ func (d *chunkedDecoder) takeRest() []byte {
 	return rest
 }
 
+// skip accounts for lost bytes, if they were all inside the current chunk.
+func (d *chunkedDecoder) skip(lost int64) bool {
+	if d.state != 1 || len(d.buf) > 0 || lost > d.remaining {
+		return false
+	}
+	d.remaining -= lost
+	if d.remaining == 0 {
+		d.state = 2
+	}
+	return true
+}
+
+// startsChunk reports whether data looks like the start of an HTTP chunk.
+func startsChunk(data []byte) bool {
+	line, rest, ok := bytes.Cut(data, []byte("\r\n"))
+	digits, _, _ := bytes.Cut(line, []byte(";"))
+	size, err := strconv.ParseUint(string(digits), 16, 31)
+	if !ok || err != nil {
+		return false
+	}
+	if size > 0 && len(rest) >= int(size)+2 {
+		return bytes.HasPrefix(rest[size:], []byte("\r\n"))
+	}
+	return true
+}
+
+func startsRequest(data []byte) bool {
+	return slices.ContainsFunc(http1Methods, func(m string) bool { return bytes.HasPrefix(data, []byte(m)) })
+}
+
 type h1Exchange struct {
+	startedAt time.Time
+	damaged   bool // some of its bytes were lost
+	// lossAfter means that requests may have been lost after this one, so the
+	// response after its own may belong to one of those.
+	lossAfter      bool
 	id             string
 	method         string
 	reqMode        bodyMode
@@ -142,6 +178,16 @@ type http1Conn struct {
 	pid       int64
 	pname     string
 	closed    bool
+	// After a loss that hides where the next message starts, a direction is
+	// ignored until a chunk begins with something recognisable.
+	reqLost  bool
+	respLost bool
+	// respAt is when response data last arrived, droppedAt when some last had
+	// to be ignored. A request from before that may already have been answered.
+	respAt    time.Time
+	droppedAt time.Time
+	// joinedLate means that the first gap is traffic from before the capture.
+	joinedLate bool
 }
 
 func newHTTP1Conn(connID string, sink Sink) *http1Conn {
@@ -175,12 +221,201 @@ func (c *http1Conn) feed(direction string, data []byte, at time.Time, pid int64,
 	c.pname = pname
 	switch direction {
 	case "request":
+		if c.reqLost && !c.resumeRequests(data, at) {
+			return
+		}
 		c.reqBuf = append(c.reqBuf, data...)
 		c.parseRequests(at)
 	case "response":
+		if c.respLost && !c.resumeResponses(data, at) {
+			c.droppedAt = at
+			return
+		}
+		c.respAt = at
 		c.respBuf = append(c.respBuf, data...)
 		c.parseResponses(at)
 	}
+}
+
+func (c *http1Conn) gap(direction string, lost int64, at time.Time) {
+	if c.closed {
+		return
+	}
+	if direction == "request" {
+		c.requestGap(lost, at)
+	} else {
+		c.responseGap(lost, at)
+	}
+}
+
+func (c *http1Conn) emitLost(ex *h1Exchange, direction string, lost int64, at time.Time) {
+	ex.damaged = true
+	c.emit(ex, EventDataLost, at, func(ev *Event) { ev.Lost, ev.Direction = lost, direction })
+}
+
+func (c *http1Conn) requestGap(lost int64, at time.Time) {
+	if c.reqLost {
+		return
+	}
+	ex := c.reqActive
+	if ex == nil {
+		// A request header is gone, so its response must not be matched with
+		// another request.
+		c.reqBuf = nil
+		c.requestMissing()
+		return
+	}
+	c.emitLost(ex, "request", lost, at)
+	ex.reqBody.skip()
+	switch {
+	case ex.reqMode == bodyLength && lost <= ex.reqRemaining:
+		ex.reqRemaining -= lost
+		if ex.reqRemaining == 0 {
+			c.finishRequest(at)
+		}
+	case ex.reqMode == bodyChunked && ex.reqChunk.skip(lost):
+	default:
+		c.requestMissing()
+	}
+}
+
+// requestMissing notes that whole requests may have been lost.
+func (c *http1Conn) requestMissing() {
+	c.reqLost = true
+	if len(c.pending) == 0 {
+		c.dropResponses()
+	} else {
+		c.pending[len(c.pending)-1].lossAfter = true
+	}
+}
+
+// leave is called for every exchange that stops being pending.
+func (c *http1Conn) leave(ex *h1Exchange) {
+	ex.stop()
+	if ex.lossAfter {
+		c.dropResponses()
+	}
+}
+
+// dropResponses ignores response data until resumeResponses finds its place.
+func (c *http1Conn) dropResponses() {
+	if len(c.respBuf) > 0 {
+		c.droppedAt = c.respAt
+	}
+	c.respBuf = nil
+	c.respLost = true
+}
+
+func (c *http1Conn) finishRequest(at time.Time) {
+	ex := c.reqActive
+	c.reqActive = nil
+	c.emit(ex, EventRequestBodyComplete, at, nil)
+	c.maybeParseResponses(at)
+}
+
+func (c *http1Conn) resumeRequests(data []byte, at time.Time) bool {
+	switch {
+	case startsRequest(data):
+		if c.reqActive != nil {
+			c.finishRequest(at)
+		}
+	case c.reqActive != nil && c.reqActive.reqMode == bodyChunked && startsChunk(data):
+		c.reqActive.reqChunk = &chunkedDecoder{}
+	default:
+		return false
+	}
+	c.reqLost = false
+	return true
+}
+
+func (c *http1Conn) responseGap(lost int64, at time.Time) {
+	if c.respLost {
+		if i := c.awaiting(at); i >= 0 && !c.joinedLate {
+			c.emitLost(c.pending[i], "response", lost, at)
+		}
+		c.joinedLate = false
+		return
+	}
+	if len(c.pending) == 0 {
+		c.dropResponses()
+		return
+	}
+	ex := c.pending[0]
+	c.emitLost(ex, "response", lost, at)
+	ex.respBody.skip()
+	if ex.sse != nil {
+		ex.sse.skip()
+	}
+	switch {
+	case !ex.respHeaderDone:
+		c.dropResponses()
+	case ex.respMode == bodyLength && lost <= ex.respRemaining:
+		ex.respRemaining -= lost
+		if ex.respRemaining == 0 {
+			c.finishResponse(ex, at)
+		}
+	case ex.respMode == bodyChunked && ex.respChunk.skip(lost):
+	case ex.respMode == bodyClose:
+	default:
+		c.respLost = true
+	}
+}
+
+// failFraming ends an exchange whose response can't be followed any further,
+// which also hides where the next response starts.
+func (c *http1Conn) failFraming(ex *h1Exchange, err error, at time.Time) {
+	if ex.damaged {
+		err = ErrDataLost
+	}
+	ex.respDone = true
+	c.popFirst()
+	c.dropResponses()
+	c.droppedAt = at
+	c.emit(ex, EventError, at, func(ev *Event) { ev.Err = err })
+}
+
+// awaiting returns the latest pending exchange that data captured at the given
+// time could be a new response to, or -1.
+func (c *http1Conn) awaiting(at time.Time) int {
+	match := -1
+	for i, ex := range c.pending {
+		if !ex.startedAt.After(at) && !ex.respHeaderDone {
+			match = i
+		}
+	}
+	return match
+}
+
+// resumeResponses finds the exchange that data belongs to. A new response
+// answers the latest request sent before it, since clients wait for one
+// response before sending the next request.
+func (c *http1Conn) resumeResponses(data []byte, at time.Time) bool {
+	match := c.awaiting(at)
+	if bytes.HasPrefix(data, []byte("HTTP/1.")) {
+		if match < 0 || !c.pending[match].startedAt.After(c.droppedAt) || c.reqActive == nil && len(c.reqBuf) > 0 {
+			// With a request half read, this may well be the answer to it.
+			return false
+		}
+		for range match {
+			c.failFirst(ErrDataLost, at)
+		}
+	} else if match < 0 && len(c.pending) > 0 && c.pending[0].respMode == bodyChunked && startsChunk(data) {
+		c.pending[0].respChunk = &chunkedDecoder{}
+	} else {
+		return false
+	}
+	c.respLost = false
+	return true
+}
+
+func (c *http1Conn) failFirst(err error, at time.Time) {
+	ex := c.pending[0]
+	ex.respDone = true
+	if ex == c.reqActive {
+		c.reqActive = nil
+	}
+	c.popFirst()
+	c.emit(ex, EventError, at, func(ev *Event) { ev.Err = err })
 }
 
 func (c *http1Conn) parseRequests(at time.Time) {
@@ -199,7 +434,7 @@ func (c *http1Conn) parseRequests(at time.Time) {
 				return
 			}
 			c.seq++
-			ex := &h1Exchange{id: fmt.Sprintf("%s#%d", c.connID, c.seq), method: req.Method}
+			ex := &h1Exchange{id: fmt.Sprintf("%s#%d", c.connID, c.seq), method: req.Method, startedAt: at}
 			c.pending = append(c.pending, ex)
 			meta := &RequestMeta{
 				Protocol: "http/1.1",
@@ -209,7 +444,7 @@ func (c *http1Conn) parseRequests(at time.Time) {
 				Headers:  map[string][]string(req.Header),
 			}
 			c.emit(ex, EventRequestHeaders, at, func(ev *Event) { ev.Request = meta })
-			if err := ex.reqBody.start(req.Header.Get("Content-Encoding")); err != nil {
+			if err := ex.reqBody.start(bodyEncoding(ex.method, req.Header.Get("Content-Encoding"))); err != nil {
 				c.emit(ex, EventDecodeError, at, func(ev *Event) { ev.Err = err })
 			}
 			c.maybeParseResponses(at)
@@ -296,10 +531,8 @@ func (c *http1Conn) parseResponses(at time.Time) {
 			c.respBuf = c.respBuf[idx+4:]
 			resp, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(headerBytes)), &http.Request{Method: ex.method})
 			if err != nil {
-				c.emit(ex, EventError, at, func(ev *Event) { ev.Err = fmt.Errorf("bad response: %w", err) })
-				ex.respDone = true
-				c.popFirst()
-				continue
+				c.failFraming(ex, fmt.Errorf("bad response: %w", err), at)
+				return
 			}
 			if resp.StatusCode >= 100 && resp.StatusCode < 200 && resp.StatusCode != 101 {
 				meta := &ResponseMeta{Status: resp.StatusCode, Headers: map[string][]string(resp.Header)}
@@ -310,16 +543,14 @@ func (c *http1Conn) parseResponses(at time.Time) {
 			ex.respHeaderDone = true
 			meta := &ResponseMeta{Status: resp.StatusCode, Headers: map[string][]string(resp.Header)}
 			c.emit(ex, EventResponseHeaders, at, func(ev *Event) { ev.Response = meta })
-			if err := ex.respBody.start(resp.Header.Get("Content-Encoding")); err != nil {
+			if err := ex.respBody.start(bodyEncoding(ex.method, resp.Header.Get("Content-Encoding"))); err != nil {
 				c.emit(ex, EventDecodeError, at, func(ev *Event) { ev.Err = err })
 			}
 			noBody := resp.StatusCode == 204 || resp.StatusCode == 304 || ex.method == "HEAD"
 			mode, length, ferr := framing(resp.Header, true, noBody, hasChunked(resp.TransferEncoding))
 			if ferr != nil {
-				c.emit(ex, EventError, at, func(ev *Event) { ev.Err = ferr })
-				ex.respDone = true
-				c.popFirst()
-				continue
+				c.failFraming(ex, ferr, at)
+				return
 			}
 			ex.respMode = mode
 			ex.respRemaining = length
@@ -362,10 +593,8 @@ func (c *http1Conn) parseResponses(at time.Time) {
 			c.respBuf = nil
 			out, done, err := ex.respChunk.feed(buf)
 			if err != nil {
-				c.emit(ex, EventError, at, func(ev *Event) { ev.Err = fmt.Errorf("%w: %v", ErrIncomplete, err) })
-				ex.respDone = true
-				c.popFirst()
-				continue
+				c.failFraming(ex, fmt.Errorf("%w: %v", ErrIncomplete, err), at)
+				return
 			}
 			if len(out) > 0 {
 				c.emitResponseChunk(ex, append([]byte(nil), out...), at)
@@ -416,13 +645,18 @@ func (c *http1Conn) emitResponseChunk(ex *h1Exchange, data []byte, at time.Time)
 
 func (c *http1Conn) finishResponse(ex *h1Exchange, at time.Time) {
 	ex.respDone = true
+	if ex == c.reqActive && c.reqLost {
+		// The end of the request was lost, but a full response implies it.
+		c.reqActive = nil
+		c.emit(ex, EventRequestBodyComplete, at, nil)
+	}
 	c.emit(ex, EventResponseBodyComplete, at, nil)
 	c.popFirst()
 }
 
 func (c *http1Conn) popFirst() {
 	if len(c.pending) > 0 {
-		c.pending[0].stop()
+		c.leave(c.pending[0])
 		c.pending = c.pending[1:]
 	}
 }
@@ -442,7 +676,11 @@ func (c *http1Conn) close(at time.Time) {
 	if c.reqActive != nil {
 		ex := c.reqActive
 		c.reqActive = nil
-		c.emit(ex, EventError, at, func(ev *Event) { ev.Err = fmt.Errorf("%w: request body", ErrIncomplete) })
+		err := fmt.Errorf("%w: request body", ErrIncomplete)
+		if ex.damaged {
+			err = ErrDataLost
+		}
+		c.emit(ex, EventError, at, func(ev *Event) { ev.Err = err })
 		ex.respDone = true
 		c.removeExchange(ex)
 	}
@@ -458,14 +696,18 @@ func (c *http1Conn) close(at time.Time) {
 			continue
 		}
 		ex.respDone = true
-		c.emit(ex, EventError, at, func(ev *Event) { ev.Err = ErrIncomplete })
+		err := ErrIncomplete
+		if ex.damaged || c.respLost {
+			err = ErrDataLost
+		}
+		c.emit(ex, EventError, at, func(ev *Event) { ev.Err = err })
 	}
 }
 
 func (c *http1Conn) removeExchange(target *h1Exchange) {
 	for i, ex := range c.pending {
 		if ex == target {
-			ex.stop()
+			c.leave(ex)
 			c.pending = append(c.pending[:i], c.pending[i+1:]...)
 			return
 		}

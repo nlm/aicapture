@@ -1,5 +1,7 @@
 package httpstream
 
+import "bytes"
+
 type SSEParser struct {
 	line      []byte
 	afterCR   bool
@@ -7,6 +9,7 @@ type SSEParser struct {
 	data      []byte
 	event     string
 	id        string
+	cut       bool // the next line may be the tail of a line with a lost start
 }
 
 func NewSSEParser() *SSEParser {
@@ -38,7 +41,29 @@ func (p *SSEParser) Feed(data []byte) []SSEEvent {
 	return events
 }
 
+// skip drops the event being read after some of the stream was lost.
+func (p *SSEParser) skip() {
+	p.line, p.data, p.event = p.line[:0], p.data[:0], ""
+	p.afterCR = false
+	p.cut = true
+}
+
+func startsSSEField(line []byte) bool {
+	for _, field := range []string{"data:", "event:", "id:", "retry:", ":"} {
+		if bytes.HasPrefix(line, []byte(field)) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *SSEParser) processLine(line []byte) (SSEEvent, bool) {
+	if p.cut {
+		p.cut = false
+		if !startsSSEField(line) {
+			return SSEEvent{}, false
+		}
+	}
 	if p.firstLine {
 		p.firstLine = false
 		if len(line) >= 3 && line[0] == 0xEF && line[1] == 0xBB && line[2] == 0xBF {

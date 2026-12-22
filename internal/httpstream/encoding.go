@@ -8,16 +8,25 @@ import (
 	"io"
 	"iter"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/andybalholm/brotli"
 	"github.com/klauspost/compress/zstd"
 )
 
 const (
-	maxDecodedBody   = 64 << 20
-	maxZstdWindow    = 32 << 20
-	decodeBufferSize = 32 << 10
+	maxDecodedBody  = 64 << 20
+	maxDecodedPiece = 8 << 20
+	// maxZstdWindow is the most that HTTP allows (RFC 9659).
+	maxZstdWindow     = 8 << 20
+	maxActiveDecoders = 64
+	decodeBufferSize  = 32 << 10
 )
+
+// activeDecoders counts the open decoders of the whole process, since each one
+// can hold a window of several megabytes.
+var activeDecoders atomic.Int64
 
 var (
 	errDecodedTooLarge = errors.New("decompressed body is too large")
@@ -65,7 +74,7 @@ type bodyDecoder struct {
 	out   []byte
 	total int
 	next  func() (error, bool)
-	stop  func()
+	close func()
 }
 
 func newBodyDecoder(encoding string) (*bodyDecoder, error) {
@@ -73,11 +82,20 @@ func newBodyDecoder(encoding string) (*bodyDecoder, error) {
 	if !ok {
 		return nil, fmt.Errorf("unsupported content-encoding: %s", encoding)
 	}
+	if activeDecoders.Add(1) > maxActiveDecoders {
+		activeDecoders.Add(-1)
+		return nil, errors.New("too many compressed bodies at once")
+	}
 	d := &bodyDecoder{limit: maxDecodedBody}
-	d.next, d.stop = iter.Pull(func(yield func(error) bool) {
+	next, stop := iter.Pull(func(yield func(error) bool) {
 		if err := d.run(open, func() bool { return yield(nil) }); err != nil && !errors.Is(err, errDecoderClosed) {
 			yield(err)
 		}
+	})
+	d.next = next
+	d.close = sync.OnceFunc(func() {
+		stop()
+		activeDecoders.Add(-1)
 	})
 	return d, nil
 }
@@ -107,7 +125,7 @@ func (d *bodyDecoder) run(open func(io.Reader) (io.Reader, func(), error), pause
 	buf := make([]byte, decodeBufferSize)
 	for {
 		n, err := r.Read(buf)
-		if room := d.limit - d.total; n > room {
+		if room := min(d.limit-d.total, maxDecodedPiece-len(d.out)); n > room {
 			n, err = room, errDecodedTooLarge
 		}
 		d.total += n
@@ -133,7 +151,18 @@ func (d *bodyDecoder) feed(data []byte) ([]byte, error) {
 	return out, nil
 }
 
-func (d *bodyDecoder) close() { d.stop() }
+// bodyEncoding returns the encoding to undo for a body. Inference calls are
+// always POST, so other exchanges are left as sizes only. The method is empty
+// if the response was seen before its request.
+func bodyEncoding(method, contentEncoding string) string {
+	encoding := strings.ToLower(strings.TrimSpace(contentEncoding))
+	if encoding != "" && encoding != "identity" && method != "" && method != "POST" {
+		return encodingIgnored
+	}
+	return encoding
+}
+
+const encodingIgnored = "ignored"
 
 // bodyStream turns the bytes of one body as sent into the bytes it holds.
 type bodyStream struct {
@@ -142,11 +171,13 @@ type bodyStream struct {
 }
 
 func (b *bodyStream) start(encoding string) error {
-	encoding = strings.ToLower(strings.TrimSpace(encoding))
 	if encoding == "" || encoding == "identity" {
 		return nil
 	}
 	b.encoded = true
+	if encoding == encodingIgnored {
+		return nil
+	}
 	dec, err := newBodyDecoder(encoding)
 	b.dec = dec
 	return err
@@ -170,6 +201,10 @@ func (b *bodyStream) decode(wire []byte, ev *Event) error {
 	}
 	return err
 }
+
+// skip gives up on decoding after some of the body was lost: compressed data
+// can't be read from the middle.
+func (b *bodyStream) skip() { b.stop() }
 
 // stop releases the decoder. Every started body must be stopped.
 func (b *bodyStream) stop() {

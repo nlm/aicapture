@@ -19,8 +19,10 @@ implementation reviews are listed here for future iterations.
   `Sweep`/`Close` when `stream_end` never arrives.
 - **Request method matching**: require `POST` (or justify non-POST capture) when
   matching configured endpoint patterns.
-- **Shutdown drain**: flush final unparsed rollups before closing and drain
-  remaining supervisor records without a shutdown race.
+- **Shutdown drain**: drain remaining supervisor records without a shutdown
+  race.
+- **HTTP/2 stream cleanup**: forget completed streams on long-lived
+  connections.
 - **HPACK settings**: honor peer `SETTINGS_HEADER_TABLE_SIZE` updates instead of
   fixing HTTP/2 HPACK decoders at 4096 bytes.
 

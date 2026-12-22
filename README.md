@@ -175,6 +175,8 @@ endpoint_patterns = [
   "/v1/completions",
   "/v1/responses",
   "/v1/messages",
+  # plus the four default Gemini patterns (generateContent and
+  # streamGenerateContent); setting this list replaces all of the defaults
 ]
 
 # Optional hostname-to-provider labels, e.g.
@@ -601,10 +603,19 @@ Prints `aicapture dev`.
   timing is chunk-arrival timing, a lower bound on token generation time.
 - `output_tps`: output tokens divided by `generation_ms / 1000`, only for
   streaming rows with positive generation time.
-- Token counts: use `usage` values when present in the response
-  (`prompt_tokens`/`completion_tokens` or `input_tokens`/`output_tokens`);
-  otherwise output tokens are estimated from content as roughly four
-  characters per token. Input tokens remain `-` when not present.
+- Token counts: use the usage reported by the OpenAI Chat Completions and
+  Responses APIs, Anthropic Messages, and Gemini; otherwise output tokens are
+  estimated from content as roughly four characters per token. Input tokens
+  remain `-` when not present.
+- `input_tokens` always includes cached tokens, whichever API reports them.
+  `cache_read_tokens` and `cache_write_tokens` say how many of them were read
+  from or written to the prompt cache. Langfuse gets the same numbers as
+  separate `input`, `input_cache_read`, and `input_cache_creation` amounts.
+- `capture_error`: what `aicapture` could not observe, such as missing data or
+  an unsupported compression. It is separate from `error`, which only reports
+  problems with the request itself, and it does not count towards error rates.
+  Values that can't be known because of it are null rather than guessed. Sizes
+  count captured bytes only. In the TUI these requests are marked `?`.
 - Percentiles use nearest-rank over the window.
 - Non-streaming rows have `ttft_ms`, `generation_ms`, `chunks`, gap fields, and
   `output_tps` as null; `headers_ms`, `total_ms`, status, bytes, and token
@@ -656,6 +667,17 @@ credentials are read only from the environment.
   connections are counted in memory and rolled up to ops events every 60
   seconds instead of being emitted as request records. View them on verbose
   stderr or in the TUI Capture view ops log.
+- **Missing data (`data_lost`, `capture_error`)**: eCapture dropped some of the
+  traffic, usually because the machine was busy. The affected requests say so
+  in `capture_error`, and later requests on the connection are still recorded.
+  A chunk counts as lost once it is two seconds late.
+- **`connection_unreadable`**: the missing data included HTTP/2 headers, which
+  later headers depend on. Requests on that connection are hidden until the
+  agent opens a new one, because their values could be wrong.
+- **Compressed bodies**: gzip, deflate, brotli, and zstd are decoded for POST
+  requests, up to 64 MiB per body, 8 MiB per captured chunk, and 64 bodies at a
+  time. Beyond that, or with another encoding, status, sizes, and timings are
+  still recorded and `capture_error` gives the reason.
 - **`ecapture_check` warning / doctor eCapture failure**: verify that
   `ecapture tls --help` advertises `--text-source` and `--text-raw` and that the
   binary is the v2-compatible build. `capture` still attempts to run if the

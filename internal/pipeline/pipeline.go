@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
 	"sort"
 	"time"
@@ -36,6 +37,8 @@ type Pipeline struct {
 	extractors    map[string]*metrics.Extractor
 	exchangeAgent map[string]string
 	unparsed      map[string]int64
+	gaps          int64
+	lostBytes     int64
 	connTuples    map[string]connTuple
 	seenInference map[string]bool
 }
@@ -117,6 +120,10 @@ func (p *Pipeline) handleEvent(ev httpstream.Event) {
 		p.unparsed[ev.Err.Error()]++
 		return
 	}
+	if ev.Kind == httpstream.EventGap {
+		p.handleGap(ev)
+		return
+	}
 	if ev.Kind == httpstream.EventRequestHeaders {
 		for _, x := range p.extractors {
 			x.ClearRetired(ev.ExchangeID)
@@ -165,6 +172,22 @@ func (p *Pipeline) handleEvent(ev httpstream.Event) {
 	}
 }
 
+func (p *Pipeline) handleGap(ev httpstream.Event) {
+	if ev.Err != nil {
+		p.opts.OnOps(live.OpEvent{
+			Time:    ev.Time,
+			Level:   "warn",
+			Probe:   "pipeline",
+			Code:    "connection_unreadable",
+			Message: "missing HTTP/2 headers: " + ev.PName + "'s requests on this connection are hidden until it reconnects",
+			Count:   1,
+		})
+		return
+	}
+	p.gaps++
+	p.lostBytes += ev.Lost
+}
+
 func (p *Pipeline) exchangeRetired(exchangeID string) bool {
 	for _, x := range p.extractors {
 		if x.Retired(exchangeID) {
@@ -199,6 +222,17 @@ func (p *Pipeline) Sweep(now time.Time) {
 }
 
 func (p *Pipeline) FlushOps(now time.Time) {
+	if p.gaps > 0 {
+		p.opts.OnOps(live.OpEvent{
+			Time:    now,
+			Level:   "warn",
+			Probe:   "pipeline",
+			Code:    "data_lost",
+			Message: fmt.Sprintf("%d bytes missing from captured traffic", p.lostBytes),
+			Count:   p.gaps,
+		})
+		p.gaps, p.lostBytes = 0, 0
+	}
 	if len(p.unparsed) == 0 {
 		return
 	}
@@ -222,4 +256,5 @@ func (p *Pipeline) FlushOps(now time.Time) {
 
 func (p *Pipeline) Close() {
 	p.reassembler.Close()
+	p.FlushOps(time.Now())
 }

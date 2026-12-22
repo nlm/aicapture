@@ -19,6 +19,12 @@ const (
 	// EventDecodeError reports that the rest of a body can't be decompressed.
 	// The exchange carries on, with sizes and timings only.
 	EventDecodeError
+	// EventDataLost reports that some of an exchange's bytes were never
+	// captured. Lost says how many; Direction says which side they were on.
+	EventDataLost
+	// EventGap reports bytes missing from a connection as a whole. Err is set
+	// when the connection can't be read again until it reconnects.
+	EventGap
 )
 
 type SSEEvent struct {
@@ -57,6 +63,8 @@ type Event struct {
 	// EncodedSize is the size of a compressed body chunk as sent. Data then
 	// holds what it decoded to, which may be nothing.
 	EncodedSize int
+	Lost        int64
+	Direction   string
 }
 
 // WireSize is the number of body bytes sent for this event.
@@ -72,4 +80,5 @@ type Sink func(Event)
 var (
 	ErrIncomplete = errors.New("incomplete")
 	ErrUnparsed   = errors.New("unparsed")
+	ErrDataLost   = errors.New("data missing from capture")
 )
