@@ -312,8 +312,22 @@ func TestUpgradeReleasesRequestsSentEarly(t *testing.T) {
 	zw.Flush()
 	post := fmt.Sprintf("POST /v1/responses HTTP/1.1\r\nHost: h\r\nContent-Encoding: gzip\r\nContent-Length: %d\r\n\r\n%s", gz.Len()+1, gz.String())
 	for _, path := range []string{"/v1/responses", "/chat"} {
+		// The answer can be captured before the request that it is for.
 		before := activeDecoders.Load()
 		w := newWire()
+		w.send("request", "GET / HTTP/1.1\r\nHost: h\r\n\r\n")
+		w.send("response", "HTTP/1.1 204 No Content\r\n\r\n", fmt.Sprintf(wsAccepted, ""))
+		w.send("request", strings.Replace(wsUpgrade, "/v1/responses", path, 1)+post)
+		w.send("request", post)
+		w.r.Close()
+		if got := activeDecoders.Load(); got != before {
+			t.Errorf("%s: %d decoders kept when the answer came first", path, got-before)
+		}
+		if got := w.turns(); strings.Contains(got, "sent") {
+			t.Errorf("%s: requests after the switch: %s", path, got)
+		}
+		before = activeDecoders.Load()
+		w = newWire()
 		w.send("request", strings.Replace(wsUpgrade, "/v1/responses", path, 1)+post)
 		if got := activeDecoders.Load(); got != before+1 {
 			t.Fatalf("%s: %d decoders open, want 1", path, got-before)

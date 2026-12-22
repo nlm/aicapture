@@ -232,6 +232,7 @@ func (c *http1Conn) startWebSocket(ex *h1Exchange, h http.Header, at time.Time) 
 	c.reqActive = nil
 	if path, _, _ := strings.Cut(ex.request.Path, "?"); !strings.HasSuffix(path, "/responses") {
 		c.closed = true // not the Responses API
+		c.reqBuf, c.respBuf = nil, nil
 		return
 	}
 	ws := newWebSocket(c, ex.request, h)
@@ -505,6 +506,9 @@ func (c *http1Conn) parseRequests(at time.Time) {
 				c.emit(ex, EventDecodeError, at, func(ev *Event) { ev.Err = err })
 			}
 			c.maybeParseResponses(at)
+			if c.closed || c.ws != nil {
+				return
+			}
 			mode, length, ferr := framing(req.Header, false, false, hasChunked(req.TransferEncoding))
 			if ferr != nil {
 				c.emit(ex, EventError, at, func(ev *Event) { ev.Err = ferr })
@@ -518,6 +522,9 @@ func (c *http1Conn) parseRequests(at time.Time) {
 			if mode == bodyNone {
 				c.emit(ex, EventRequestBodyComplete, at, nil)
 				c.maybeParseResponses(at)
+				if c.closed || c.ws != nil {
+					return
+				}
 				continue
 			}
 			c.reqActive = ex
@@ -540,6 +547,9 @@ func (c *http1Conn) parseRequests(at time.Time) {
 				c.emit(ex, EventRequestBodyComplete, at, nil)
 				c.reqActive = nil
 				c.maybeParseResponses(at)
+				if c.closed || c.ws != nil {
+					return
+				}
 				continue
 			}
 			return
@@ -564,6 +574,9 @@ func (c *http1Conn) parseRequests(at time.Time) {
 				c.emit(ex, EventRequestBodyComplete, at, nil)
 				c.reqActive = nil
 				c.maybeParseResponses(at)
+				if c.closed || c.ws != nil {
+					return
+				}
 				continue
 			}
 			return
