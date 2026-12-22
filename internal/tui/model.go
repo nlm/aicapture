@@ -1,630 +1,589 @@
+// Package tui shows live what the agents on this machine do.
 package tui
 
 import (
+	"cmp"
+	"maps"
 	"math"
-	"sort"
+	"slices"
+	"strings"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/colorprofile"
 
-	"aicapture/internal/live"
 	"aicapture/internal/metrics"
 )
 
-type DataSource interface {
-	ListRequests(live.Query) []metrics.Record
-	Aggregates(live.Query) []live.AggregateRow
-	RecentOps(time.Time, int) []live.OpEvent
-}
-
-type probeOpsSource interface {
-	LatestProbeOps() []live.OpEvent
-}
-
-type flowSource interface {
-	ListFlows(live.Query) []live.Flow
-}
-
-type statusSource interface {
-	ProfileStatuses() []live.ProfileStatus
-	EngineStatuses() []live.EngineStatus
-}
-
 type Options struct {
-	Since           time.Duration
+	Since           time.Duration // initial time window
 	Now             func() time.Time
-	Mode            string
+	Mode            string // all, inference or traffic
 	CapturePayloads bool
+	Recheck         func() // looks again for agents that can't be read
 }
 
-type tickMsg time.Time
+type screen int
 
-type dataMsg struct {
-	requests   []metrics.Record
-	aggregates []live.AggregateRow
-	ops        []live.OpEvent
-	probeOps   []live.OpEvent
-	flows      []live.Flow
-	profiles   []live.ProfileStatus
-	engines    []live.EngineStatus
+const (
+	screenAgents screen = iota
+	screenRequests
+	screenTraffic
+	screenHealth
+	screenCount
+)
+
+var screenNames = [screenCount]string{"Agents", "Requests", "Traffic", "Health"}
+
+// place is where the user is. Esc returns to earlier ones.
+type place struct {
+	screen  screen
+	agent   string // whose page is open
+	request string // whose page is open
+	filter  string
+}
+
+// cursor is a position in a list. It stays with its entry when others come
+// and go. At the top it has no key, and stays there.
+type cursor struct {
+	key    string
+	index  int
+	scroll int
+}
+
+type sorting struct {
+	by      string
+	reverse bool
 }
 
 type Model struct {
-	ds           DataSource
-	opts         Options
-	mode         string
-	view         ViewKind
-	window       time.Duration
-	selected     int
-	selectedKey  string
-	showDetail   bool
-	detailOpen   bool
-	detailRecord metrics.Record
-	detailScroll int
+	place
+	back []place
 
-	detailCacheValid   bool
-	detailCacheLines   []string
-	detailCacheRecord  metrics.Record
-	detailCacheWidth   int
-	detailCacheCapture bool
-	help               bool
-	width              int
-	height             int
+	ds      DataSource
+	opts    Options
+	theme   *theme
+	dark    bool
+	noColor bool
+	width   int
+	height  int
 
-	filter      string
-	filtering   bool
-	filterInput string
-	paused      bool
-	sortField   int
+	now     time.Time
+	started time.Time
+	window  time.Duration
+	paused  bool
+	help    bool
+	notice  string
+	noticed time.Time
 
-	requests     []metrics.Record
-	aggregates   []live.AggregateRow
-	flows        []live.Flow
-	ops          []live.OpEvent
-	probeOps     []live.OpEvent
-	profiles     []live.ProfileStatus
-	engines      []live.EngineStatus
-	sessionStart time.Time
-	err          error
-	now          time.Time
+	typing       bool
+	filterBefore string
+
+	cursors      [screenCount]cursor
+	sorts        [screenCount]sorting
+	errorsOnly   bool
+	warningsOnly bool
+	grouping     int
+	unfolded     map[string]bool // that differ from how they start
+
+	snap     snapshot
+	view     view
+	agents   []agent          // sorted
+	requests []metrics.Record // sorted
+	tree     []node           // visible
+
+	detail detail
+	drawn  *frame
 }
 
-var windowPresets = []time.Duration{
-	15 * time.Minute,
-	time.Hour,
-	24 * time.Hour,
-}
+type (
+	tickMsg time.Time
+	dataMsg snapshot
+)
 
-var sortFields = []string{"ttft_p95", "total_p50", "tps_p50", "errors", "count"}
+var windows = []time.Duration{15 * time.Minute, time.Hour, 24 * time.Hour}
 
-func normalizeMode(mode string) string {
-	switch mode {
-	case "inference", "traffic":
-		return mode
-	default:
-		return "all"
-	}
-}
-
-func (m Model) modeAllows(v ViewKind) bool {
-	mode := m.mode
-	if mode == "" {
-		mode = "all"
-	}
-	switch v {
-	case ViewInference, ViewRequests:
-		return mode == "all" || mode == "inference"
-	case ViewTraffic:
-		return mode == "all" || mode == "traffic"
-	default:
-		return true
-	}
-}
+const (
+	minWidth  = 50
+	minHeight = 12
+)
 
 func NewModel(ds DataSource, opts Options) Model {
-	m := Model{ds: ds, opts: opts, mode: normalizeMode(opts.Mode), window: opts.Since}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	m := Model{ds: ds, opts: opts, dark: true, window: opts.Since, unfolded: map[string]bool{}}
 	if m.window <= 0 {
-		m.window = 15 * time.Minute
+		m.window = windows[0]
 	}
-	m.now = m.currentNow()
-	m.sessionStart = m.now
-	return m
-}
-
-func (m Model) currentNow() time.Time {
-	if m.opts.Now != nil {
-		return m.opts.Now()
-	}
-	return time.Now()
+	m.now = opts.Now()
+	m.started = m.now
+	m.theme = newTheme(m.dark, m.noColor)
+	return m.update()
 }
 
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(m.loadCmd(), tickCmd())
+	return tea.Batch(m.loadCmd(), tick(), tea.RequestBackgroundColor)
 }
 
-func tickCmd() tea.Cmd {
+func tick() tea.Cmd {
 	return tea.Tick(time.Second, func(t time.Time) tea.Msg { return tickMsg(t) })
 }
 
 func (m Model) loadCmd() tea.Cmd {
 	ds := m.ds
-	now := m.now
-	since := now.Add(-m.window)
-	return func() tea.Msg {
-		if ds == nil {
-			return dataMsg{}
-		}
-		// Filtering is applied solely by the per-view helpers so every live
-		// layer matches the same fields (including Host/Endpoint/Method/Error).
-		reqs := ds.ListRequests(live.Query{Since: since, Limit: 500})
-		aggs := ds.Aggregates(live.Query{Since: since, OnlyFinished: true})
-		ops := ds.RecentOps(now.Add(-24*time.Hour), 200)
-		probeOps := ops
-		if src, ok := ds.(probeOpsSource); ok {
-			probeOps = src.LatestProbeOps()
-			if probeOps == nil {
-				probeOps = []live.OpEvent{}
-			}
-		}
-		var flows []live.Flow
-		if src, ok := ds.(flowSource); ok {
-			flows = src.ListFlows(live.Query{Since: since, Limit: 500})
-		}
-		var profiles []live.ProfileStatus
-		var engines []live.EngineStatus
-		if src, ok := ds.(statusSource); ok {
-			profiles = src.ProfileStatuses()
-			engines = src.EngineStatuses()
-		}
-		return dataMsg{
-			requests: reqs, aggregates: aggs, ops: ops, probeOps: probeOps,
-			flows: flows, profiles: profiles, engines: engines,
-		}
-	}
+	return func() tea.Msg { return dataMsg(load(ds)) }
 }
 
-// selectionKeyAt returns a stable key for the selected row in views that
-// support selection by identity (Requests by ExchangeID, Traffic by FlowID).
-func (m Model) selectionKeyAt(idx int) string {
-	switch m.view {
-	case ViewRequests:
-		reqs := m.visibleRequests()
-		if idx >= 0 && idx < len(reqs) && reqs[idx].ExchangeID != "" {
-			return "req:" + reqs[idx].ExchangeID
+func (m Model) View() tea.View {
+	v := tea.NewView("")
+	if m.width > 0 && m.height > 0 {
+		v.SetContent(m.drawn.render(m.theme))
+	}
+	v.AltScreen = true
+	v.MouseMode = tea.MouseModeCellMotion
+	v.WindowTitle = "aicapture"
+	return v
+}
+
+func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	var cmd tea.Cmd
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width, m.height = msg.Width, msg.Height
+	case tea.BackgroundColorMsg:
+		m.dark = msg.IsDark()
+		m.theme = newTheme(m.dark, m.noColor)
+	case tea.ColorProfileMsg:
+		m.noColor = msg.Profile <= colorprofile.ASCII
+		m.theme = newTheme(m.dark, m.noColor)
+	case tickMsg:
+		if m.paused {
+			return m, tick()
 		}
-	case ViewTraffic:
-		flows := m.visibleFlows()
-		if idx >= 0 && idx < len(flows) && flows[idx].FlowID != "" {
-			return "flow:" + flows[idx].FlowID
+		m.now = m.opts.Now()
+		if m.now.Sub(m.noticed) > 3*time.Second {
+			m.notice = ""
 		}
+		return m.redraw(), tea.Batch(m.loadCmd(), tick())
+	case dataMsg:
+		if m.paused && m.snap.profiles != nil {
+			return m, nil
+		}
+		m.snap = snapshot(msg)
+	case tea.PasteMsg:
+		if m.typing {
+			m.filter += clean(msg.Content)
+		}
+	case tea.KeyPressMsg:
+		m, cmd = m.keyPress(msg)
+	case tea.MouseWheelMsg:
+		switch msg.Button {
+		case tea.MouseWheelUp:
+			m = m.move(-3)
+		case tea.MouseWheelDown:
+			m = m.move(3)
+		}
+	case tea.MouseClickMsg:
+		if msg.Button != tea.MouseLeft {
+			return m, nil
+		}
+		for _, z := range slices.Backward(m.drawn.zones) {
+			if z.y == msg.Y && msg.X >= z.x0 && msg.X < z.x1 {
+				m, cmd = z.click(m)
+				break
+			}
+		}
+	default:
+		return m, nil
+	}
+	return m.update(), cmd
+}
+
+func (m Model) keyPress(msg tea.KeyPressMsg) (Model, tea.Cmd) {
+	key := msg.String()
+	if key == "ctrl+c" {
+		return m, tea.Quit
+	}
+	if m.typing {
+		return m.typeFilter(key, msg.Text), nil
+	}
+	return m.key(key)
+}
+
+func (m Model) typeFilter(key, text string) Model {
+	switch key {
+	case "enter":
+		m.typing = false
+	case "esc":
+		m.typing, m.filter = false, m.filterBefore
+	case "backspace":
+		if r := []rune(m.filter); len(r) > 0 {
+			m.filter = string(r[:len(r)-1])
+		}
+	case "ctrl+u":
+		m.filter = ""
+	default:
+		m.filter += clean(text)
+	}
+	return m
+}
+
+// key does what a key does while no text is being typed.
+func (m Model) key(key string) (Model, tea.Cmd) {
+	switch key {
+	case "q", "f10":
+		return m, tea.Quit
+	case "?", "f1":
+		m.help = !m.help
+		return m, nil
+	}
+	if m.help {
+		if key == "esc" || key == "enter" {
+			m.help = false
+		}
+		return m, nil
+	}
+	switch key {
+	case "esc":
+		if n := len(m.back); n > 0 {
+			m.place, m.back = m.back[n-1], m.back[:n-1]
+		} else if m.filter != "" {
+			m.filter = ""
+		}
+	case "1", "2", "3", "4":
+		return m.show(screen(key[0] - '1')), nil
+	case "tab", "f2":
+		return m.show((m.screen + 1) % screenCount), nil
+	case "shift+tab":
+		return m.show((m.screen + screenCount - 1) % screenCount), nil
+	case "/", "f4":
+		if m.request == "" {
+			m.typing, m.filterBefore = true, m.filter
+		}
+	case "c":
+		m.filter = ""
+	case "w", "f6":
+		m.window = nextWindow(m.window)
+	case "f7":
+		return m.pause()
+	case "f5":
+		m.now = m.opts.Now()
+		m.snap = load(m.ds)
+	case "up", "k":
+		return m.move(-1), nil
+	case "down", "j":
+		return m.move(1), nil
+	case "pgup":
+		return m.move(-max(1, m.height/2)), nil
+	case "pgdown", "space":
+		return m.move(max(1, m.height/2)), nil
+	case "home":
+		return m.move(-math.MaxInt32), nil
+	case "end":
+		return m.move(math.MaxInt32), nil
+	case "f3":
+		return m.screenKey("s")
+	case "f8":
+		return m.screenKey("enter")
+	default:
+		return m.screenKey(key)
+	}
+	return m, nil
+}
+
+// screenKey handles the keys that mean something on one screen only.
+func (m Model) screenKey(key string) (Model, tea.Cmd) {
+	if m.unavailable() != "" {
+		return m, nil
+	}
+	switch {
+	case m.request != "":
+		switch key {
+		case "n":
+			return m.nextRequest(1), nil
+		case "p":
+			return m.nextRequest(-1), nil
+		case "v":
+			m.detail.raw = !m.detail.raw
+			m.detail.scroll = 0
+		}
+		return m, nil
+	case key == "p":
+		return m.pause()
+	case m.screen == screenAgents:
+		name := m.agent
+		if name == "" {
+			name = m.cursors[screenAgents].key
+		}
+		switch key {
+		case "enter":
+			if m.agent == "" && name != "" {
+				return m.open(place{screen: screenAgents, agent: name, filter: m.filter}), nil
+			}
+		case "r":
+			return m.openFor(screenRequests, name), nil
+		case "t":
+			return m.openFor(screenTraffic, name), nil
+		case "s", "S":
+			if m.agent == "" {
+				return m.nextSort(key), nil
+			}
+		}
+	case m.screen == screenRequests:
+		switch key {
+		case "enter":
+			if i := m.cursors[screenRequests].index; i < len(m.requests) {
+				return m.openRequest(m.requests[i].ExchangeID), nil
+			}
+		case "s", "S":
+			return m.nextSort(key), nil
+		case "e":
+			m.errorsOnly = !m.errorsOnly
+			m.cursors[screenRequests] = cursor{}
+		}
+	case m.screen == screenTraffic:
+		c := m.cursors[screenTraffic]
+		switch key {
+		case "enter":
+			return m.fold(c.key, !m.isOpen(c.key)), nil
+		case "right", "l":
+			return m.fold(c.key, true), nil
+		case "left", "h":
+			return m.fold(c.key, false), nil
+		case "g":
+			m.grouping = (m.grouping + 1) % len(groupings)
+			m.cursors[screenTraffic] = cursor{}
+		case "s", "S":
+			return m.nextSort(key), nil
+		}
+	case m.screen == screenHealth:
+		switch key {
+		case "l":
+			m.warningsOnly = !m.warningsOnly
+			m.cursors[screenHealth] = cursor{}
+		case "r":
+			if m.opts.Recheck != nil {
+				m.opts.Recheck()
+				m.notice, m.noticed = "checking again", m.opts.Now()
+			}
+			return m, m.loadCmd()
+		}
+	}
+	return m, nil
+}
+
+func (m Model) pause() (Model, tea.Cmd) {
+	m.paused = !m.paused
+	if m.paused {
+		return m, nil
+	}
+	m.now = m.opts.Now()
+	return m, m.loadCmd()
+}
+
+// show switches to another screen, and keeps the filter.
+func (m Model) show(s screen) Model {
+	m.place, m.back = place{screen: s, filter: m.filter}, nil
+	return m
+}
+
+func (m Model) open(p place) Model {
+	m.back = append(slices.Clip(m.back), m.place)
+	m.place = p
+	return m
+}
+
+// openFor opens a screen for one agent.
+func (m Model) openFor(s screen, agent string) Model {
+	if agent == "" {
+		return m
+	}
+	words := append([]string{agentPrefix + agent}, parseFilter(m.filter).words...)
+	m.cursors[s] = cursor{}
+	return m.open(place{screen: s, filter: strings.Join(words, " ")})
+}
+
+func (m Model) openRequest(id string) Model {
+	if id == "" {
+		return m
+	}
+	m.detail.scroll = 0
+	return m.open(place{screen: m.screen, agent: m.agent, request: id, filter: m.filter})
+}
+
+func (m Model) nextRequest(step int) Model {
+	list := m.requests
+	if a, ok := m.view.agent(m.agent); ok {
+		list = a.requests
+	}
+	i := slices.IndexFunc(list, func(r metrics.Record) bool { return r.ExchangeID == m.request })
+	if i += step; i < 0 || i >= len(list) || i == step-1 {
+		return m
+	}
+	m.request = list[i].ExchangeID
+	m.detail.scroll = 0
+	if m.screen == screenRequests {
+		m.cursors[screenRequests].key = m.request
+	}
+	return m
+}
+
+func (m Model) nextSort(key string) Model {
+	s := &m.sorts[m.screen]
+	if key == "S" {
+		s.reverse = !s.reverse
+		return m
+	}
+	orders := sortOrders[m.screen]
+	*s = sorting{by: orders[(slices.Index(orders, cmp.Or(s.by, orders[0]))+1)%len(orders)]}
+	return m
+}
+
+// sortBy is what a click on a column title does.
+func (m Model) sortBy(by string) (Model, tea.Cmd) {
+	s := &m.sorts[m.screen]
+	if cmp.Or(s.by, sortOrders[m.screen][0]) == by {
+		s.reverse = !s.reverse
+	} else {
+		*s = sorting{by: by}
+	}
+	return m, nil
+}
+
+func onSort(m Model, by string) (Model, tea.Cmd) { return m.sortBy(by) }
+
+// onRow selects an entry, or opens it if it was selected already.
+func onRow(m Model, i int) (Model, tea.Cmd) {
+	c := &m.cursors[m.screen]
+	if c.index == i {
+		return m.screenKey("enter")
+	}
+	c.index, c.key = i, m.keyAt(i)
+	return m, nil
+}
+
+func (m Model) move(by int) Model {
+	if m.help {
+		return m
+	}
+	if m.request != "" {
+		m.detail.scroll = max(0, m.detail.scroll+by) // drawing it limits this
+		return m
+	}
+	if m.agent != "" {
+		return m
+	}
+	c := &m.cursors[m.screen]
+	c.index = max(0, min(c.index+by, m.length()-1))
+	c.key = m.keyAt(c.index)
+	return m
+}
+
+func (m Model) length() int {
+	switch m.screen {
+	case screenAgents:
+		return len(m.agents)
+	case screenRequests:
+		return len(m.requests)
+	case screenTraffic:
+		return len(m.tree)
+	}
+	return math.MaxInt32 // drawing it limits this
+}
+
+// keyAt identifies a list entry, unless the cursor should not follow it.
+func (m Model) keyAt(i int) string {
+	switch {
+	case i < 0 || i >= m.length():
+		return ""
+	case m.screen == screenAgents:
+		return m.agents[i].name
+	case m.screen == screenRequests && i > 0:
+		return m.requests[i].ExchangeID
+	case m.screen == screenTraffic:
+		return m.tree[i].key
 	}
 	return ""
 }
 
-func (m Model) selectionKeyIndex(key string) (int, bool) {
-	if key == "" {
-		return 0, false
-	}
-	switch m.view {
-	case ViewRequests:
-		for i, r := range m.visibleRequests() {
-			if r.ExchangeID != "" && "req:"+r.ExchangeID == key {
-				return i, true
-			}
-		}
-	case ViewTraffic:
-		for i, f := range m.visibleFlows() {
-			if f.FlowID != "" && "flow:"+f.FlowID == key {
-				return i, true
-			}
-		}
-	}
-	return 0, false
+func (m Model) isOpen(key string) bool {
+	i := slices.IndexFunc(m.tree, func(n node) bool { return n.key == key })
+	return i >= 0 && m.tree[i].open
 }
 
-// syncSelectionKey records the stable key of the current selection after a
-// cursor movement.
-func (m Model) syncSelectionKey() Model {
-	m.selectedKey = m.selectionKeyAt(m.selected)
+func (m Model) fold(key string, open bool) Model {
+	i := slices.IndexFunc(m.tree, func(n node) bool { return n.key == key })
+	if i < 0 || !m.tree[i].group || m.tree[i].open == open {
+		return m
+	}
+	m.unfolded = maps.Clone(m.unfolded)
+	if m.unfolded[key] {
+		delete(m.unfolded, key)
+	} else {
+		m.unfolded[key] = true
+	}
 	return m
 }
 
-// clampSelection keeps the selection on the same record when newer data is
-// inserted at the top (or the list is re-sorted), falling back to a valid
-// clamped index when the keyed record disappears.
-func (m Model) clampSelection() Model {
-	count := m.itemCount()
-	if count <= 0 {
-		m.selected = 0
-		m.selectedKey = ""
-		return m
+func nextWindow(w time.Duration) time.Duration {
+	for _, next := range windows {
+		if next > w {
+			return next
+		}
 	}
-	if idx, ok := m.selectionKeyIndex(m.selectedKey); ok {
-		m.selected = idx
-		return m
+	return windows[0]
+}
+
+// update works out what to show after something changed.
+func (m Model) update() Model {
+	m.view = derive(m.snap, m.now, m.window, parseFilter(m.filter))
+	m.agents = sortAgents(slices.Clone(m.view.agents), m.sorts[screenAgents])
+	m.requests = sortRequests(m.listedRequests(), m.sorts[screenRequests], m.now)
+	m.tree = m.buildTree()
+	return m.redraw()
+}
+
+func (m Model) redraw() Model {
+	for s := range screenCount {
+		at := m
+		at.screen = s
+		c := &m.cursors[s]
+		n := at.length()
+		c.index = max(0, min(c.index, n-1))
+		if c.key != "" {
+			for i := range n {
+				if at.keyAt(i) == c.key {
+					c.index = i
+					break
+				}
+			}
+		} else if s == screenRequests {
+			c.index = 0
+		}
+		c.key = at.keyAt(c.index)
 	}
-	if m.selected < 0 || m.selected >= count {
-		m.selected = 0
+	m = m.updateDetail()
+	var scroll int
+	m.drawn, scroll = m.draw()
+	switch {
+	case m.request != "":
+		m.detail.scroll = scroll
+	case m.agent == "":
+		m.cursors[m.screen].scroll = scroll
+		if m.screen == screenHealth {
+			m.cursors[m.screen].index = scroll
+		}
 	}
-	m.selectedKey = m.selectionKeyAt(m.selected)
 	return m
 }
 
-func (m Model) itemCount() int {
-	switch m.view {
-	case ViewInference:
-		return len(m.sortedAggregates())
-	case ViewRequests:
-		return len(m.visibleRequests())
-	case ViewTraffic:
-		return len(m.visibleFlows())
-	case ViewCapture:
-		return len(m.visibleCaptureOps())
-	default:
-		return 0
+func (m Model) unavailable() string {
+	switch {
+	case m.opts.Mode == "traffic" && m.screen == screenRequests:
+		return "Requests aren't read in traffic mode. Start aicapture tui with --mode all to see them."
+	case m.opts.Mode == "inference" && m.screen == screenTraffic:
+		return "Connections aren't watched in inference mode. Start aicapture tui with --mode all to see them."
 	}
-}
-
-type agentSummary struct {
-	Name               string
-	Matched            bool
-	Active             int
-	ReqPerMin          int
-	TokPerSec          float64
-	TTFTP50            *float64
-	ErrorPct           float64
-	TrafficBytesPerMin int64
-}
-
-func finiteFloat(v float64) bool {
-	return !math.IsNaN(v) && !math.IsInf(v, 0)
-}
-
-// recordGenerationSeconds returns the generation time of a record in seconds,
-// preferring the recorded generation duration and falling back to total minus
-// TTFT when both are present.
-func recordGenerationSeconds(r metrics.Record) float64 {
-	if r.GenerationMS != nil && finiteFloat(*r.GenerationMS) && *r.GenerationMS > 0 {
-		return *r.GenerationMS / 1000
-	}
-	if r.TotalMS != nil && r.TTFTMS != nil &&
-		finiteFloat(*r.TotalMS) && finiteFloat(*r.TTFTMS) && *r.TotalMS > *r.TTFTMS {
-		return (*r.TotalMS - *r.TTFTMS) / 1000
-	}
-	return 0
-}
-
-// agentSummaries aggregates inference and traffic activity per agent profile
-// or observed agent name for the Overview view. Profiles with no traffic are
-// included so idle configured agents remain visible.
-func (m Model) agentSummaries(now time.Time) []agentSummary {
-	if now.IsZero() {
-		now = m.currentNow()
-	}
-	type agentAcc struct {
-		name       string
-		matched    bool
-		active     int
-		reqLastMin int
-		finished   int
-		errors     int
-		ttfts      []float64
-		outTokens  float64
-		genSeconds float64
-		traffic    int64
-	}
-	byName := make(map[string]*agentAcc)
-	get := func(name string) *agentAcc {
-		if name == "" {
-			name = "unattributed"
-		}
-		a := byName[name]
-		if a == nil {
-			a = &agentAcc{name: name}
-			byName[name] = a
-		}
-		return a
-	}
-	for _, p := range m.profiles {
-		if p.Name == "" {
-			continue
-		}
-		a := get(p.Name)
-		if p.Enabled && len(p.MatchedPIDs) > 0 {
-			a.matched = true
-		}
-	}
-	oneMinuteAgo := now.Add(-time.Minute)
-	for _, r := range m.requests {
-		a := get(r.Agent)
-		if !r.Finished {
-			a.active++
-		} else {
-			a.finished++
-			if r.Error != "" {
-				a.errors++
-			}
-			if !r.StartedAt.IsZero() && !r.StartedAt.Before(oneMinuteAgo) && !r.StartedAt.After(now) {
-				a.reqLastMin++
-			}
-		}
-		if r.TTFTMS != nil && finiteFloat(*r.TTFTMS) {
-			a.ttfts = append(a.ttfts, *r.TTFTMS)
-		}
-		if r.Stream {
-			if gen := recordGenerationSeconds(r); gen > 0 {
-				var tokens int64
-				if r.OutputTokens != nil {
-					tokens = *r.OutputTokens
-				} else if r.OutputTokensEstimated != nil {
-					tokens = *r.OutputTokensEstimated
-				}
-				if tokens > 0 {
-					a.outTokens += float64(tokens)
-				}
-				a.genSeconds += gen
-			}
-		}
-	}
-	for _, f := range m.flows {
-		a := get(f.Agent)
-		if !f.LastSeen.IsZero() && !f.LastSeen.Before(oneMinuteAgo) && !f.LastSeen.After(now) {
-			a.traffic += f.BytesOut + f.BytesIn
-		}
-	}
-	out := make([]agentSummary, 0, len(byName))
-	for _, a := range byName {
-		s := agentSummary{
-			Name:               a.name,
-			Matched:            a.matched,
-			Active:             a.active,
-			ReqPerMin:          a.reqLastMin,
-			TrafficBytesPerMin: a.traffic,
-		}
-		if a.genSeconds > 0 {
-			s.TokPerSec = a.outTokens / a.genSeconds
-		}
-		if len(a.ttfts) > 0 {
-			p50 := metrics.Percentile(a.ttfts, 50)
-			s.TTFTP50 = &p50
-		}
-		if a.finished > 0 {
-			s.ErrorPct = float64(a.errors) / float64(a.finished)
-		}
-		out = append(out, s)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Active != out[j].Active {
-			return out[i].Active > out[j].Active
-		}
-		if out[i].ReqPerMin != out[j].ReqPerMin {
-			return out[i].ReqPerMin > out[j].ReqPerMin
-		}
-		if out[i].TokPerSec != out[j].TokPerSec {
-			return out[i].TokPerSec > out[j].TokPerSec
-		}
-		return out[i].Name < out[j].Name
-	})
-	return out
-}
-
-func nextWindow(cur time.Duration) time.Duration {
-	for i, w := range windowPresets {
-		if cur == w {
-			return windowPresets[(i+1)%len(windowPresets)]
-		}
-	}
-	for _, w := range windowPresets {
-		if cur < w {
-			return w
-		}
-	}
-	return windowPresets[0]
-}
-
-func windowLabel(d time.Duration) string {
-	switch d {
-	case 15 * time.Minute:
-		return "15m"
-	case time.Hour:
-		return "1h"
-	case 24 * time.Hour:
-		return "24h"
-	}
-	return d.String()
-}
-
-func (m Model) switchView(v ViewKind) (tea.Model, tea.Cmd) {
-	hadFilter := m.filter != ""
-	m.view = v
-	m.selected = 0
-	m.selectedKey = ""
-	m.showDetail = false
-	m.detailOpen = false
-	m.detailRecord = metrics.Record{}
-	m.detailScroll = 0
-	m.clearDetailCache()
-	m.filter = ""
-	m.filterInput = ""
-	if hadFilter {
-		return m, m.loadCmd()
-	}
-	return m, nil
-}
-
-func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	switch msg := msg.(type) {
-	case tea.WindowSizeMsg:
-		m.width = msg.Width
-		m.height = msg.Height
-		if m.detailOpen {
-			m = m.clampDetailScroll()
-		}
-		return m, nil
-	case tickMsg:
-		m.now = time.Time(msg)
-		if m.now.IsZero() {
-			m.now = m.currentNow()
-		}
-		if m.paused {
-			return m, nil
-		}
-		return m, tea.Batch(m.loadCmd(), tickCmd())
-	case dataMsg:
-		m.requests = msg.requests
-		m.aggregates = msg.aggregates
-		m.ops = msg.ops
-		m.probeOps = msg.probeOps
-		m.flows = msg.flows
-		m.profiles = msg.profiles
-		m.engines = msg.engines
-		m.err = nil
-		m = m.clampSelection()
-		if m.detailOpen {
-			m = m.refreshDetailRecord()
-			m = m.clampDetailScroll()
-		}
-		return m, nil
-	case tea.KeyMsg:
-		if m.tooSmall() {
-			switch msg.String() {
-			case "q", "ctrl+c", "f10":
-				return m, tea.Quit
-			default:
-				return m, nil
-			}
-		}
-		if m.filtering {
-			if msg.Type == tea.KeyCtrlC {
-				return m, tea.Quit
-			}
-			return m.handleFilterKey(msg)
-		}
-		if m.help {
-			switch msg.String() {
-			case "esc":
-				m.help = false
-				return m, nil
-			case "enter", "f8":
-				return m, nil
-			}
-		}
-		if m.detailOpen {
-			return m.handleDetailKey(msg)
-		}
-		switch msg.String() {
-		case "q", "ctrl+c", "f10":
-			return m, tea.Quit
-		case "?", "f1":
-			m.help = !m.help
-		case "esc":
-			m.help = false
-		case "c":
-			if m.filter != "" {
-				m.filter = ""
-				m.selected = 0
-				m.selectedKey = ""
-				return m, m.loadCmd()
-			}
-		case "1":
-			return m.switchView(ViewOverview)
-		case "2":
-			return m.switchView(ViewInference)
-		case "3":
-			return m.switchView(ViewRequests)
-		case "4":
-			return m.switchView(ViewTraffic)
-		case "5":
-			return m.switchView(ViewCapture)
-		case "tab", "f2":
-			return m.switchView(nextView(m.view))
-		case "shift+tab":
-			return m.switchView(prevView(m.view))
-		case "up", "k":
-			if m.selected > 0 {
-				m.selected--
-			}
-			m = m.syncSelectionKey()
-		case "down", "j":
-			if m.selected+1 < m.itemCount() {
-				m.selected++
-			}
-			m = m.syncSelectionKey()
-		case "pgup":
-			m.selected -= 10
-			if m.selected < 0 {
-				m.selected = 0
-			}
-			m = m.syncSelectionKey()
-		case "pgdown":
-			m.selected += 10
-			if max := m.itemCount() - 1; m.selected > max {
-				m.selected = max
-			}
-			if m.selected < 0 {
-				m.selected = 0
-			}
-			m = m.syncSelectionKey()
-		case "enter", "f8":
-			if m.view == ViewRequests {
-				if m.itemCount() > 0 {
-					return m.openDetail(), nil
-				}
-			} else if m.view == ViewTraffic && (m.showDetail || m.itemCount() > 0) {
-				m.showDetail = !m.showDetail
-			}
-		case "/", "f4":
-			m.filtering = true
-			m.filterInput = m.filter
-		case "w", "f6":
-			m.window = nextWindow(m.window)
-			m.selected = 0
-			m.selectedKey = ""
-			m.now = m.currentNow()
-			m = m.clampSelection()
-			return m, m.loadCmd()
-		case "s", "f3":
-			if m.view == ViewInference {
-				m.sortField = (m.sortField + 1) % len(sortFields)
-				m.selected = 0
-				m.selectedKey = ""
-			}
-		case "p", "f7":
-			m.paused = !m.paused
-			if m.paused {
-				return m, nil
-			}
-			m.now = m.currentNow()
-			return m, tea.Batch(m.loadCmd(), tickCmd())
-		case "r", "f5":
-			m.now = m.currentNow()
-			return m, m.loadCmd()
-		}
-	}
-	return m, nil
-}
-
-func (m Model) handleFilterKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	switch msg.Type {
-	case tea.KeyEnter:
-		m.filter = m.filterInput
-		m.filtering = false
-		m.selected = 0
-		m.selectedKey = ""
-		return m, m.loadCmd()
-	case tea.KeyEsc:
-		m.filterInput = m.filter
-		m.filtering = false
-		return m, nil
-	case tea.KeyBackspace:
-		runes := []rune(m.filterInput)
-		if len(runes) > 0 {
-			m.filterInput = string(runes[:len(runes)-1])
-		}
-	case tea.KeyRunes:
-		m.filterInput += string(msg.Runes)
-	case tea.KeySpace:
-		m.filterInput += " "
-	}
-	return m, nil
+	return ""
 }

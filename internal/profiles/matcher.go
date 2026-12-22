@@ -3,6 +3,7 @@ package profiles
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -285,6 +286,22 @@ type Executable struct {
 	Profile string
 	Path    string
 	Open    string
+}
+
+// Installed tells whether one of the profile's programs can be found. A
+// profile without programs, only a cgroup, counts as installed.
+func (m *Matcher) Installed(profile string) bool {
+	if m == nil {
+		return false
+	}
+	for _, rule := range m.rules {
+		if rule.name == profile {
+			return len(rule.profile.Executables) == 0 || slices.ContainsFunc(rule.profile.Executables, func(pattern string) bool {
+				return len(resolveExecutableCandidates(pattern, m.lookPath)) > 0
+			})
+		}
+	}
+	return false
 }
 
 // Executables lists the installed and the running programs of all enabled

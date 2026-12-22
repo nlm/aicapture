@@ -62,10 +62,15 @@ func sse(at time.Time, data string) httpstream.Event {
 	return e
 }
 
+// handleAll leaves out the update at the first token, see live_test.go.
 func handleAll(x *Extractor, evs ...httpstream.Event) []Record {
 	var out []Record
 	for _, ev := range evs {
-		out = append(out, x.Handle(ev)...)
+		for _, r := range x.Handle(ev) {
+			if r.Finished || r.FirstTokenAt.IsZero() {
+				out = append(out, r)
+			}
+		}
 	}
 	return out
 }

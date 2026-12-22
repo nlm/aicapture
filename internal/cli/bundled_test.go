@@ -4,11 +4,9 @@ import (
 	"errors"
 	"strings"
 	"testing"
-	"time"
 
 	"aicapture/internal/bundledtls"
 	"aicapture/internal/config"
-	"aicapture/internal/live"
 	"aicapture/internal/profiles"
 )
 
@@ -53,18 +51,6 @@ func TestDoctorTellsHowEachAgentIsRead(t *testing.T) {
 		name := strings.TrimPrefix(r.Name, "coverage:")
 		if !strings.HasPrefix(r.Detail, want[name]) || r.Required || r.OK == (name == "odd") {
 			t.Errorf("%+v, want %q", r, want[name])
-		}
-	}
-}
-
-func TestProfileStatusFollowsBundledProbe(t *testing.T) {
-	ops := []live.OpEvent{
-		{Time: time.Unix(1, 0), Probe: "bundled:claude", Code: "probe_started"},
-		{Time: time.Unix(1, 0), Probe: "bundled:codex", Code: "probe_skipped", Message: "traffic only"},
-	}
-	for name, want := range map[string]string{"claude": "running", "codex": "down", "gemini": "configured"} {
-		if got, _ := profileProbeState(name, config.Profile{}, ops); got != want {
-			t.Errorf("%s = %s, want %s", name, got, want)
 		}
 	}
 }

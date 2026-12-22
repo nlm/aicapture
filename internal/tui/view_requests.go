@@ -1,329 +1,230 @@
 package tui
 
 import (
+	"cmp"
 	"fmt"
+	"math"
+	"slices"
 	"strconv"
 	"strings"
-	"time"
-
-	"github.com/charmbracelet/lipgloss"
 
 	"aicapture/internal/metrics"
 )
 
-const requestColumnCount = 9
+var requestColumns = []column{
+	{title: "Time", width: 9, sort: "time"},
+	{title: "Agent", width: 9, sort: "agent"},
+	{title: "Model", width: 17, min: 12, sort: "model"},
+	{title: "Status", width: 16, min: 15, sort: "status"},
+	{title: "Waiting, then generating", short: "Duration", width: 28, min: 12, drop: 6, sort: "total"},
+	{title: "TTFT", width: 7, right: true, drop: 1, sort: "ttft"},
+	{title: "Total", width: 7, right: true, sort: "total"},
+	{title: "Tok/s", width: 6, right: true, drop: 3, sort: "speed"},
+	{title: "Input (cached)", width: 15, right: true, drop: 5, sort: "input"},
+	{title: "Out", width: 6, right: true, drop: 2, sort: "output"},
+}
 
-// requestMillis formats a millisecond duration using the shared duration
-// formatter, guarding nil, non-finite, negative, and overflowing values.
-func requestMillis(p *float64) string {
-	if p == nil {
-		return "-"
+var statusNames = map[int]string{
+	400: "bad request", 401: "unauthorized", 403: "forbidden", 404: "not found", 408: "timeout", 413: "too large", 422: "rejected",
+	429: "rate limit", 500: "server error", 502: "bad gateway", 503: "unavailable", 504: "timeout", 529: "overloaded",
+}
+
+func statusText(r metrics.Record) line {
+	switch {
+	case !r.Finished && !r.FirstTokenAt.IsZero():
+		return in(inkBlue, "streaming")
+	case !r.Finished:
+		return txt("waiting")
+	case incomplete(r):
+		return in(inkOrange, "incomplete")
+	case r.Status >= 400:
+		return in(inkRed, strings.TrimSpace(strconv.Itoa(r.Status)+" "+statusNames[r.Status]))
+	case r.Error == "incomplete":
+		return in(inkRed, "cut off")
+	case r.Error != "":
+		return in(inkRed, r.Error)
+	case r.Status == 0:
+		return dim("done")
 	}
-	return overviewMillis(*p)
+	return dim(strconv.Itoa(r.Status))
 }
 
-func requestCount(p *int64) string {
-	if p == nil || *p < 0 {
-		return "-"
+func (m Model) listedRequests() []metrics.Record {
+	if !m.errorsOnly {
+		return slices.Clone(m.view.requests)
 	}
-	return formatCount(*p)
-}
-
-func requestChunks(p *int) string {
-	if p == nil || *p < 0 {
-		return "-"
+	var out []metrics.Record
+	for _, r := range m.view.requests {
+		if failed(r) {
+			out = append(out, r)
+		}
 	}
-	return strconv.Itoa(*p)
+	return out
 }
 
-func requestOrDash(s string) string {
-	if s == "" {
-		return "-"
+// phases splits a request's duration. Without a first token it is all waiting.
+func (m Model) phases(r metrics.Record) (waiting, generating float64) {
+	total := totalMS(r, m.now)
+	first := value(r.TTFTMS)
+	switch {
+	case math.IsNaN(total) && math.IsNaN(first):
+		return 0, 0
+	case math.IsNaN(total):
+		return first, max(0, value(r.GenerationMS))
+	case math.IsNaN(first):
+		return total, 0
 	}
-	return s
+	first = min(first, total)
+	return first, total - first
 }
 
-func requestSanitize(s string) string {
-	return sanitizeMetadata(s)
+func (m Model) durationBar(r metrics.Record, longest float64, width int) line {
+	waiting, generating := m.phases(r)
+	if math.IsNaN(generating) {
+		generating = 0
+	}
+	if waiting+generating <= 0 || longest <= 0 {
+		return nil
+	}
+	cells := func(ms float64) int {
+		if ms <= 0 {
+			return 0
+		}
+		return max(1, int(math.Round(ms/longest*float64(width))))
+	}
+	c := inkBlue
+	if incomplete(r) {
+		c = inkOrange
+	}
+	w, g := cells(waiting), cells(generating)
+	if w+g > width {
+		g = max(0, width-w)
+	}
+	return line{{text: strings.Repeat("─", min(w, width)), ink: inkWait}, {text: strings.Repeat("━", g), ink: c, bold: true}}
 }
 
-func requestHasError(r metrics.Record) bool {
-	return r.Error != "" || r.Status >= 400
-}
-
-func requestStatus(r metrics.Record) string {
+func (m Model) requestRow(r metrics.Record, longest float64, barWidth int) []line {
+	ms := totalMS(r, m.now)
+	total := known(!math.IsNaN(ms), formatTotal(ms))
 	if !r.Finished {
-		return "pending"
+		total = dim(total.plain())
 	}
-	if r.Status != 0 {
-		return strconv.Itoa(r.Status)
+	var u usage
+	u.add(r)
+	input := u.input()
+	if u.anyIn {
+		input = txt(formatTokens(u.in) + u.cachedShare(" (", ")"))
 	}
-	return "-"
+	return []line{
+		txt(formatClock(r.StartedAt)), txt(r.Agent), txt(cmp.Or(r.Model, none)), statusText(r), m.durationBar(r, longest, barWidth),
+		seconds(value(r.TTFTMS)), total, speed(value(r.OutputTPS)), input, u.output(),
+	}
 }
 
-func requestTokensCell(r metrics.Record) string {
-	if r.InputTokens == nil && r.OutputTokens == nil && r.OutputTokensEstimated == nil {
-		return "-"
-	}
-	in := requestCount(r.InputTokens)
-	out := "-"
-	estimated := false
-	if r.OutputTokens != nil {
-		out = requestCount(r.OutputTokens)
-	} else if r.OutputTokensEstimated != nil {
-		out = requestCount(r.OutputTokensEstimated)
-		estimated = true
-	}
-	cell := in + "/" + out
-	if estimated {
-		cell += "~"
-	}
-	return cell
-}
-
-func requestTime(t time.Time) string {
-	if t.IsZero() {
-		return "-"
-	}
-	return t.Local().Format("15:04:05")
-}
-
-// requestColumnWidths allocates fixed cell widths for the request table so
-// that the full row (including the two-column selection prefix) fits within
-// the terminal width. Wide terminals give spare width to the agent and
-// provider/model columns; narrow terminals shrink cells down to a compact floor.
-func requestColumnWidths(width int) [requestColumnCount]int {
-	if width <= 0 {
-		width = 120
-	}
-	const prefix, separators = 2, requestColumnCount - 1
-	usable := width - prefix - separators
-	if usable < requestColumnCount {
-		usable = requestColumnCount
-	}
-	mins := [requestColumnCount]int{5, 3, 4, 1, 4, 4, 4, 4, 1}
-	const fixedTotal = 8 + 1 + 7 + 8 + 8 + 10 + 3
-	var widths [requestColumnCount]int
-	if usable >= fixedTotal+8 {
-		names := usable - fixedTotal
-		agent := names / 3
-		if agent < 4 {
-			agent = 4
-		}
-		if agent > 16 {
-			agent = 16
-		}
-		provider := names - agent
-		if provider < 4 {
-			provider = 4
-			agent = names - provider
-			if agent < 1 {
-				agent = 1
-			}
-		}
-		widths = [requestColumnCount]int{8, agent, provider, 1, 7, 8, 8, 10, 3}
-	} else {
-		widths = [requestColumnCount]int{8, 16, 30, 1, 7, 8, 8, 10, 3}
-	}
-	sum := 0
-	for _, w := range widths {
-		sum += w
-	}
-	for sum > usable {
-		idx := -1
-		for i := range widths {
-			if widths[i] <= mins[i] {
+func (m Model) drawRequests(f *frame) (scroll int, note line) {
+	c := m.cursors[screenRequests]
+	by := cmp.Or(m.sorts[screenRequests].by, "time")
+	if m.roomy() {
+		var running, finished, failures, partial int
+		for _, r := range m.view.requests {
+			switch {
+			case !r.Finished:
+				running++
 				continue
+			case failed(r):
+				failures++
+			case incomplete(r):
+				partial++
 			}
-			if idx == -1 || widths[i] > widths[idx] {
-				idx = i
+			finished++
+		}
+		how := map[bool]string{false: "newest first", true: "oldest first"}[m.sorts[screenRequests].reverse]
+		if by != "time" {
+			title := by
+			for _, c := range requestColumns {
+				if c.sort == by { // the last one, as the bar shows the total too
+					title = c.title
+				}
 			}
+			how = "by " + title
 		}
-		if idx == -1 {
-			break
+		parts := []line{txt(fmt.Sprintf("%s finished, %s", formatNumber(int64(finished)), how))}
+		if running > 0 {
+			parts = append(parts, in(inkBlue, fmt.Sprintf("%d live", running)))
 		}
-		widths[idx]--
-		sum--
-	}
-	return widths
-}
-
-func truncateRequestCell(s string, width int) string {
-	if width <= 0 {
-		return ""
-	}
-	s = requestSanitize(s)
-	if lipgloss.Width(s) <= width {
-		return s
-	}
-	if width == 1 {
-		for _, r := range s {
-			return string(r)
+		if failures > 0 {
+			parts = append(parts, in(inkRed, count(failures, "error")))
 		}
-		return ""
-	}
-	runes := []rune(s)
-	for len(runes) > 0 && lipgloss.Width(string(runes))+1 > width {
-		runes = runes[:len(runes)-1]
-	}
-	return string(runes) + "…"
-}
-
-func padRequestCell(s string, width int) string {
-	s = truncateRequestCell(s, width)
-	if w := lipgloss.Width(s); w < width {
-		return s + strings.Repeat(" ", width-w)
-	}
-	return s
-}
-
-func joinRequestCells(cells []string, widths [requestColumnCount]int) string {
-	var b strings.Builder
-	for i, c := range cells {
-		if i > 0 {
-			b.WriteByte(' ')
+		if partial > 0 {
+			parts = append(parts, in(inkOrange, fmt.Sprintf("%d incomplete", partial)))
 		}
-		if i < len(widths) {
-			b.WriteString(padRequestCell(c, widths[i]))
-		} else {
-			b.WriteString(c)
+		if m.errorsOnly {
+			parts = append(parts, in(inkOrange, "showing errors only"))
+		}
+		f.sides(join(parts...), m.filterText())
+		f.blank(1)
+	}
+	missing := m.unlisted()
+	height := f.left()
+	if missing != "" {
+		height = max(3, height-2)
+	}
+	// The bars are drawn to the scale of what is visible.
+	visible, widths := layout(requestColumns, f.width)
+	barWidth := 0
+	if at := slices.Index(visible, 4); at >= 0 {
+		barWidth = widths[at] - 2
+	}
+	from := window(len(m.requests), height-1, c.scroll, c.index)
+	longest := 0.0
+	for _, r := range m.requests[from:min(len(m.requests), from+height-1)] {
+		waiting, generating := m.phases(r)
+		if sum := waiting + generating; sum > longest {
+			longest = sum
 		}
 	}
-	return strings.TrimRight(b.String(), " ")
-}
-
-func requestRowCells(r metrics.Record) []string {
-	stream := "-"
-	if r.Stream {
-		stream = "S"
+	t := table{cols: requestColumns, selected: c.index, scroll: c.scroll, sorted: by, onSort: onSort, onClick: onRow, rows: make([][]line, len(m.requests))}
+	for i := from; i < min(len(m.requests), from+height-1); i++ {
+		t.rows[i] = m.requestRow(m.requests[i], longest, barWidth)
 	}
-	errMark := "-"
-	if requestHasError(r) {
-		errMark = "!"
-	} else if r.CaptureError != "" {
-		errMark = "?"
-	}
-	return []string{
-		requestTime(r.StartedAt),
-		requestOrDash(r.Agent),
-		requestOrDash(r.Provider) + "/" + requestOrDash(r.Model),
-		stream,
-		requestStatus(r),
-		requestMillis(r.TTFTMS),
-		requestMillis(r.TotalMS),
-		requestTokensCell(r),
-		errMark,
-	}
-}
-
-func requestDetailView(r metrics.Record) string {
-	stream := "nonstream"
-	if r.Stream {
-		stream = "stream"
-	}
-	field := func(s string) string {
-		return requestOrDash(sanitizeMetadata(s))
-	}
-	pidComm := fmt.Sprintf("%d/%s", r.PID, field(r.PName))
-	var b strings.Builder
-	b.WriteString(fmt.Sprintf("agent=%s pid/comm=%s host=%s endpoint=%s provider/model=%s stream=%s status=%s\n",
-		field(r.Agent), pidComm, field(r.Host), field(r.Endpoint),
-		field(r.Provider)+"/"+field(r.Model), stream, requestStatus(r)))
-	b.WriteString(fmt.Sprintf("method=%s protocol=%s reasoning=%v stop_reason=%s\n",
-		field(r.Method), field(r.Protocol), r.HasReasoning, field(r.StopReason)))
-	b.WriteString(fmt.Sprintf("exchange=%s connection=%s stream_id=%s\n",
-		field(r.ExchangeID), field(r.ConnectionID), field(r.StreamID)))
-	b.WriteString(fmt.Sprintf("waterfall headers=%s ttft=%s generation=%s total=%s\n",
-		requestMillis(r.HeadersMS), requestMillis(r.TTFTMS),
-		requestMillis(r.GenerationMS), requestMillis(r.TotalMS)))
-	b.WriteString(fmt.Sprintf("gaps p50=%s p95=%s max=%s chunks=%s output_tps=%s\n",
-		requestMillis(r.GapP50MS), requestMillis(r.GapP95MS), requestMillis(r.GapMaxMS),
-		requestChunks(r.Chunks), requestRate(r.OutputTPS)))
-	b.WriteString(fmt.Sprintf("bytes request=%s response=%s\n",
-		formatBytes(r.RequestBytes), formatBytes(r.ResponseBytes)))
-	b.WriteString(fmt.Sprintf("started=%s request_sent=%s response_headers=%s first_token=%s last_token=%s end=%s\n",
-		requestDetailTimestamp(r.StartedAt), requestDetailTimestamp(r.RequestSentAt),
-		requestDetailTimestamp(r.ResponseHeadersAt), requestDetailTimestamp(r.FirstTokenAt),
-		requestDetailTimestamp(r.LastTokenAt), requestDetailTimestamp(r.EndAt)))
-	inTok := requestCount(r.InputTokens)
-	if r.OutputTokensEstimated != nil {
-		est := requestCount(r.OutputTokensEstimated)
-		if r.OutputTokens != nil {
-			b.WriteString(fmt.Sprintf("tokens in=%s out=%s estimated=%s\n", inTok, requestCount(r.OutputTokens), est))
-		} else {
-			b.WriteString(fmt.Sprintf("tokens in=%s out=%s (estimated)\n", inTok, est))
+	from, to := t.draw(f, height)
+	if len(m.requests) == 0 {
+		switch {
+		case m.errorsOnly:
+			f.add(dim("no errors"))
+		case m.filter != "":
+			f.add(dim("no request matches this filter; c clears it"))
+		default:
+			f.add(dim("no requests seen in the last " + formatWindow(m.window)))
 		}
 	} else {
-		b.WriteString(fmt.Sprintf("tokens in=%s out=%s\n", inTok, requestCount(r.OutputTokens)))
+		note = dim(fmt.Sprintf("%d-%d of %s", from+1, to, formatNumber(int64(len(m.requests)))))
 	}
-	if r.CacheReadTokens != nil || r.CacheWriteTokens != nil {
-		b.WriteString(fmt.Sprintf("cached input cache_read=%s cache_write=%s\n", requestCount(r.CacheReadTokens), requestCount(r.CacheWriteTokens)))
+	if missing != "" {
+		f.blank(1)
+		f.add(in(inkOrange, missing))
 	}
-	if !r.Finished {
-		b.WriteString("pending: request in flight\n")
-	}
-	if r.Error != "" {
-		b.WriteString("error: " + sanitizeMetadata(r.Error) + "\n")
-	} else if r.Status >= 400 {
-		b.WriteString(fmt.Sprintf("error: status %d\n", r.Status))
-	}
-	if r.CaptureError != "" {
-		b.WriteString("capture: " + sanitizeMetadata(r.CaptureError) + "\n")
-	}
-	return b.String()
+	return from, note
 }
 
-func requestRate(p *float64) string {
-	if p == nil {
-		return "-"
+// unlisted names the agents whose requests can't be shown.
+func (m Model) unlisted() string {
+	so := ", so aicapture sees connections but not requests."
+	if !m.wide() {
+		so = "."
 	}
-	return formatRate(*p)
-}
-
-// viewRequests renders the live request feed: newest-first rows with fixed
-// column widths, selection, filtering, and compact shared formatting.
-func (m Model) viewRequests() string {
-	reqs := m.visibleRequests()
-	var b strings.Builder
-	b.WriteString(headerStyle.Render("Requests") + "\n")
-	if len(reqs) == 0 {
-		b.WriteString(dimStyle.Render("no requests in window") + "\n")
-		return b.String()
-	}
-	if m.selected < 0 || m.selected >= len(reqs) {
-		m.selected = 0
-	}
-	budget := m.contentHeight()
-	fixed := 2 // title + column header
-	avail := budget - fixed
-	if avail < 1 {
-		avail = 1
-	}
-	start, end := m.visibleRangeFor(len(reqs), avail)
-	rangeLine := start > 0 || end < len(reqs)
-	if rangeLine && avail > 1 {
-		start, end = m.visibleRangeFor(len(reqs), avail-1)
-	}
-	if rangeLine {
-		b.WriteString(dimStyle.Render(fmt.Sprintf("rows %d-%d of %d", start+1, end, len(reqs))) + "\n")
-	}
-	widths := requestColumnWidths(m.width)
-	header := []string{"Time", "Agent", "Provider/Model", "S", "Status", "TTFT", "Total", "Tokens", "Err"}
-	b.WriteString("  " + headerStyle.Render(joinRequestCells(header, widths)) + "\n")
-	for i := start; i < end; i++ {
-		r := reqs[i]
-		line := joinRequestCells(requestRowCells(r), widths)
-		if i == m.selected {
-			line = selectedStyle.Render("> ") + line
-		} else {
-			line = "  " + line
+	var names []string
+	for _, a := range m.view.agents {
+		if a.trafficOnly() && len(a.requests) == 0 {
+			names = append(names, a.name)
 		}
-		if requestHasError(r) {
-			line = failedStyle.Render(line)
-		} else if isSlow(r) {
-			line = slowStyle.Render(line)
-		}
-		b.WriteString(line + "\n")
 	}
-	return b.String()
+	slices.Sort(names)
+	switch len(names) {
+	case 0:
+		return ""
+	case 1:
+		return names[0] + " isn't listed: its traffic can't be decoded" + so
+	}
+	return strings.Join(names, ", ") + " aren't listed: their traffic can't be decoded" + so
 }

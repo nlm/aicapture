@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"sync"
@@ -36,6 +37,9 @@ type attacher interface {
 type Engine struct {
 	// OnAttach, if set, is called when a program's traffic becomes readable.
 	OnAttach func(Program, []Target)
+	// Recheck, if set, makes the engine look again at the programs that it
+	// couldn't read.
+	Recheck <-chan struct{}
 
 	programs func() []Program
 	ops      func(probes.OpsEvent)
@@ -140,10 +144,16 @@ func identify(path string) (fileID, error) {
 
 // watch keeps the probes in line with the programs that exist.
 func (e *Engine) watch(ctx context.Context, att attacher) {
-	attached := map[fileID]func(){}
-	defer func() {
-		for _, detach := range attached {
+	attached := map[fileID]func(){} // nil if it can't be read
+	drop := func(id fileID) {
+		if detach := attached[id]; detach != nil {
 			detach()
+		}
+		delete(attached, id)
+	}
+	defer func() {
+		for id := range attached {
+			drop(id)
 		}
 	}()
 	ticker := time.NewTicker(scanInterval)
@@ -164,43 +174,43 @@ func (e *Engine) watch(ctx context.Context, att attacher) {
 				return
 			}
 		}
-		for id, detach := range attached {
+		for id := range attached {
 			if !present[id] {
-				detach()
-				delete(attached, id)
+				drop(id)
 			}
 		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		case <-e.Recheck:
+			maps.DeleteFunc(attached, func(_ fileID, detach func()) bool { return detach == nil })
 		}
 	}
 }
 
 // add works on an open file, so that it probes the same file that it looked
-// at. If that changes meanwhile, its new id gets it another try.
+// at. It returns nil if there is nothing to detach. If that changes meanwhile, its new id gets it another try.
 func (e *Engine) add(att attacher, p Program, id fileID) (detach func()) {
-	nothing := func() {}
 	f, err := os.OpenFile(p.Open, os.O_RDONLY|syscall.O_NONBLOCK, 0) // never wait, should it be a pipe by now
 	if err != nil {
-		return nothing
+		return nil
 	}
 	defer f.Close()
 	path := fmt.Sprintf("/proc/self/fd/%d", f.Fd())
 	targets, err := e.locate(path)
 	if now, statErr := identify(path); statErr != nil || now != id {
-		return nothing
+		return nil
 	}
 	if errors.Is(err, ErrNoLibrary) {
-		return nothing // other probes may be able to read it
+		return nil // other probes may be able to read it
 	}
 	if err == nil {
 		detach, err = att.attach(path, targets)
 	}
 	e.report(p, err)
 	if err != nil {
-		return nothing
+		return nil
 	}
 	if e.OnAttach != nil {
 		e.OnAttach(p, targets)

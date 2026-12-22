@@ -20,9 +20,9 @@ func runSSE(t *testing.T, opt Options, path, req string, data ...string) Record 
 	recs := handleAll(x, reqHeaders(at(0), "POST", path, "api.example.com"), reqBody(at(0), req), reqBodyComplete(at(0)),
 		respHeaders(at(50), 200, "text/event-stream"))
 	for i, d := range data {
-		recs = append(recs, x.Handle(sse(at(100*(i+1)), d))...)
+		recs = append(recs, handleAll(x, sse(at(100*(i+1)), d))...)
 	}
-	recs = append(recs, x.Handle(respBodyComplete(at(100*(len(data)+1))))...)
+	recs = append(recs, handleAll(x, respBodyComplete(at(100*(len(data)+1))))...)
 	if len(recs) != 2 || !recs[1].Finished {
 		t.Fatalf("want a pending and a finished record, got %+v", recs)
 	}

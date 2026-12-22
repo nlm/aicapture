@@ -15,9 +15,10 @@ import (
 	"sync"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 
 	"aicapture/internal/config"
+	"aicapture/internal/eventsink"
 	"aicapture/internal/flowspy"
 	"aicapture/internal/live"
 	"aicapture/internal/profiles"
@@ -291,12 +292,24 @@ func runTUICmd(args []string, stdout, stderr io.Writer) int {
 	since := parsed.since
 	liveStore := live.New(live.Options{MaxAge: 24 * time.Hour})
 	status := newStatusState(liveStore)
+	coverage := newCoverageTracker(set, func(eventsink.Event) {}) // for display only
+	coverageOf := coverage.of
+	if mode == tuiModeTraffic {
+		coverageOf = func(string) agentCoverage {
+			return agentCoverage{state: live.TrafficOnly, how: connectionsOnly, why: "traffic mode"}
+		}
+	}
+	onOps := func(ev live.OpEvent) {
+		liveStore.AddOp(ev)
+		coverage.op(ev)
+	}
+	recheck := make(chan struct{}, 1)
 	flowEnabled := mode != tuiModeInference
 	captureEnabled := mode != tuiModeTraffic
 
 	var collector *flowspy.Collector
 	if flowEnabled {
-		collector = newTrafficCollector(set, matcher, tuiTrafficSink{store: liveStore}, func(ev live.OpEvent) { liveStore.AddOp(ev) }, io.Discard)
+		collector = newTrafficCollector(set, matcher, flowTee{tuiTrafficSink{store: liveStore}, coverage}, onOps, io.Discard)
 	} else {
 		status.SetFlow("disabled", "disabled by mode")
 	}
@@ -307,19 +320,21 @@ func runTUICmd(args []string, stdout, stderr io.Writer) int {
 
 	hooks := captureHooks{
 		OnUpdate: liveStore.Save,
-		OnOps:    func(ev live.OpEvent) { liveStore.AddOp(ev) },
+		OnOps:    onOps,
+		Recheck:  recheck,
 		OnStatus: status.SetProbes,
 		OnInference: func(pid int64, remote netip.AddrPort, agent string) {
 			if collector != nil {
 				collector.MarkInference(pid, remote, agent)
 			}
+			coverage.inference(agent)
 		},
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	publishProfiles := func() {
-		liveStore.SetProfileStatuses(profileStatusesWithOps(set, matcher, liveStore.LatestProbeOps()))
+		liveStore.SetProfileStatuses(profileStatuses(set, matcher, coverageOf))
 	}
 	publishProfiles()
 	wg.Add(1)
@@ -373,8 +388,14 @@ func runTUICmd(args []string, stdout, stderr io.Writer) int {
 		cancel()
 		wg.Wait()
 	}()
-	model := tui.NewModel(tui.NewLiveSource(liveStore), tuiModelOptions(cfg, since, mode))
-	if _, err := tea.NewProgram(model, tea.WithAltScreen()).Run(); err != nil {
+	opts := tuiModelOptions(cfg, since, mode)
+	opts.Recheck = func() {
+		select {
+		case recheck <- struct{}{}:
+		default: // already asked for
+		}
+	}
+	if _, err := tea.NewProgram(tui.NewModel(liveStore, opts)).Run(); err != nil {
 		fmt.Fprintf(stderr, "aicapture tui: %v\n", err)
 		return 1
 	}

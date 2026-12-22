@@ -53,6 +53,7 @@ type captureHooks struct {
 	OnOps       func(live.OpEvent)
 	OnInference func(pid int64, remote netip.AddrPort, agent string)
 	OnStatus    func([]probes.Status)
+	Recheck     <-chan struct{} // look again at programs that can't be read
 }
 
 type langfuseSink struct {
@@ -464,7 +465,7 @@ func runCapture(ctx context.Context, cfg config.Config, set *profiles.Set, match
 	})
 	var runner SupervisorRunner = sup
 	if cfg.Probes.Bundled {
-		runner = withBundledTLS(ctx, sup, cfg, matcher, emitOps)
+		runner = withBundledTLS(ctx, sup, cfg, matcher, emitOps, hooks.Recheck)
 	}
 	return runCaptureLoop(ctx, cfg, set, matcher, runner, sink, hooks, stderr)
 }
@@ -562,6 +563,14 @@ func runCaptureLoop(ctx context.Context, cfg config.Config, set *profiles.Set, m
 	heartbeatTicker := time.NewTicker(10 * time.Second)
 	defer heartbeatTicker.Stop()
 
+	statusSource, ok := sup.(interface{ Statuses() []probes.Status })
+	var statusTick <-chan time.Time
+	if ok && hooks.OnStatus != nil {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		statusTick = ticker.C
+	}
+
 	drainAndClose := func() {
 		for {
 			select {
@@ -596,11 +605,8 @@ func runCaptureLoop(ctx context.Context, cfg config.Config, set *profiles.Set, m
 			p.FlushOps(now)
 		case now := <-heartbeatTicker.C:
 			emitOps(live.OpEvent{Time: now, Level: "info", Probe: "watch", Code: "heartbeat"})
-			if hooks.OnStatus != nil {
-				if statusSource, ok := sup.(interface{ Statuses() []probes.Status }); ok {
-					hooks.OnStatus(statusSource.Statuses())
-				}
-			}
+		case <-statusTick:
+			hooks.OnStatus(statusSource.Statuses())
 		}
 	}
 }

@@ -59,6 +59,64 @@ type Flow struct {
 	ChildProcess string
 	// Destination is what kind of service the host is.
 	Destination string
+	// Activity says when the bytes were transferred, oldest first. The store
+	// fills it in.
+	Activity []Transfer
+}
+
+// Transfer is what a connection transferred in the time from At until the
+// next one.
+type Transfer struct {
+	At      time.Time
+	Out, In int64
+}
+
+// activitySteps are how exactly times are kept, depending on their age.
+var activitySteps = []struct{ upTo, step time.Duration }{
+	{2 * time.Minute, 5 * time.Second},
+	{65 * time.Minute, 30 * time.Second},
+	{1<<63 - 1, 15 * time.Minute},
+}
+
+func activityStep(age time.Duration) time.Duration {
+	for _, s := range activitySteps {
+		if age <= s.upTo {
+			return s.step
+		}
+	}
+	return 0
+}
+
+// addActivity adds what is new in f to the history of old.
+func addActivity(old, f Flow) []Transfer {
+	history := old.Activity
+	d := Transfer{At: f.LastSeen, Out: max(0, f.BytesOut-old.BytesOut), In: max(0, f.BytesIn-old.BytesIn)}
+	if d.Out == 0 && d.In == 0 {
+		return history
+	}
+	if n := len(history); n > 0 {
+		last := &history[n-1]
+		if d.At.Before(last.At.Add(activitySteps[0].step)) {
+			last.Out += d.Out
+			last.In += d.In
+			return history
+		}
+	}
+	history = append(history, d)
+	if len(history)%32 != 0 {
+		return history
+	}
+	kept := history[:1]
+	for _, t := range history[1:] {
+		last := &kept[len(kept)-1]
+		if t.At.Sub(last.At) < activityStep(d.At.Sub(last.At)) {
+			last.Out += t.Out
+			last.In += t.In
+			continue
+		}
+		kept = append(kept, t)
+	}
+	return kept
 }
 
 type ProfileStatus struct {
@@ -67,9 +125,17 @@ type ProfileStatus struct {
 	Executables []string
 	GoTLS       []string
 	MatchedPIDs []int
-	ProbeState  string
-	LastError   string
+	Installed   bool
+	// Coverage is Decoded, TrafficOnly, or empty if that isn't known yet.
+	Coverage string
+	How      string // what reads the agent's traffic
+	Why      string // the reason for the coverage
 }
+
+const (
+	Decoded     = "decoded"
+	TrafficOnly = "traffic_only"
+)
 
 type EngineStatus struct {
 	Name   string
@@ -89,24 +155,6 @@ type Query struct {
 	Classification string
 	Limit          int
 	OnlyFinished   bool
-}
-
-type AggregateRow struct {
-	Agent        string
-	Provider     string
-	Model        string
-	Stream       bool
-	Count        int64
-	Errors       int64
-	TTFTP50      *float64
-	TTFTP95      *float64
-	TotalP50     *float64
-	TotalP95     *float64
-	TPSP50       *float64
-	GapP50       *float64
-	GapP95       *float64
-	InputTokens  int64
-	OutputTokens int64
 }
 
 type Options struct {
@@ -225,6 +273,7 @@ func (s *Store) UpsertFlow(f Flow) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	f.DNSNames = append([]string(nil), f.DNSNames...)
+	f.Activity = addActivity(s.flows[f.FlowID], f)
 	s.flows[f.FlowID] = f
 	s.pruneFlowsLocked(s.now())
 }

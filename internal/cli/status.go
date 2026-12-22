@@ -2,12 +2,10 @@ package cli
 
 import (
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
-	"time"
 
-	"aicapture/internal/bundledtls"
 	"aicapture/internal/config"
 	"aicapture/internal/live"
 	"aicapture/internal/probes"
@@ -46,82 +44,32 @@ func mergeFlowStatus(inference []live.EngineStatus, flow live.EngineStatus) []li
 	return out
 }
 
-// profileStatuses builds live profile statuses from the enabled profiles in
-// set, with probe state defaulting to "configured".
-func profileStatuses(set *profiles.Set, matcher *profiles.Matcher) []live.ProfileStatus {
-	return profileStatusesWithOps(set, matcher, nil)
-}
-
-// profileStatusesWithOps builds live profile statuses and derives each
-// profile's probe state and last error from the latest matching probe ops.
-func profileStatusesWithOps(set *profiles.Set, matcher *profiles.Matcher, ops []live.OpEvent) []live.ProfileStatus {
+// profileStatuses tells which agents run and what can be seen of them.
+func profileStatuses(set *profiles.Set, matcher *profiles.Matcher, coverage func(string) agentCoverage) []live.ProfileStatus {
 	if set == nil {
 		return nil
 	}
-	names := set.Names()
-	out := make([]live.ProfileStatus, 0, len(names))
-	var matchedByProfile map[string][]int
-	if matcher != nil {
-		matchedByProfile = matcher.MatchedPIDsByProfile()
-	}
-	for _, name := range names {
+	var out []live.ProfileStatus
+	matched := matcher.MatchedPIDsByProfile()
+	for _, name := range set.Names() { // sorted
 		resolved, ok := set.Get(name)
 		if !ok {
 			continue
 		}
-		prof := resolved.Profile
-		var matched []int
-		if matcher != nil {
-			matched = matchedByProfile[name]
-		}
-		state, lastErr := profileProbeState(name, prof, ops)
+		c := coverage(name)
 		out = append(out, live.ProfileStatus{
 			Name:        name,
 			Enabled:     true,
-			Executables: append([]string(nil), prof.Executables...),
-			GoTLS:       append([]string(nil), prof.GoTLS...),
-			MatchedPIDs: matched,
-			ProbeState:  state,
-			LastError:   lastErr,
+			Installed:   matcher.Installed(name),
+			Executables: slices.Clone(resolved.Profile.Executables),
+			GoTLS:       slices.Clone(resolved.Profile.GoTLS),
+			MatchedPIDs: matched[name],
+			Coverage:    c.state,
+			How:         c.how,
+			Why:         c.why,
 		})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
-}
-
-func profileProbeState(name string, prof config.Profile, ops []live.OpEvent) (string, string) {
-	state := "configured"
-	lastErr := ""
-	var latest time.Time
-	haveLatest := false
-	for _, op := range ops {
-		if op.Probe != bundledtls.StatusName(name) && !probeMatchesProfile(op.Probe, prof) {
-			continue
-		}
-		next := ""
-		switch op.Code {
-		case "probe_started":
-			next = "running"
-		case "probe_skipped", "probe_exited":
-			next = "down"
-		case "binary_changed":
-			next = "restarted"
-		default:
-			continue
-		}
-		if haveLatest && !op.Time.After(latest) {
-			continue
-		}
-		latest = op.Time
-		haveLatest = true
-		state = next
-		if op.Code == "probe_skipped" || op.Code == "probe_exited" {
-			lastErr = op.Message
-		} else {
-			lastErr = ""
-		}
-	}
-	return state, lastErr
 }
 
 func probeMatchesProfile(probe string, prof config.Profile) bool {

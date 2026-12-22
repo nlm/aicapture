@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"strings"
 	"sync"
 	"time"
 
@@ -14,6 +15,8 @@ import (
 // without a single readable request before we say that it can't be read.
 const unreadableAfter = 30 * time.Second
 
+const connectionsOnly = "connections only"
+
 // coverageTracker tells how much can be seen of each agent, and what is
 // missing.
 type coverageTracker struct {
@@ -21,11 +24,18 @@ type coverageTracker struct {
 	emit func(eventsink.Event)
 
 	mu    sync.Mutex
-	state map[string]string
+	state map[string]agentCoverage
+}
+
+// agentCoverage is what the TUI shows.
+type agentCoverage struct {
+	state string // eventsink.Decoded or eventsink.TrafficOnly
+	how   string
+	why   string // for decoded agents, where the program is
 }
 
 func newCoverageTracker(set *profiles.Set, emit func(eventsink.Event)) *coverageTracker {
-	return &coverageTracker{set: set, emit: emit, state: map[string]string{}}
+	return &coverageTracker{set: set, emit: emit, state: map[string]agentCoverage{}}
 }
 
 func (c *coverageTracker) op(ev live.OpEvent) {
@@ -44,14 +54,14 @@ func (c *coverageTracker) probe(ev live.OpEvent, coverage string) {
 	for _, name := range c.set.Names() {
 		resolved, ok := c.set.Get(name)
 		if ok && (ev.Probe == bundledtls.StatusName(name) || probeMatchesProfile(ev.Probe, resolved.Profile)) {
-			c.change(name, coverage, ev.Probe+": "+ev.Message, ev.Time)
+			c.change(name, probeCoverage(ev, coverage), ev.Probe+": "+ev.Message, ev.Time)
 		}
 	}
 }
 
 // inference notes that a request was read.
 func (c *coverageTracker) inference(agent string) {
-	c.change(agent, eventsink.Decoded, "a request was read", time.Now())
+	c.change(agent, agentCoverage{state: eventsink.Decoded, how: "eCapture, OpenSSL"}, "a request was read", time.Now())
 }
 
 func (c *coverageTracker) flow(f live.Flow) {
@@ -59,21 +69,44 @@ func (c *coverageTracker) flow(f live.Flow) {
 		return
 	}
 	c.mu.Lock()
-	known := c.state[f.Agent] != ""
+	known := c.state[f.Agent].state != ""
 	c.mu.Unlock()
 	if !known {
-		c.change(f.Agent, eventsink.TrafficOnly, "uses an inference API, but its requests can't be read", f.LastSeen)
+		why := "uses an inference API, but its requests can't be read"
+		c.change(f.Agent, agentCoverage{state: eventsink.TrafficOnly, how: connectionsOnly, why: why}, why, f.LastSeen)
 	}
 }
 
-func (c *coverageTracker) change(agent, coverage, detail string, at time.Time) {
+// probeCoverage describes what a probe can or can't do.
+func probeCoverage(ev live.OpEvent, state string) agentCoverage {
+	kind, path, _ := strings.Cut(ev.Probe, ":")
+	if state == eventsink.TrafficOnly {
+		why := ev.Message
+		if _, reason, ok := strings.Cut(why, "traffic only: "); ok {
+			why = reason
+		}
+		return agentCoverage{state: state, how: connectionsOnly, why: why}
+	}
+	if kind == bundledtls.ProbeName {
+		return agentCoverage{state: state, how: "aicapture probe", why: ev.Message}
+	}
+	return agentCoverage{state: state, how: "eCapture, Go TLS", why: path}
+}
+
+func (c *coverageTracker) of(agent string) agentCoverage {
 	c.mu.Lock()
-	same := agent == "" || c.state[agent] == coverage
+	defer c.mu.Unlock()
+	return c.state[agent]
+}
+
+func (c *coverageTracker) change(agent string, coverage agentCoverage, detail string, at time.Time) {
+	c.mu.Lock()
+	same := agent == "" || c.state[agent].state == coverage.state
 	if !same {
 		c.state[agent] = coverage
 	}
 	c.mu.Unlock()
 	if !same {
-		c.emit(eventsink.Event{Time: at, Type: eventsink.TypeCoverage, Agent: agent, Coverage: coverage, Detail: detail})
+		c.emit(eventsink.Event{Time: at, Type: eventsink.TypeCoverage, Agent: agent, Coverage: coverage.state, Detail: detail})
 	}
 }

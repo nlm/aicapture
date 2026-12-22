@@ -33,7 +33,7 @@ type bundledRunner struct {
 	failed string
 }
 
-func withBundledTLS(ctx context.Context, main statusRunner, cfg config.Config, matcher *profiles.Matcher, emitOps func(live.OpEvent)) SupervisorRunner {
+func withBundledTLS(ctx context.Context, main statusRunner, cfg config.Config, matcher *profiles.Matcher, emitOps func(live.OpEvent), recheck <-chan struct{}) SupervisorRunner {
 	programs := func() []bundledtls.Program {
 		var out []bundledtls.Program
 		for _, e := range matcher.Executables() {
@@ -44,6 +44,7 @@ func withBundledTLS(ctx context.Context, main statusRunner, cfg config.Config, m
 	engine := bundledtls.NewEngine(programs, func(ev probes.OpsEvent) {
 		emitOps(live.OpEvent{Time: ev.Time, Level: ev.Level, Probe: ev.Probe, Code: ev.Code, Message: ev.Message})
 	})
+	engine.Recheck = recheck
 	engine.OnAttach = func(p bundledtls.Program, targets []bundledtls.Target) {
 		// HTTP/2 and WebSocket connections can only be read from their start.
 		// The other libraries' agents use HTTP/1, which needs no reset.

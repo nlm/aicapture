@@ -130,6 +130,54 @@ func TestEngineFollowsInstalledPrograms(t *testing.T) {
 	})
 }
 
+func TestEngineRechecksWhatItCouldNotRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		var programs []Program
+		for _, name := range []string{"good", "bad"} {
+			path := filepath.Join(dir, name)
+			if err := os.WriteFile(path, []byte(name), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			programs = append(programs, Program{Agent: name, Path: path, Open: path})
+		}
+		var mu sync.Mutex
+		looked := map[string]int{}
+		att := &fakeAttacher{attached: map[string]int{}}
+		e := NewEngine(func() []Program { return programs }, func(probes.OpsEvent) {})
+		e.open = func() (attacher, error) { return att, nil }
+		e.locate = func(path string) ([]Target, error) {
+			b, err := os.ReadFile(path)
+			if err != nil {
+				t.Error(err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			looked[string(b)]++
+			if string(b) == "bad" && looked["bad"] == 1 {
+				return nil, errors.New("no")
+			}
+			return []Target{{Library: BoringSSL}}, nil
+		}
+		recheck := make(chan struct{})
+		e.Recheck = recheck
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error)
+		go func() { done <- e.Run(ctx, make(chan ecapture.Record)) }()
+		synctest.Wait()
+		if st := e.Statuses(); !st[0].Skipped || !st[1].Running {
+			t.Fatalf("statuses = %+v", st)
+		}
+		recheck <- struct{}{}
+		synctest.Wait()
+		if st := e.Statuses(); !st[0].Running || looked["good"] != 1 || looked["bad"] != 2 || att.total != 2 {
+			t.Fatalf("statuses = %+v, looked %v", st, looked)
+		}
+		cancel()
+		<-done
+	})
+}
+
 func TestEngineReportsThatItCannotStart(t *testing.T) {
 	e := NewEngine(func() []Program { return nil }, func(probes.OpsEvent) {})
 	want := errors.New("no privileges")

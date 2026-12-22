@@ -514,110 +514,70 @@ sudo aicapture tui --mode traffic --since 15m --config /etc/aicapture/config.tom
 sudo aicapture tui --mode inference --profile crush --since 1h
 ```
 
-`tui` is always live and in-memory. It runs the inference probes and/or the
-eBPF flow collector itself, polling every second, so launching `aicapture tui`
-alone shows live agent traffic without starting `capture`, using a sink, or
-persisting anything. `--mode all` (default) runs both engines, `--mode
-inference` runs only inference capture (traffic views show a disabled
-placeholder), and `--mode traffic` runs only the flow collector (inference
-views show a disabled placeholder). `tui` ignores config `sink` entirely,
-including invalid or legacy values; sink validation applies to `capture` and
-`doctor`, and a `langfuse` config does not make `tui --mode traffic` fail. The
-initial time window is `15m` by default; `--since` accepts a Go duration or a
-day suffix (`d`), and `w`/`F6` cycles `15m` -> `1h` -> `24h`.
+`tui` is always live and in memory. It runs the capture engines itself, so it
+needs no running `capture`, uses no sink (`sink` in the config is ignored) and
+writes nothing to disk.
 
-Flags: `--config PATH`, `--profile NAME` (repeatable or comma-separated),
-`--mode all|inference|traffic` (default `all`), `--since DURATION` (default
-`15m`), `--reset-connections`, and `--capture-payloads`.
+Flags:
 
-The TUI is a btop-inspired full-screen interface with a persistent frame:
+- `--mode all|inference|traffic`: what to capture. `all` is the default. In
+  the other modes, the screen without data says so.
+- `--since DURATION`: the time window at the start, `15m` by default. It accepts
+  Go durations and days (`2d`).
+- `--profile NAME` (repeatable or comma-separated), `--config PATH`,
+  `--reset-connections`.
+- `--capture-payloads`: keep requests and responses in memory, so that a
+  request's page can show its messages. Headers are never kept, and nothing of
+  it is exported.
 
-- **Top bar**: `aicapture` brand, numbered view presets `1 Overview`,
-  `2 Inference`, `3 Requests`, `4 Traffic`, `5 Capture` with the active view
-  highlighted, a wall clock, a mode badge (`mode:all`, `mode:inference`, or
-  `mode:traffic`), and a `paused` badge when refresh is paused.
-- **Status strip**: enabled profiles with matched (`*`) and probe-state
-  indicators, compact engine health such as `tls=running`, `gotls:1=ok`, and
-  `flow=ok` (full gotls paths remain in Capture; probe states are used when
-  engine statuses are unavailable), capture heartbeat age, the active window
-  label (`15m`, `1h`, `24h`), and the active filter. Window and filter are
-  prioritized on narrow terminals.
-- **Content**: one of the five views below. Traffic lays its summary beside
-  the flow list on wide terminals; narrower terminals stack panels, cap rows
-  to the terminal height, and truncate cells to fit.
-- **Footer**: context key hints for the active view, including `q quit`. The
-  `?`/`F1` help overlay lists every key, including `Esc` to close help and
-  `Ctrl+C` to quit.
+Screens:
 
-The TUI enforces a minimum terminal size of **80x24** and shows a centered
-resize message below that. While the resize message is displayed only
-`q`/`F10`/`Ctrl+C` quit; other keys leave the view, selection, filter, and
-window unchanged, and the previous state returns when the terminal is resized
-back.
+- **Agents**: one row per agent that runs or was seen, with what it is doing
+  now, requests, median TTFT and output speed, tokens, errors, traffic of the
+  last minute, and coverage. Below it, the selected agent at a glance. `Enter`
+  opens the agent's own page: speed over time, models, destinations and latest
+  requests.
+- **Requests**: every request in the time window, running ones included, with a
+  bar for waiting and generating. `Enter` opens a request: timing, gaps between
+  chunks, tokens including cached ones, and the new messages and tool calls if
+  payloads are captured (`v` shows the raw data).
+- **Traffic**: who connects where, as a tree of agents, destinations and
+  connections (`g` groups it by destination or by process instead). `By` is the
+  process, such as `git` or `npm` started by an agent, and `What` is the
+  destination's label. Destinations that weren't used before are listed below.
+- **Health**: what can be read of each agent, how, and why not; what needs
+  attention, such as lost data; the capture engines; and the log. `r` looks
+  again at programs that couldn't be read.
 
-Views:
+Coverage is `decoded` (requests are read), `traffic only` (just connections and
+bytes) or `no requests` (nothing told yet). Requests with missing data are
+marked `incomplete` and left out of averages. `~` marks estimated tokens.
 
-- **Overview**: global meters (requests, errors, streams, pending, bytes,
-  tokens, TTFT, TPS), per-agent rows (matched, active requests, req/min,
-  tok/s, TTFT p50, error %, traffic/min), colored request/error/token/TTFT
-  sparklines (full-width, expanding to multi-row area plots on tall terminals),
-  top providers/models, top external endpoints, and a capture health strip.
-- **Inference**: sortable aggregate table per agent/provider/model/stream with
-  count, err%, TTFT p50/p95, total p50/p95, TPS p50, tokens in/out, and (on
-  wide terminals) error, latency, and throughput bars, plus colored TTFT and
-  total latency histograms with wider severity-colored bars. Top
-  providers/models and top external endpoints are shown on Overview rather
-  than duplicated here.
-- **Requests**: newest-first live request list (time, agent,
-  provider/model, stream marker, status, TTFT, total, tokens, error marker)
-  with selection, filtering, and an Enter-opened request detail view showing
-  identity, endpoint, timing waterfall (headers, TTFT, generation, total), gaps
-  p50/p95/max, tokens (reported vs estimated), and status/error. With
-  `--capture-payloads` (or `capture_payloads = true`) the detail view also
-  shows the request and response payload bodies, captured in memory only and
-  never headers or exported to sinks.
-- **Traffic**: newest-first audit flow list (time, agent, host or IP:port,
-  protocol, classification, bytes in/out, new marker) with filtering and a
-  side summary (top endpoints, per-agent bytes, and an undecoded-inference
-  warning). Details show host signals (`dns_names`, SNI/HTTP Host, source),
-  local/remote address, pid/comm/cgroup, first/last seen, bytes/packets, and
-  classification (`inference`, `inference (undecoded)`, or `other`).
-- **Capture**: configured profiles (name, enabled, executables, gotls paths,
-  matched pids, probe state, last error), engine status badges
-  (`tls`/`gotls`/`gnutls`/`flow`), summary counters (unparsed ops,
-  unattributed requests, probe statuses), and the filterable, selectable
-  newest-first ops log (filter matches level, probe, code, and message).
-
-The TUI is live-only and in-memory: it reads snapshots from the live store,
-refreshes once per second, and never writes to a sink or keeps local history.
-In `--mode inference` the Traffic view and in `--mode traffic` the Inference
-and Requests views render a clear disabled placeholder, while Overview and
-Capture remain available. The initial window is `15m` and `w`/`F6` cycles
-`15m` -> `1h` -> `24h`.
-
-Displayed metrics use one shared compact formatter (raw JSONL/Langfuse values
-are unchanged): durations like `850µs`, `12.01ms`, `2.51s`, `1m2s`; bytes like
-`512B`, `12.4KiB`; counts like `998`, `1.25k`, `1.2M`; rates like
-`182 tok/s`; and percentages like `0.4%` or `<0.1%`.
-
-Keys:
+The filter and the time window apply to every screen. A filter is one or more
+words that must all match, for example `claude github`; `agent:claude` matches
+only that agent.
 
 | Key | Action |
 | --- | --- |
-| `1`..`5` | Switch to Overview / Inference / Requests / Traffic / Capture |
-| `Tab` / `Shift+Tab`, `F2` | Cycle views |
-| Up / Down, `j` / `k`, PgUp / PgDn | Move selection; scroll full-screen request detail when open |
-| `Home` / `End` | Jump request detail to top / bottom |
-| `Enter` / `F8` | Open full-screen request detail (Requests); toggle detail pane (Traffic) |
-| `/` / `F4` | Filter active view (`Enter` applies, `Esc` cancels) |
-| `c` | Clear the active filter |
-| `w` / `F6` | Cycle window `15m` -> `1h` -> `24h` |
-| `s` / `F3` | Cycle sort `ttft_p95 -> total_p50 -> tps_p50 -> errors -> count` (Inference) |
-| `p` / `F7` | Pause/resume view refresh (capture continues) |
-| `r` / `F5` | Refresh now |
-| `?` / `F1` | Toggle help overlay |
-| `Esc` | Close help or request detail overlay |
-| `q` / `F10` / `Ctrl+C` | Quit |
+| `1`..`4`, `Tab`, `Shift+Tab` | Switch screens |
+| Up / Down, `j` / `k`, PgUp / PgDn, `Home` / `End` | Move, or scroll |
+| `Enter` | Open, or expand |
+| `Esc` | Go back, then clear the filter |
+| `/`, `c` | Filter, clear the filter |
+| `s`, `S` | Sort by the next column, reverse |
+| `w` | Time window: `15m`, `1h`, `24h` |
+| `p` | Pause the display; the capture goes on |
+| `r`, `t` | On an agent: its requests, its traffic |
+| `e` | Requests: errors only |
+| `n`, `p`, `v` | On a request: next, previous, raw data |
+| `g` | Traffic: group differently |
+| `l`, `r` | Health: warnings only, check again |
+| `?` | Help |
+| `q`, `Ctrl+C` | Quit |
+
+The mouse works too: click tabs, rows and column titles, and scroll. Hold
+`Shift` to select text. Colors follow the terminal's light or dark background,
+and `NO_COLOR` turns them off. Small terminals get fewer columns.
 
 ### `aicapture doctor`
 
@@ -674,7 +634,7 @@ Prints `aicapture dev`.
   an unsupported compression. It is separate from `error`, which only reports
   problems with the request itself, and it does not count towards error rates.
   Values that can't be known because of it are null rather than guessed. Sizes
-  count captured bytes only. In the TUI these requests are marked `?`.
+  count captured bytes only. In the TUI these requests are marked `incomplete`.
 - Percentiles use nearest-rank over the window.
 - Non-streaming rows have `ttft_ms`, `generation_ms`, `chunks`, gap fields, and
   `output_tps` as null; `headers_ms`, `total_ms`, status, bytes, and token
@@ -682,9 +642,9 @@ Prints `aicapture dev`.
 
 Records are produced per exchange (HTTP/1.1 keep-alive requests and HTTP/2
 streams are separate records). In the live TUI store, a request becomes visible
-as pending when the request body is complete and is upserted when the exchange
-finishes or is finalized as `incomplete` after an idle timeout. `capture`
-emits completed records to its sink.
+as waiting when the request body is complete, as streaming from its first token,
+and is updated when the exchange finishes or is finalized as `incomplete` after
+an idle timeout. `capture` emits completed records to its sink.
 
 See [`docs/ROADMAP.md`](docs/ROADMAP.md) for deferred improvements and follow-up
 checks.
@@ -725,7 +685,7 @@ credentials are read only from the environment.
   HTTP/1.1 or HTTP/2 (for example HTTP/3/QUIC or non-HTTP bytes). Such
   connections are counted in memory and rolled up to ops events every 60
   seconds instead of being emitted as request records. View them on verbose
-  stderr or in the TUI Capture view ops log.
+  stderr or in the log on the TUI's Health screen.
 - **Missing data (`data_lost`, `capture_error`)**: eCapture dropped some of the
   traffic, usually because the machine was busy. The affected requests say so
   in `capture_error`, and later requests on the connection are still recorded.

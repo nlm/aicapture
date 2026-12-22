@@ -8,7 +8,7 @@ import (
 	"aicapture/internal/metrics"
 )
 
-func TestSaveUpsertsAndAggregatesByAgent(t *testing.T) {
+func TestSaveUpserts(t *testing.T) {
 	now := time.Now()
 	s := New(Options{MaxAge: 24 * time.Hour, Now: func() time.Time { return now }})
 	ttft, total, tps := 100.0, 500.0, 20.0
@@ -20,13 +20,6 @@ func TestSaveUpsertsAndAggregatesByAgent(t *testing.T) {
 	reqs := s.ListRequests(Query{Since: now.Add(-time.Hour), OnlyFinished: true})
 	if len(reqs) != 1 || reqs[0].Agent != "crush" || !reqs[0].Finished {
 		t.Fatalf("requests = %+v", reqs)
-	}
-	rows := s.Aggregates(Query{Since: now.Add(-time.Hour), OnlyFinished: true})
-	if len(rows) != 1 || rows[0].Agent != "crush" || rows[0].Count != 1 || rows[0].TTFTP50 == nil || *rows[0].TTFTP50 != 100 {
-		t.Fatalf("aggregates = %+v", rows)
-	}
-	if rows[0].GapP50 != nil {
-		t.Fatalf("missing gap should stay nil: %+v", rows[0])
 	}
 }
 
@@ -49,13 +42,8 @@ func TestLiveFilterAndEviction(t *testing.T) {
 	}
 }
 
-func TestLatestProbeOpsAndStatuses(t *testing.T) {
+func TestStatuses(t *testing.T) {
 	s := New(Options{})
-	s.AddOp(OpEvent{Time: time.Now(), Probe: "tls", Code: "probe_started"})
-	s.AddOp(OpEvent{Time: time.Now(), Probe: "gotls:/usr/bin/crush", Code: "binary_changed"})
-	if len(s.LatestProbeOps()) != 2 {
-		t.Fatalf("probe ops = %+v", s.LatestProbeOps())
-	}
 	s.SetProfileStatuses([]ProfileStatus{{Name: "crush", Enabled: true}})
 	s.SetEngineStatuses([]EngineStatus{{Name: "flow", State: "ok"}})
 	if len(s.ProfileStatuses()) != 1 || len(s.EngineStatuses()) != 1 {
@@ -63,19 +51,15 @@ func TestLatestProbeOpsAndStatuses(t *testing.T) {
 	}
 }
 
-func TestAggregatesIgnoresPendingAndSorts(t *testing.T) {
+func TestListRequestsOnlyFinished(t *testing.T) {
 	now := time.Now()
 	s := New(Options{MaxAge: 24 * time.Hour, Now: func() time.Time { return now }})
 	total := 100.0
 	s.Save(metrics.Record{ExchangeID: "p", StartedAt: now, Finished: false, Agent: "crush", Provider: "openai", Model: "gpt", TotalMS: &total})
 	s.Save(metrics.Record{ExchangeID: "a", StartedAt: now, Finished: true, Agent: "claude", Provider: "openai", Model: "gpt", Stream: true})
 	s.Save(metrics.Record{ExchangeID: "b", StartedAt: now, Finished: true, Agent: "claude", Provider: "openai", Model: "gpt", Stream: false})
-	rows := s.Aggregates(Query{})
-	if len(rows) != 2 {
-		t.Fatalf("rows = %+v", rows)
-	}
-	if rows[0].Agent != "claude" || rows[0].Stream || !rows[1].Stream || rows[1].Count != 1 {
-		t.Fatalf("sort/group = %+v", rows)
+	if n := len(s.ListRequests(Query{OnlyFinished: true})); n != 2 {
+		t.Fatalf("%d finished", n)
 	}
 	reqs := s.ListRequests(Query{Filter: "gpt"})
 	if len(reqs) != 3 {

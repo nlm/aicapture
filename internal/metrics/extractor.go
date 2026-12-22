@@ -280,35 +280,52 @@ func (x *Extractor) handleRequestBodyComplete(ev httpstream.Event) []Record {
 		return nil
 	}
 	st.recognized = true
-	pending := Record{
-		ExchangeID:    ev.ExchangeID,
-		ConnectionID:  st.connID,
-		StreamID:      st.streamID,
-		Protocol:      st.protocol,
-		StartedAt:     st.startedAt,
-		Finished:      false,
-		Provider:      st.provider,
-		Host:          st.host,
-		Endpoint:      st.endpoint,
-		Method:        st.method,
-		Model:         st.model,
-		PID:           st.pid,
-		PName:         st.pname,
-		Stream:        st.stream,
-		RequestBytes:  st.reqBytes,
-		RequestSentAt: st.requestSentAt,
-	}
-	if x.opt.CapturePayloads {
-		pending.RequestPayload = append([]byte(nil), st.reqBuf...)
-		pending.RequestPayloadTruncated = st.reqDecoded > int64(len(st.reqBuf))
-	}
-	records := []Record{pending}
+	records := []Record{x.pending(ev.ExchangeID, st)}
 	if st.respComplete {
 		records = append(records, x.finalize(ev.ExchangeID, st, st.respEndAt))
 		x.deleteState(ev.ExchangeID)
 	}
 	return records
 }
+
+// pending describes a request that is still running.
+func (x *Extractor) pending(exchangeID string, st *exchangeState) Record {
+	rec := Record{
+		ExchangeID:        exchangeID,
+		ConnectionID:      st.connID,
+		StreamID:          st.streamID,
+		Protocol:          st.protocol,
+		StartedAt:         st.startedAt,
+		Provider:          st.provider,
+		Host:              st.host,
+		Endpoint:          st.endpoint,
+		Method:            st.method,
+		Model:             st.model,
+		PID:               st.pid,
+		PName:             st.pname,
+		Stream:            st.stream,
+		Status:            st.status,
+		RequestBytes:      st.reqBytes,
+		RequestSentAt:     st.requestSentAt,
+		ResponseHeadersAt: st.respHeadersAt,
+		FirstTokenAt:      st.firstTokenAt,
+	}
+	if !st.requestSentAt.IsZero() && !st.sentUnknown {
+		if !st.respHeadersAt.IsZero() {
+			rec.HeadersMS = new(milliseconds(st.respHeadersAt.Sub(st.requestSentAt)))
+		}
+		if !st.firstTokenAt.IsZero() && !st.firstUnknown {
+			rec.TTFTMS = new(milliseconds(st.firstTokenAt.Sub(st.requestSentAt)))
+		}
+	}
+	if x.opt.CapturePayloads {
+		rec.RequestPayload = bytes.Clone(st.reqBuf)
+		rec.RequestPayloadTruncated = st.reqDecoded > int64(len(st.reqBuf))
+	}
+	return rec
+}
+
+func milliseconds(d time.Duration) float64 { return d.Seconds() * 1000 }
 
 func applyRequestJSON(st *exchangeState) {
 	var obj map[string]any
@@ -394,8 +411,10 @@ func (x *Extractor) handleSSE(ev httpstream.Event) []Record {
 	if out.Reasoning {
 		st.hasReasoning = true
 	}
+	first := false
 	if out.Content {
-		if st.firstTokenAt.IsZero() {
+		first = st.firstTokenAt.IsZero()
+		if first {
 			st.firstTokenAt = ev.Time
 			st.firstUnknown = st.respLost
 		} else if !st.lastUnknown {
@@ -416,6 +435,9 @@ func (x *Extractor) handleSSE(ev httpstream.Event) []Record {
 		rec := x.finalize(ev.ExchangeID, st, ev.Time)
 		x.deleteState(ev.ExchangeID)
 		return []Record{rec}
+	}
+	if first && st.recognized {
+		return []Record{x.pending(ev.ExchangeID, st)}
 	}
 	return nil
 }

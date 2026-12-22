@@ -189,6 +189,32 @@ func TestCoverageEvents(t *testing.T) {
 	}
 }
 
+func TestCoverageExplainsItself(t *testing.T) {
+	set, err := profiles.Resolve(config.Defaults(), nil, func(string) (string, error) { return "", os.ErrNotExist })
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newCoverageTracker(set, func(eventsink.Event) {})
+	c.op(live.OpEvent{Probe: "bundled:claude", Code: "probe_started", Message: "/usr/bin/claude"})
+	c.inference("claude")
+	c.op(live.OpEvent{Probe: "bundled:codex", Code: "probe_skipped", Message: "/usr/bin/codex: traffic only: no safe place"})
+	c.op(live.OpEvent{Probe: "gotls:/usr/bin/crush", Code: "probe_started"})
+	c.inference("gemini")
+	c.flow(live.Flow{Agent: "aider", Classification: live.ClassInference, BytesIn: 5, LastSeen: time.Time{}.Add(time.Minute)})
+	for agent, want := range map[string]agentCoverage{
+		"claude":   {live.Decoded, "aicapture probe", "/usr/bin/claude"},
+		"codex":    {live.TrafficOnly, "connections only", "no safe place"},
+		"crush":    {live.Decoded, "eCapture, Go TLS", "/usr/bin/crush"},
+		"gemini":   {live.Decoded, "eCapture, OpenSSL", ""},
+		"aider":    {live.TrafficOnly, "connections only", "uses an inference API, but its requests can't be read"},
+		"opencode": {},
+	} {
+		if got := c.of(agent); got != want {
+			t.Errorf("%s: %+v", agent, got)
+		}
+	}
+}
+
 func TestCaptureAllWritesOneStream(t *testing.T) {
 	cfg, set, _ := testCaptureConfig(t)
 	matcher := profiles.NewMatcher(set, fakeProcLookup{procs: map[int64]profiles.ProcInfo{42: {PID: 42, Comm: "crush", Exe: "/usr/bin/crush"}}})
