@@ -503,12 +503,19 @@ func TestBPFSourceIntegrationTooManyConnections(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- src.Run(ctx, func(SocketEvent) {}) }()
 	time.Sleep(200 * time.Millisecond)
-	conn, err := net.Dial("udp4", ownAddress(t)+":9")
+	server, err := net.ListenPacket("udp4", ownAddress(t)+":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	conn, err := net.Dial("udp4", server.LocalAddr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	conn.Write([]byte("x"))
+	if _, err := conn.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
 	if lost, _ := src.Lost(); lost == 0 {
 		t.Error("loss not counted")
 	}
@@ -516,7 +523,9 @@ func TestBPFSourceIntegrationTooManyConnections(t *testing.T) {
 	// Idle ones make room soon, because their totals were read.
 	time.Sleep(2 * sweepEvery)
 	before, _ := src.Lost()
-	conn.Write([]byte("x"))
+	if _, err := conn.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
 	if lost, _ := src.Lost(); lost != before {
 		t.Error("still no room")
 	}
