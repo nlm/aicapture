@@ -10,8 +10,6 @@ sudo aicapture tui --mode inference --profile crush --since 1h
 needs no running `capture`, uses no sink (`sink` in the config is ignored) and
 writes nothing to disk.
 
-![The Agents screen](images/agents.png)
-
 The pictures on this page show made-up example data.
 
 ## Flags
@@ -32,32 +30,69 @@ The pictures on this page show made-up example data.
   default and up to `64MiB`. Raise it if the messages of long conversations
   aren't shown. All kept bodies together take up to 64 MiB, and the oldest are
   dropped first, so longer ones leave room for fewer requests.
+- `--keep-root`: don't [give up root](deployment.md#giving-up-root) at the start.
 
 ## Screens
 
-- **Agents**: one row per agent that runs or was seen, with what it is doing
-  now, requests, median TTFT and output speed, tokens, errors, traffic of the
-  last minute, and coverage. `answering` is an answer that can't be read, because
-  it began before aicapture did. Below it, the selected agent at a glance. `Enter`
-  opens the agent's own page: speed over time, models, destinations and latest
-  requests.
-- **Requests**: every request in the time window, running ones included, with a
-  bar for waiting and generating. `Enter` opens a request: timing, gaps between
-  chunks, tokens including cached ones, and the new messages and tool calls if
-  payloads are captured (`v` shows the raw data).
-- **Traffic**: who connects where, as a tree of agents, destinations and
-  connections (`g` groups it by destination or by process instead). `By` is the
-  process, such as `git` or `npm` started by an agent, and `What` is the
-  destination's label. Destinations that weren't used before are listed below.
-- **Health**: what can be read of each agent, how, and why not; what needs
-  attention, such as lost data or requests to an unknown endpoint; the capture engines; and the log. `r` looks
-  again at programs that couldn't be read.
+There are four screens, `1` to `4`, and pages that open from them.
+
+### Agents
+
+One row per agent that runs or was seen, with what it is doing now, requests,
+median TTFT and output speed, tokens, errors, traffic of the last minute, and
+coverage. `answering` is an answer that can't be read, because it began before
+aicapture did. Below the table is the selected agent at a glance.
+
+![The Agents screen](images/agents.png)
+
+### One agent
+
+`Enter` on an agent opens its own page: speed over time, models, destinations
+and latest requests. `r` and `t` lead to its requests and its traffic.
+
+![The page of one agent](images/agent.png)
+
+### Requests
+
+Every request in the time window, running ones included, with a bar for waiting
+and generating. `s` sorts by the next column, and `e` shows errors only.
 
 ![The Requests screen](images/requests.png)
 
+### One request
+
+`Enter` on a request opens its timing, the gaps between chunks, and its tokens,
+including cached ones. With `--capture-payloads` it also shows the new messages
+and tool calls. `n` and `p` go to the next and previous request.
+
+![The page of one request](images/request.png)
+
+`v` switches between the conversation and the raw data.
+
+![The raw data of a request](images/request-raw.png)
+
+### Traffic
+
+Who connects where, as a tree of agents, destinations and connections (`g`
+groups it by destination or by process instead). `By` is the process, such as
+`git` or `npm` started by an agent, and `What` is the destination's label.
+Destinations that weren't used before are listed below.
+
 ![The Traffic screen](images/traffic.png)
 
+### Health
+
+What can be read of each agent, how, and why not; what needs attention, such as
+lost data or requests to an unknown endpoint; the capture engines; and the log.
+`r` looks again at programs that couldn't be read.
+
 ![The Health screen](images/health.png)
+
+### Help
+
+`?` lists the keys and explains the words used on the screens.
+
+![The help page](images/help.png)
 
 Coverage is `decoded` (requests are read), `traffic only` (just connections and
 bytes) or `no requests` (nothing told yet). Requests with missing data are
