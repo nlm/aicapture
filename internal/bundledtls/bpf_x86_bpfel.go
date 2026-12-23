@@ -97,6 +97,7 @@ const (
 	bpfProgOnTcpClose       = "on_tcp_close"
 	bpfProgOnTcpRecvmsg     = "on_tcp_recvmsg"
 	bpfProgOnTcpSendmsg     = "on_tcp_sendmsg"
+	bpfVarCanWait           = "can_wait"
 	bpfVarHeaderTypeHint    = "header_type_hint"
 )
 
@@ -169,6 +170,7 @@ type bpfMapSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type bpfVariableSpecs struct {
+	CanWait        *ebpf.VariableSpec `ebpf:"can_wait"`
 	HeaderTypeHint *ebpf.VariableSpec `ebpf:"header_type_hint"`
 }
 
@@ -213,6 +215,7 @@ func (m *bpfMaps) Close() error {
 //
 // It can be passed to loadBpfObjects or ebpf.CollectionSpec.LoadAndAssign.
 type bpfVariables struct {
+	CanWait        *ebpf.Variable `ebpf:"can_wait"`
 	HeaderTypeHint *ebpf.Variable `ebpf:"header_type_hint"`
 }
 

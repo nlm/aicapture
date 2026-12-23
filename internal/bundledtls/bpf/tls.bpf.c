@@ -35,7 +35,8 @@ typedef __u32 __be32;
 #define DIR_READ 1
 
 #define CHUNK 16384
-#define MAX_CHUNKS 32
+#define MAX_CHUNKS 4096 /* 64 MiB in one call */
+#define PAGE 4096
 #define TLS_APPLICATION_DATA 23
 
 #pragma clang attribute push(__attribute__((preserve_access_index)), apply_to = record)
@@ -129,9 +130,25 @@ static long (*bpf_probe_read_kernel)(void *dst, __u32 size, const void *src) = (
 static void *(*bpf_ringbuf_reserve)(void *ringbuf, __u64 size, __u64 flags) = (void *)131;
 static void (*bpf_ringbuf_submit)(void *data, __u64 flags) = (void *)132;
 
+static long (*bpf_copy_from_user)(void *dst, __u32 size, const void *src) = (void *)148;
 static long (*bpf_loop)(__u32 n, void *callback, void *ctx, __u64 flags) = (void *)181;
 
 char __license[] SEC("license") = "Dual MIT/GPL";
+
+/* Whether probes may wait for memory to be loaded. Older kernels don't allow
+ * that, see loadProbes. */
+const volatile __u8 can_wait = 1;
+
+/* read_user also reads memory that isn't loaded, for example because it was
+ * swapped out. */
+static __always_inline long read_user(void *dst, __u32 size, const void *src)
+{
+	long err = bpf_probe_read_user(dst, size, src);
+
+	if (err && can_wait)
+		err = bpf_copy_from_user(dst, size, src);
+	return err;
+}
 
 /* Programs seen using a hooked library; socket calls of others are ignored. */
 struct {
@@ -216,12 +233,12 @@ static __always_inline void fill_header(struct header *h, __u8 kind)
 			break;                                                 \
 		fill_header(h, EVENT_DATA);                                    \
 		h->session = e->session;                                       \
-		h->offset = e->offset;                                         \
+		h->offset = e->offset + at;                                    \
 		h->dir = e->dir;                                               \
 		h->unsent = e->unsent;                                         \
 		h->size = size;                                                \
 		h->tuple = e->tuple;                                           \
-		if (size <= (room) && !bpf_probe_read_user(h + 1, size, (const void *)e->buf)) \
+		if (size <= (room) && !bpf_probe_read_user(h + 1, size, (const void *)(e->buf + at))) \
 			h->len = size;                                         \
 		bpf_ringbuf_submit(h, 0);                                      \
 	} while (0)
@@ -236,22 +253,45 @@ struct emission {
 	__u8 unsent;
 };
 
+struct region {
+	__u64 from;
+	__u64 last;
+};
+
+static long load_page(__u32 i, struct region *r)
+{
+	__u64 at = r->from + (__u64)i * PAGE;
+	__u8 byte;
+
+	read_user(&byte, 1, (const void *)(at < r->last ? at : r->last));
+	return at >= r->last;
+}
+
+/* emit_piece leaves e as it is. That way, the verifier needs to look at only
+ * one round of the loop, however many there can be. */
 static long emit_piece(__u32 i, struct emission *e)
 {
-	__u64 left = e->len;
-	__u32 size = left > CHUNK ? CHUNK : (__u32)left;
+	__u64 at = (__u64)i * CHUNK;
+	__u32 size;
 
+	if (at >= e->len)
+		return 1;
+	size = e->len - at > CHUNK ? CHUNK : (__u32)(e->len - at);
 	if (size == 0 || size > CHUNK)
 		return 1;
+	/* Load all of it first: waiting with a reserved event would hold up the
+	 * events of everyone else. */
+	if (can_wait) {
+		struct region r = { .from = e->buf + at, .last = e->buf + at + size - 1 };
+
+		bpf_loop(CHUNK / PAGE + 1, load_page, &r, 0);
+	}
 	if (size <= 1024)
 		EMIT(1024);
 	else if (size <= 4096)
 		EMIT(4096);
 	else
 		EMIT(CHUNK);
-	e->buf += size;
-	e->offset += size;
-	e->len = left - size;
 	return 0;
 }
 
@@ -306,7 +346,7 @@ static __always_inline int take_call(struct call *out)
 	return 1;
 }
 
-SEC("uprobe/ssl_write")
+SEC("uprobe.s/ssl_write")
 int on_ssl_write(struct pt_regs *ctx)
 {
 	struct thread *t;
@@ -319,7 +359,7 @@ int on_ssl_write(struct pt_regs *ctx)
 	return 0;
 }
 
-SEC("uretprobe/ssl_write")
+SEC("uretprobe.s/ssl_write")
 int on_ssl_write_return(struct pt_regs *ctx)
 {
 	struct thread *t = current_thread();
@@ -336,7 +376,7 @@ int on_ssl_write_return(struct pt_regs *ctx)
 	return 0;
 }
 
-SEC("uprobe/ssl_read")
+SEC("uprobe.s/ssl_read")
 int on_ssl_read(struct pt_regs *ctx)
 {
 	struct thread *t;
@@ -351,7 +391,7 @@ int on_ssl_read(struct pt_regs *ctx)
 	return 0;
 }
 
-SEC("uretprobe/ssl_read")
+SEC("uretprobe.s/ssl_read")
 int on_ssl_read_return(struct pt_regs *ctx)
 {
 	struct thread *t = current_thread();
@@ -378,7 +418,7 @@ static __always_inline __u64 stack_arg(struct pt_regs *ctx, int n)
 {
 	__u64 v = 0;
 
-	bpf_probe_read_user(&v, sizeof(v), (const void *)(ctx->sp + 8 * (n + 1)));
+	read_user(&v, sizeof(v), (const void *)(ctx->sp + 8 * (n + 1)));
 	return v;
 }
 
@@ -393,16 +433,16 @@ static __always_inline __u64 application_data(__u64 ad, __u64 ad_len, __u64 buf,
 	if (len == 0 || len > CHUNK + 256)
 		return 0;
 	if (ad_len == 5) {
-		if (bpf_probe_read_user(h, 5, (const void *)ad) ||
+		if (read_user(h, 5, (const void *)ad) ||
 		    h[0] != TLS_APPLICATION_DATA || h[1] != 3 || h[2] != 3)
 			return 0;
-		if (bpf_probe_read_user(&type, 1, (const void *)(buf + len - 1)) ||
+		if (read_user(&type, 1, (const void *)(buf + len - 1)) ||
 		    type != TLS_APPLICATION_DATA)
 			return 0;
 		return len - 1;
 	}
 	if (ad_len == 13) {
-		if (bpf_probe_read_user(h, 13, (const void *)ad) ||
+		if (read_user(h, 13, (const void *)ad) ||
 		    h[8] != TLS_APPLICATION_DATA || h[9] != 3 || h[10] != 3)
 			return 0;
 		return len;
@@ -410,7 +450,7 @@ static __always_inline __u64 application_data(__u64 ad, __u64 ad_len, __u64 buf,
 	return 0;
 }
 
-SEC("uprobe/aead_seal")
+SEC("uprobe.s/aead_seal")
 int on_aead_seal(struct pt_regs *ctx)
 {
 	__u64 buf = stack_arg(ctx, 0);
@@ -428,7 +468,7 @@ int on_aead_seal(struct pt_regs *ctx)
 	return 0;
 }
 
-SEC("uprobe/aead_open")
+SEC("uprobe.s/aead_open")
 int on_aead_open(struct pt_regs *ctx)
 {
 	__u64 id = bpf_get_current_pid_tgid();
@@ -445,7 +485,7 @@ int on_aead_open(struct pt_regs *ctx)
 	return 0;
 }
 
-SEC("uretprobe/aead_open")
+SEC("uretprobe.s/aead_open")
 int on_aead_open_return(struct pt_regs *ctx)
 {
 	struct thread *t = current_thread();
@@ -454,7 +494,7 @@ int on_aead_open_return(struct pt_regs *ctx)
 
 	if (!take_call(&c) || (__s32)ctx->ax != 1 || !t)
 		return 0;
-	if (bpf_probe_read_user(&len, sizeof(len), (const void *)c.len))
+	if (read_user(&len, sizeof(len), (const void *)c.len))
 		return 0;
 	len = application_data(c.ad, c.ad_len, c.buf, len);
 	if (len)

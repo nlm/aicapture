@@ -34,8 +34,10 @@ func openAttacher() (attacher, error) {
 		return nil, fmt.Errorf("raise the memlock limit (needs root or CAP_BPF): %w", err)
 	}
 	a := &bpfAttacher{}
-	if err := loadBpfObjects(&a.objs, nil); err != nil {
-		return nil, fmt.Errorf("load the TLS probes (needs root and kernel BTF): %w", err)
+	if loadProbes(&a.objs, true) != nil {
+		if err := loadProbes(&a.objs, false); err != nil {
+			return nil, fmt.Errorf("load the TLS probes (needs root and kernel BTF): %w", err)
+		}
 	}
 	for _, prog := range []*ebpf.Program{a.objs.OnTcpSendmsg, a.objs.OnTcpRecvmsg, a.objs.OnTcpClose} {
 		l, err := link.AttachTracing(link.TracingOptions{Program: prog})
@@ -52,6 +54,24 @@ func openAttacher() (attacher, error) {
 	}
 	a.reader = reader
 	return a, nil
+}
+
+// loadProbes loads probes that can wait for memory that isn't loaded, which
+// needs Linux 6.0, or else ones that miss such data.
+func loadProbes(objs *bpfObjects, wait bool) error {
+	spec, err := loadBpf()
+	if err != nil {
+		return err
+	}
+	if !wait {
+		if err := spec.Variables["can_wait"].Set(uint8(0)); err != nil {
+			return err
+		}
+		for _, prog := range spec.Programs {
+			prog.Flags &^= unix.BPF_F_SLEEPABLE
+		}
+	}
+	return spec.LoadAndAssign(objs, nil)
 }
 
 func (a *bpfAttacher) close() {
