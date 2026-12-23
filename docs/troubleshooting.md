@@ -13,13 +13,14 @@ in parentheses are codes from the log.
   connections are counted in memory and rolled up to ops events every 60
   seconds instead of being emitted as request records. View them on verbose
   stderr or in the log on the TUI's Health screen.
-- **Missing data (`data_lost`, `capture_error`)**: eCapture dropped some of the
-  traffic, usually because the machine was busy. The affected requests say so
+- **Missing data (`data_lost`, `capture_error`)**: the probes missed some of
+  the traffic, usually because the machine was busy. On kernels older than 6.0,
+  the built-in probes also miss data that was swapped out. The affected requests say so
   in `capture_error`, and later requests on the connection are still recorded.
   A chunk counts as lost once it is two seconds late.
-- **`traffic_lost`, `processes_unwatched`**: the traffic collector missed socket
-  events, so byte counts can be too low, or there were more processes than it can
-  watch (32,768).
+- **`traffic_lost`, `processes_unwatched`**: the traffic collector missed the first
+  bytes of a connection or a DNS answer, so host names can be missing (byte counts
+  are complete), or there were more processes than it can watch (32,768).
 - **`connection_unreadable`**: the missing data included HTTP/2 headers, which
   later headers depend on, or the boundary between WebSocket messages, or
   HTTP/2 headers could not be decoded. Requests on that connection are hidden until the

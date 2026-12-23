@@ -20,6 +20,9 @@ const (
 	defaultEmitInterval = 30 * time.Second
 	defaultDNSMapTTL    = 10 * time.Minute
 	lossInterval        = 10 * time.Second
+	// wakeInterval limits how often processes that start and end cause a look
+	// at all processes. The kernel already watches new children by itself.
+	wakeInterval = 250 * time.Millisecond
 )
 
 // CollectorConfig configures a Collector. Zero durations take the defaults
@@ -33,7 +36,8 @@ type CollectorConfig struct {
 	ChildProcess func(pid int64, comm, agent string) string
 	// Destination labels a host that isn't known for inference.
 	Destination func(host string) string
-	// OnLoss is told of socket events and processes missed since the last call.
+	// OnLoss is told of payloads with host names, and of processes, missed
+	// since the last call.
 	OnLoss       func(events, processes int64)
 	Now          func() time.Time
 	IdleTimeout  time.Duration
@@ -275,11 +279,11 @@ func (c *Collector) handleEventLocked(ev SocketEvent, out *[]live.Flow) {
 	switch ev.Kind {
 	case EventSend:
 		fs.flow.BytesOut += ev.Bytes
-		fs.flow.PacketsOut++
+		fs.flow.PacketsOut += packets(ev)
 		changed = true
 	case EventRecv:
 		fs.flow.BytesIn += ev.Bytes
-		fs.flow.PacketsIn++
+		fs.flow.PacketsIn += packets(ev)
 		changed = true
 	case EventOpen:
 		// No byte or packet accounting.
@@ -317,6 +321,13 @@ func (c *Collector) handleEventLocked(ev SocketEvent, out *[]live.Flow) {
 	if changed {
 		c.emitLocked(key, fs, now, out)
 	}
+}
+
+func packets(ev SocketEvent) int64 {
+	if ev.Packets == 0 && ev.Bytes > 0 {
+		return 1
+	}
+	return ev.Packets
 }
 
 func laterTime(a, b time.Time) time.Time {
@@ -584,6 +595,9 @@ func (c *Collector) Run(ctx context.Context, src Source, scope func() []int64) e
 	}
 	defer checkLosses()
 
+	allWakes := wake
+	var rest <-chan time.Time
+
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	lossTicker := time.NewTicker(lossInterval)
@@ -596,6 +610,9 @@ func (c *Collector) Run(ctx context.Context, src Source, scope func() []int64) e
 			if err := applyScope(); err != nil {
 				return err
 			}
+			wake, rest = nil, time.After(wakeInterval)
+		case <-rest:
+			wake, rest = allWakes, nil
 		case pid := <-execs:
 			if c.cfg.Attribute(pid, "") == "" {
 				continue

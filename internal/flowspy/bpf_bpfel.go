@@ -16,7 +16,7 @@ import (
 type bpfEvent struct {
 	_          structs.HostLayout
 	KtimeNs    uint64
-	Bytes      uint64
+	Flow       bpfFlow
 	Kind       uint32
 	Pid        uint32
 	Protocol   uint32
@@ -29,7 +29,20 @@ type bpfEvent struct {
 	Comm       [16]uint8
 	Saddr      [16]uint8
 	Daddr      [16]uint8
-	Payload    [1024]uint8
+}
+
+type bpfFlow struct {
+	_          structs.HostLayout
+	Born       uint64
+	Last       uint64
+	Reported   uint64
+	BytesOut   uint64
+	BytesIn    uint64
+	PacketsOut uint64
+	PacketsIn  uint64
+	Flags      uint32
+	Pad        uint32
+	Comm       [16]uint8
 }
 
 type bpfFlowKey struct {
@@ -75,6 +88,7 @@ const (
 	bpfProgOnUdpv6SendmsgEntry = "on_udpv6_sendmsg_entry"
 	bpfProgOnUdpv6SendmsgExit  = "on_udpv6_sendmsg_exit"
 	bpfVarEventTypeHint        = "event_type_hint"
+	bpfVarFlowTypeHint         = "flow_type_hint"
 )
 
 // loadBpf returns the embedded CollectionSpec for bpf.
@@ -152,6 +166,7 @@ type bpfMapSpecs struct {
 // It can be passed ebpf.CollectionSpec.Assign.
 type bpfVariableSpecs struct {
 	EventTypeHint *ebpf.VariableSpec `ebpf:"event_type_hint"`
+	FlowTypeHint  *ebpf.VariableSpec `ebpf:"flow_type_hint"`
 }
 
 // bpfObjects contains all objects after they have been loaded into the kernel.
@@ -200,6 +215,7 @@ func (m *bpfMaps) Close() error {
 // It can be passed to loadBpfObjects or ebpf.CollectionSpec.LoadAndAssign.
 type bpfVariables struct {
 	EventTypeHint *ebpf.Variable `ebpf:"event_type_hint"`
+	FlowTypeHint  *ebpf.Variable `ebpf:"flow_type_hint"`
 }
 
 // bpfPrograms contains all programs after they have been loaded into the kernel.

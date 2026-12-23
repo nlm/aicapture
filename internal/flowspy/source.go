@@ -28,6 +28,7 @@ type SocketEvent struct {
 	RemoteAddr netip.AddrPort
 	Cgroup     string
 	Bytes      int64
+	Packets    int64 // 0 stands for one, if there are bytes
 	Payload    []byte
 }
 
@@ -47,7 +48,8 @@ type WakeNotifier interface {
 
 // LossCounter is optionally implemented by Sources that can miss events.
 type LossCounter interface {
-	// Lost returns the socket events, and the processes, missed so far.
+	// Lost returns the payloads that can hold a host name, and the processes,
+	// missed so far. Byte counts are always complete.
 	Lost() (events, processes int64)
 }
 

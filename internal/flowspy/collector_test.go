@@ -480,6 +480,17 @@ func TestCollectorRunWakeTriggersImmediateScopeRefresh(t *testing.T) {
 	if elapsed := time.Since(start); elapsed >= 900*time.Millisecond {
 		t.Fatalf("wake refresh took %v, expected immediate refresh before 1s tick", elapsed)
 	}
+	// Many processes that start and end don't cause a look at all of them each.
+	before := base.scopeCount()
+	for start := time.Now(); time.Since(start) < 600*time.Millisecond; time.Sleep(5 * time.Millisecond) {
+		select {
+		case src.wake <- struct{}{}:
+		default:
+		}
+	}
+	if n := base.scopeCount() - before; n < 2 || n > 4 {
+		t.Errorf("%d refreshes in 600ms", n)
+	}
 	cancel()
 	select {
 	case err := <-done:

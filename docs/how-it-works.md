@@ -222,7 +222,7 @@ flowchart TD
     ask -->|yes| add
     ask -->|no| ignore["Not watched"]
     scan["Once a second:<br/>look through /proc"] --> add
-    add --> events["Its socket calls are reported"]
+    add --> events["Its socket calls are counted<br/>per connection, in the kernel"]
     events --> flow["Connection: process, addresses,<br/>bytes, packets, times"]
     flow --> name["<b>Name</b> the host"]
     name --> label["<b>Label</b> the destination"]
@@ -231,6 +231,10 @@ flowchart TD
 The kernel adds children itself, because a short command such as `git fetch`
 could otherwise connect before aicapture has noticed it. Agents that were
 running before are found in `/proc`, together with their open sockets.
+
+The kernel keeps running totals for each connection and reports them at most ten
+times a second. aicapture also reads all totals once a second, so bytes are
+counted in full even when a program sends faster than anyone can follow.
 
 **Name.** The host name comes from the first of these that is available:
 

@@ -353,7 +353,7 @@ func newTrafficCollector(set *profiles.Set, matcher *profiles.Matcher, sink traf
 		ChildProcess: matcher.ChildProcess,
 		OnLoss: func(events, processes int64) {
 			if events > 0 {
-				emitFlowOp(onOps, stderr, "warn", "traffic_lost", fmt.Sprintf("%d socket events missed, so byte counts can be too low", events), events)
+				emitFlowOp(onOps, stderr, "warn", "traffic_lost", fmt.Sprintf("%d first packets or DNS answers missed, so host names can be missing", events), events)
 			}
 			if processes > 0 {
 				emitFlowOp(onOps, stderr, "warn", "processes_unwatched", fmt.Sprintf("%d processes not watched, because there are too many", processes), processes)

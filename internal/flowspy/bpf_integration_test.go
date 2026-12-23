@@ -70,7 +70,7 @@ func TestBPFSourceIntegrationCapturesTCPFlow(t *testing.T) {
 		})
 	}()
 
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	ln, err := net.Listen("tcp4", ownAddress(t)+":0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +91,7 @@ func TestBPFSourceIntegrationCapturesTCPFlow(t *testing.T) {
 
 	// Allow the source goroutine to attach its BPF programs before generating traffic.
 	time.Sleep(150 * time.Millisecond)
-	conn, err := net.Dial("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
+	conn, err := net.Dial("tcp4", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +164,7 @@ func TestBPFSourceIntegrationCapturesWritevPayload(t *testing.T) {
 		})
 	}()
 
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	ln, err := net.Listen("tcp4", ownAddress(t)+":0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +184,7 @@ func TestBPFSourceIntegrationCapturesWritevPayload(t *testing.T) {
 
 	// Allow the source goroutine to attach its BPF programs before generating traffic.
 	time.Sleep(150 * time.Millisecond)
-	conn, err := net.Dial("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
+	conn, err := net.Dial("tcp4", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,7 +277,7 @@ func TestBPFSourceIntegrationSeesChildrenAtOnce(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	ln, err := net.Listen("tcp4", ownAddress(t)+":0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,7 +297,7 @@ func TestBPFSourceIntegrationSeesChildrenAtOnce(t *testing.T) {
 		}
 	}()
 	time.Sleep(150 * time.Millisecond)
-	cmd := exec.CommandContext(ctx, "bash", "-c", fmt.Sprintf("echo hello > /dev/tcp/127.0.0.1/%d", ln.Addr().(*net.TCPAddr).Port))
+	cmd := exec.CommandContext(ctx, "bash", "-c", fmt.Sprintf("echo hello > /dev/tcp/%s/%d", ownAddress(t), ln.Addr().(*net.TCPAddr).Port))
 	if err := cmd.Run(); err != nil {
 		t.Skipf("needs bash: %v", err)
 	}
@@ -311,7 +311,7 @@ func TestBPFSourceIntegrationSeesChildrenAtOnce(t *testing.T) {
 	}
 }
 
-func TestBPFSourceIntegrationScopeAndLosses(t *testing.T) {
+func TestBPFSourceIntegrationScope(t *testing.T) {
 	if os.Getenv("AICAPTURE_BPF_INTEGRATION") != "1" {
 		t.Skip("set AICAPTURE_BPF_INTEGRATION=1 with root and BTF to run")
 	}
@@ -348,19 +348,6 @@ func TestBPFSourceIntegrationScopeAndLosses(t *testing.T) {
 		t.Errorf("%d processes in scope", count)
 	}
 
-	// Nobody reads, so the buffer fills up.
-	conn, err := net.Dial("udp4", "127.0.0.1:9")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	for range 5000 {
-		conn.Write([]byte("x"))
-	}
-	if events, _ := src.Lost(); events == 0 {
-		t.Error("no losses counted")
-	}
-
 	// More processes than fit are not an error.
 	pids := make([]int64, 40000)
 	for i := range pids {
@@ -376,5 +363,110 @@ func TestBPFSourceIntegrationScopeAndLosses(t *testing.T) {
 	cancel()
 	if err := <-done; err != nil {
 		t.Error(err)
+	}
+}
+
+// ownAddress is one that connects to this machine, but isn't a loopback one.
+func ownAddress(t *testing.T) string {
+	t.Helper()
+	conn, err := net.Dial("udp4", "192.0.2.1:9") // sends nothing
+	if err != nil {
+		t.Skipf("needs a network: %v", err)
+	}
+	defer conn.Close()
+	return conn.LocalAddr().(*net.UDPAddr).IP.String()
+}
+
+// Programs can send faster than anyone can read about it.
+func TestBPFSourceIntegrationCountsAllBytes(t *testing.T) {
+	if os.Getenv("AICAPTURE_BPF_INTEGRATION") != "1" {
+		t.Skip("set AICAPTURE_BPF_INTEGRATION=1 with root and BTF to run")
+	}
+	src, err := NewBPFSource()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	if err := src.SetScope([]int64{int64(os.Getpid())}); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp4", ownAddress(t)+":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				io.Copy(io.Discard, conn)
+			}()
+		}
+	}()
+	port := uint16(ln.Addr().(*net.TCPAddr).Port)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	busy := make(chan struct{})
+	const connections, writes, size = 3, 5000, 10
+	var bytes, packets, local int64
+	closed := 0
+	done := make(chan error, 1)
+	go func() {
+		done <- src.Run(ctx, func(ev SocketEvent) {
+			<-busy
+			if ev.RemoteAddr.Addr().IsLoopback() && ev.Kind == EventSend {
+				local++
+			}
+			if ev.RemoteAddr.Port() != port {
+				return
+			}
+			switch ev.Kind {
+			case EventSend:
+				bytes += ev.Bytes
+				packets += ev.Packets
+			case EventClose:
+				closed++
+				if closed == connections {
+					cancel()
+				}
+			}
+		})
+	}()
+	time.Sleep(200 * time.Millisecond)
+	noise, err := net.Dial("udp4", "127.0.0.1:9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer noise.Close()
+	for range connections {
+		conn, err := net.Dial("tcp4", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range writes {
+			if _, err := conn.Write(make([]byte, size)); err != nil {
+				t.Fatal(err)
+			}
+			noise.Write([]byte("x"))
+		}
+		conn.Close()
+	}
+	close(busy)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if closed != connections || bytes != connections*writes*size || packets != connections*writes {
+		t.Errorf("%d connections closed after %d bytes in %d packets", closed, bytes, packets)
+	}
+	if lost, _ := src.(LossCounter).Lost(); lost != 0 {
+		t.Errorf("%d events lost", lost)
+	}
+	if local != 0 {
+		t.Errorf("%d events for traffic within the machine", local)
 	}
 }

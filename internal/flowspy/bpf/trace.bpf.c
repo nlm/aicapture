@@ -37,11 +37,13 @@ typedef __u32 __be32;
 #define EVENT_CLOSE 4
 #define EVENT_WAKE 5
 
-#define LOST_EVENTS 0 /* the event buffer was full */
+#define LOST_EVENTS 0 /* no room for a payload, so for a host name */
 #define LOST_SCOPE 1  /* the process list was full */
 
-#define FLAG_OPEN 1
-#define FLAG_PAYLOAD 2
+#define FLAG_PAYLOAD 1
+#define FLAG_CLOSED 2 /* but there was no room to report it */
+
+#define REPORT_INTERVAL_NS 100000000ULL
 
 #define PAYLOAD_CAP 1024
 
@@ -64,6 +66,7 @@ typedef __u32 __be32;
 #define BPF_MAP_TYPE_LRU_HASH 9
 #define BPF_MAP_TYPE_RINGBUF 27
 #define BPF_ANY 0
+#define BPF_NOEXIST 1
 
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 #define bpf_ntohs(x) __builtin_bswap16(x)
@@ -139,10 +142,26 @@ struct task_struct {
 
 #pragma clang attribute pop
 
-/* Local ABI records shared with Go via BTF / bpf2go. */
+/* What is known of a connection. Events carry all of it, so whatever one that
+ * was missed would have told is in the next, or in the map. */
+struct flow {
+	__u64 born; /* tells connections with the same addresses apart */
+	__u64 last;
+	__u64 reported;
+	__u64 bytes_out;
+	__u64 bytes_in;
+	__u64 packets_out;
+	__u64 packets_in;
+	__u32 flags;
+	__u32 pad;
+	__u8 comm[16];
+};
+
+/* Local ABI records shared with Go via BTF / bpf2go. Followed by payload_len
+ * bytes of payload. */
 struct event {
 	__u64 ktime_ns;
-	__u64 bytes;
+	struct flow flow;
 	__u32 kind;
 	__u32 pid;
 	__u32 protocol;
@@ -155,7 +174,6 @@ struct event {
 	__u8 comm[16];
 	__u8 saddr[16];
 	__u8 daddr[16];
-	__u8 payload[PAYLOAD_CAP];
 };
 
 struct tuple {
@@ -186,6 +204,7 @@ struct recv_saved {
 /* Keeps the shared ring buffer event layout in the ELF BTF so bpf2go can
  * generate the matching Go type. Never written or read at runtime. */
 struct event *event_type_hint;
+struct flow *flow_type_hint;
 
 /* Classic tracepoint context layouts (stable tracepoint ABI). */
 struct sched_exec_ctx {
@@ -245,7 +264,7 @@ struct {
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
 	__type(key, struct flow_key);
-	__type(value, __u8);
+	__type(value, struct flow);
 	__uint(max_entries, 16384);
 } flow_state SEC(".maps");
 
@@ -424,41 +443,73 @@ static __always_inline int tuple_valid(const struct tuple *t)
 	       t->daddr[12] | t->daddr[13] | t->daddr[14] | t->daddr[15];
 }
 
-static __always_inline struct event *event_reserve(__u32 kind, __u32 tgid,
-						    const struct tuple *t)
+static __always_inline int is_loopback(const struct tuple *t)
+{
+	const __u32 *a = (const __u32 *)t->daddr;
+
+	if (t->family == AF_INET)
+		return t->daddr[0] == 127;
+	return a[0] == 0 && a[1] == 0 &&
+	       ((a[2] == 0 && t->daddr[12] == 0 && t->daddr[13] == 0 &&
+		 t->daddr[14] == 0 && t->daddr[15] == 1) ||
+		(t->daddr[8] == 0 && t->daddr[9] == 0 && t->daddr[10] == 0xff &&
+		 t->daddr[11] == 0xff && t->daddr[12] == 127));
+}
+
+/* Traffic within the machine is of no interest, except for the names that a
+ * local DNS resolver returns. */
+static __always_inline int is_watched(const struct tuple *t)
+{
+	return tuple_valid(t) && (t->dport == 53 || !is_loopback(t));
+}
+
+static __always_inline void event_fill(struct event *e, __u32 kind, __u32 tgid,
+				       const struct tuple *t, const struct flow *f)
+{
+	__builtin_memset(e, 0, sizeof(*e));
+	e->ktime_ns = bpf_ktime_get_ns();
+	e->kind = kind;
+	e->pid = tgid;
+	bpf_get_current_comm(e->comm, sizeof(e->comm));
+	if (f)
+		e->flow = *f;
+	if (t) {
+		e->protocol = t->protocol;
+		e->family = t->family;
+		e->sport = t->sport;
+		e->dport = t->dport;
+		__builtin_memcpy(e->saddr, t->saddr, 16);
+		__builtin_memcpy(e->daddr, t->daddr, 16);
+	}
+}
+
+static __always_inline int emit(__u32 kind, __u32 tgid, const struct tuple *t,
+				const struct flow *f)
 {
 	struct event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
 
-	if (!e) {
-		count_lost(LOST_EVENTS);
-		return NULL;
-	}
-	e->ktime_ns = bpf_ktime_get_ns();
-	e->bytes = 0;
-	e->kind = kind;
-	e->pid = tgid;
-	e->protocol = t ? t->protocol : 0;
-	e->family = t ? t->family : 0;
-	e->payload_len = 0;
-	e->pad = 0;
-	e->sport = t ? t->sport : 0;
-	e->dport = t ? t->dport : 0;
-	e->pad2[0] = 0;
-	e->pad2[1] = 0;
-	e->pad2[2] = 0;
-	e->pad2[3] = 0;
-	bpf_get_current_comm(e->comm, sizeof(e->comm));
-	if (t) {
-		__builtin_memcpy(e->saddr, t->saddr, 16);
-		__builtin_memcpy(e->daddr, t->daddr, 16);
-	} else {
-		__builtin_memset(e->saddr, 0, 16);
-		__builtin_memset(e->daddr, 0, 16);
-	}
-#pragma clang loop unroll(full)
-	for (int i = 0; i < PAYLOAD_CAP / 8; i++)
-		((volatile __u64 *)e->payload)[i] = 0;
-	return e;
+	if (!e)
+		return 0;
+	event_fill(e, kind, tgid, t, f);
+	bpf_ringbuf_submit(e, 0);
+	return 1;
+}
+
+/* The flow of a connection, made if needed. */
+static __always_inline struct flow *get_flow(const struct flow_key *key)
+{
+	struct flow *f = bpf_map_lookup_elem(&flow_state, key);
+	struct flow fresh;
+
+	/* A closed one is only still there for userspace to see its totals. */
+	if (f && !(f->flags & FLAG_CLOSED))
+		return f;
+	__builtin_memset(&fresh, 0, sizeof(fresh));
+	fresh.born = bpf_ktime_get_ns();
+	fresh.last = fresh.born;
+	bpf_get_current_comm(fresh.comm, sizeof(fresh.comm));
+	bpf_map_update_elem(&flow_state, key, &fresh, f ? BPF_ANY : BPF_NOEXIST);
+	return bpf_map_lookup_elem(&flow_state, key);
 }
 
 /*
@@ -634,23 +685,50 @@ static __always_inline int iter_user_region(struct msghdr *msg,
 	return 0;
 }
 
-static __always_inline void emit_open(__u32 tgid, const struct tuple *t)
+/* A flow that starts or goes on: emit an event if it tells something new. */
+static __always_inline void report(__u32 kind, __u32 tgid, const struct tuple *t,
+				   const struct flow_key *key, __u32 size,
+				   const struct recv_saved *data)
 {
-	struct event *e = event_reserve(EVENT_OPEN, tgid, t);
+	struct flow *f = get_flow(key);
+	__u64 now = bpf_ktime_get_ns();
+	struct event *e;
+	int payload = 0;
 
-	if (e)
-		bpf_ringbuf_submit(e, 0);
+	if (!f)
+		return;
+	f->last = now;
+	if (kind == EVENT_SEND) {
+		__sync_fetch_and_add(&f->bytes_out, size);
+		__sync_fetch_and_add(&f->packets_out, 1);
+		payload = data && !(f->flags & FLAG_PAYLOAD);
+	} else if (kind == EVENT_RECV) {
+		__sync_fetch_and_add(&f->bytes_in, size);
+		__sync_fetch_and_add(&f->packets_in, 1);
+		/* Receive payloads are only needed for DNS answers. */
+		payload = data && (t->sport == 53 || t->dport == 53);
+	}
+	if (!payload) {
+		/* Without room, a later event or a look at the map will tell. */
+		if (now - f->reported >= REPORT_INTERVAL_NS && emit(kind, tgid, t, f))
+			f->reported = now;
+		return;
+	}
+	e = bpf_ringbuf_reserve(&events, sizeof(*e) + PAYLOAD_CAP, 0);
+	if (!e) {
+		count_lost(LOST_EVENTS);
+		return;
+	}
+	if (kind == EVENT_SEND)
+		f->flags |= FLAG_PAYLOAD;
+	f->reported = now;
+	event_fill(e, kind, tgid, t, f);
+	e->payload_len = copy_user_payload((__u8 *)(e + 1), size > PAYLOAD_CAP ? PAYLOAD_CAP : size,
+					   (const __u8 *)data->base, data->len, data->skip);
+	bpf_ringbuf_submit(e, 0);
 }
 
-static __always_inline void emit_wake(__u32 tgid)
-{
-	struct event *e = event_reserve(EVENT_WAKE, tgid, NULL);
-
-	if (e)
-		bpf_ringbuf_submit(e, 0);
-}
-
-/* TCP client connect: emit Open with the 5-tuple and record the flow. */
+/* TCP client connect. */
 SEC("fentry/tcp_connect")
 int on_tcp_connect(unsigned long long *ctx)
 {
@@ -658,21 +736,15 @@ int on_tcp_connect(unsigned long long *ctx)
 	__u32 tgid = current_tgid();
 	struct tuple t;
 	struct flow_key key;
-	__u8 flags = FLAG_OPEN;
-	struct event *e;
 
 	if (!in_scope(tgid))
 		return 0;
 	if (!read_sk_tuple(sk, &t))
 		return 0;
-	if (!tuple_valid(&t))
+	if (!is_watched(&t))
 		return 0;
-	e = event_reserve(EVENT_OPEN, tgid, &t);
-	if (!e)
-		return 0;
-	bpf_ringbuf_submit(e, 0);
 	make_flow_key(tgid, &t, &key);
-	bpf_map_update_elem(&flow_state, &key, &flags, BPF_ANY);
+	report(EVENT_OPEN, tgid, &t, &key, 0, NULL);
 	return 0;
 }
 
@@ -716,11 +788,8 @@ static __always_inline int handle_send_exit(struct sock *sk, struct msghdr *msg,
 					    int ret)
 {
 	__u32 tgid;
-	__u32 cap;
 	struct tuple t;
 	struct flow_key key;
-	__u8 flags = 0, *fp;
-	struct event *e;
 	__u64 tid = bpf_get_current_pid_tgid();
 	struct recv_saved saved;
 	int have_saved = 0;
@@ -745,36 +814,11 @@ static __always_inline int handle_send_exit(struct sock *sk, struct msghdr *msg,
 	if (!read_sk_tuple(sk, &t))
 		return 0;
 	apply_msg_name(msg, &t);
-	if (!tuple_valid(&t))
+	if (!is_watched(&t))
 		return 0;
 
 	make_flow_key(tgid, &t, &key);
-	fp = bpf_map_lookup_elem(&flow_state, &key);
-	if (fp)
-		flags = *fp;
-
-	if (!(flags & FLAG_OPEN)) {
-		emit_open(tgid, &t);
-		flags |= FLAG_OPEN;
-	}
-
-	e = event_reserve(EVENT_SEND, tgid, &t);
-	if (!e) {
-		bpf_map_update_elem(&flow_state, &key, &flags, BPF_ANY);
-		return 0;
-	}
-	e->bytes = (__u64)ret;
-	if (!(flags & FLAG_PAYLOAD)) {
-		cap = ret > PAYLOAD_CAP ? PAYLOAD_CAP : (__u32)ret;
-		if (have_saved && saved.base && cap > 0) {
-			e->payload_len = copy_user_payload(e->payload, cap,
-							   (const __u8 *)saved.base,
-							   saved.len, saved.skip);
-		}
-		flags |= FLAG_PAYLOAD;
-	}
-	bpf_map_update_elem(&flow_state, &key, &flags, BPF_ANY);
-	bpf_ringbuf_submit(e, 0);
+	report(EVENT_SEND, tgid, &t, &key, (__u32)ret, have_saved && saved.base ? &saved : NULL);
 	return 0;
 }
 
@@ -831,8 +875,6 @@ int on_sock_recvmsg_exit(unsigned long long *ctx)
 	struct sock *sk;
 	struct tuple t;
 	struct flow_key key;
-	__u8 flags = 0, *fp;
-	struct event *e;
 	__u64 tid;
 	struct recv_saved saved;
 	int have_saved = 0;
@@ -859,37 +901,11 @@ int on_sock_recvmsg_exit(unsigned long long *ctx)
 	if (!read_sk_tuple(sk, &t))
 		return 0;
 	apply_msg_name(msg, &t);
-	if (!tuple_valid(&t))
+	if (!is_watched(&t))
 		return 0;
 
 	make_flow_key(tgid, &t, &key);
-	fp = bpf_map_lookup_elem(&flow_state, &key);
-	if (fp)
-		flags = *fp;
-
-	if (!(flags & FLAG_OPEN)) {
-		emit_open(tgid, &t);
-		flags |= FLAG_OPEN;
-	}
-
-	e = event_reserve(EVENT_RECV, tgid, &t);
-	if (!e) {
-		bpf_map_update_elem(&flow_state, &key, &flags, BPF_ANY);
-		return 0;
-	}
-	e->bytes = (__u64)ret;
-	/* Receive payloads are only needed for DNS answers (port 53, loopback
-	 * stub resolver or direct resolver). Avoid copying all bulk traffic. */
-	if (have_saved && (t.sport == 53 || t.dport == 53)) {
-		__u32 cap = ret > PAYLOAD_CAP ? PAYLOAD_CAP : (__u32)ret;
-
-		if (cap > 0 && saved.base)
-			e->payload_len = copy_user_payload(e->payload, cap,
-							   (const __u8 *)saved.base,
-							   saved.len, saved.skip);
-	}
-	bpf_map_update_elem(&flow_state, &key, &flags, BPF_ANY);
-	bpf_ringbuf_submit(e, 0);
+	report(EVENT_RECV, tgid, &t, &key, (__u32)ret, have_saved && saved.base ? &saved : NULL);
 	return 0;
 }
 
@@ -902,7 +918,7 @@ int on_sock_release(unsigned long long *ctx)
 	struct sock *sk;
 	struct tuple t;
 	struct flow_key key;
-	struct event *e;
+	struct flow *f;
 
 	if (!in_scope(tgid))
 		return 0;
@@ -911,14 +927,14 @@ int on_sock_release(unsigned long long *ctx)
 		return 0;
 	if (!read_sk_tuple(sk, &t))
 		return 0;
-	if (!tuple_valid(&t))
+	if (!is_watched(&t))
 		return 0;
 	make_flow_key(tgid, &t, &key);
-	bpf_map_delete_elem(&flow_state, &key);
-	e = event_reserve(EVENT_CLOSE, tgid, &t);
-	if (!e)
-		return 0;
-	bpf_ringbuf_submit(e, 0);
+	f = bpf_map_lookup_elem(&flow_state, &key);
+	if (emit(EVENT_CLOSE, tgid, &t, f))
+		bpf_map_delete_elem(&flow_state, &key);
+	else if (f)
+		f->flags |= FLAG_CLOSED; /* userspace looks at the map and removes it */
 	return 0;
 }
 
@@ -949,7 +965,7 @@ int on_sched_process_exec(struct sched_exec_ctx *ctx)
 		if (bpf_map_update_elem(&scope_pids, &tgid, &one, BPF_ANY))
 			count_lost(LOST_SCOPE);
 	}
-	emit_wake(tgid);
+	emit(EVENT_WAKE, tgid, NULL, NULL); /* without room, the next tick will do */
 	return 0;
 }
 
@@ -967,7 +983,7 @@ int on_sched_process_exit(struct sched_exit_ctx *ctx)
 		return 0;
 	if (!in_scope(tgid))
 		return 0;
-	emit_wake(tgid);
+	emit(EVENT_WAKE, tgid, NULL, NULL); /* without room, the next tick will do */
 	return 0;
 }
 

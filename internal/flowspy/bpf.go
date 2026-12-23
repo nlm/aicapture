@@ -2,10 +2,9 @@
 
 package flowspy
 
-//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -go-package flowspy -tags linux -target bpfel -type event bpf bpf/trace.bpf.c
+//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -go-package flowspy -tags linux -target bpfel -type event -type flow bpf bpf/trace.bpf.c
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
@@ -31,8 +30,10 @@ const (
 	defaultBTFPath = "/sys/kernel/btf/vmlinux"
 
 	bpfEventWake    = 5
+	flowClosed      = 2 // FLAG_CLOSED
 	payloadCap      = 1024
 	seedRescanEvery = 2 * time.Second
+	sweepEvery      = time.Second
 )
 
 // BPFStatus reports the load/run state of a BPFSource.
@@ -60,6 +61,7 @@ type bpfSource struct {
 	status    BPFStatus
 
 	seeded map[seedKey]seededSocket
+	ledger ledger
 }
 
 // NewBPFSource loads the embedded CO-RE object and returns a process-scoped
@@ -241,7 +243,7 @@ func processExists(pid uint32) bool {
 	return err == nil
 }
 
-// Lost returns the socket events, and the processes, missed so far.
+// Lost returns the payloads and the processes missed so far.
 func (s *bpfSource) Lost() (events, processes int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -424,6 +426,7 @@ func (s *bpfSource) Run(ctx context.Context, emit func(SocketEvent)) error {
 	s.reader = reader
 	s.links = links
 	s.seeded = make(map[seedKey]seededSocket)
+	s.ledger = ledger{}
 	s.mu.Unlock()
 
 	go s.readExecs(execReader)
@@ -474,6 +477,8 @@ func (s *bpfSource) Run(ctx context.Context, emit func(SocketEvent)) error {
 
 	ticker := time.NewTicker(seedRescanEvery)
 	defer ticker.Stop()
+	sweepTicker := time.NewTicker(sweepEvery)
+	defer sweepTicker.Stop()
 
 	for {
 		select {
@@ -485,17 +490,17 @@ func (s *bpfSource) Run(ctx context.Context, emit func(SocketEvent)) error {
 			s.seedSockets(emit, true)
 		case <-ticker.C:
 			s.seedSockets(emit, false)
+		case <-sweepTicker.C:
+			s.sweepFlows(emit)
 		case raw := <-events:
-			ev, wake, ok := decodeBPFEvent(raw)
-			if !ok {
-				continue
+			ev, payload, ok := decodeBPFEvent(raw)
+			switch {
+			case !ok:
+			case ev.Kind == bpfEventWake:
+				s.notifyWake() // gets a new scope, and then its sockets
+			default:
+				s.ledger.handle(ev, payload, emit)
 			}
-			if wake {
-				s.notifyWake()
-				s.seedSockets(emit, true)
-				continue
-			}
-			emit(ev)
 		case err := <-readErr:
 			if err == nil {
 				continue
@@ -509,82 +514,49 @@ func (s *bpfSource) Run(ctx context.Context, emit func(SocketEvent)) error {
 	}
 }
 
-func decodeBPFEvent(raw []byte) (SocketEvent, bool, bool) {
-	var ev SocketEvent
-	var rawEv bpfEvent
-	size := binary.Size(rawEv)
-	if size <= 0 || len(raw) < size {
-		return ev, false, false
+func decodeBPFEvent(raw []byte) (ev bpfEvent, payload []byte, ok bool) {
+	n, err := binary.Decode(raw, binary.NativeEndian, &ev)
+	if err != nil {
+		return ev, nil, false
 	}
-	if err := binary.Read(bytes.NewReader(raw[:size]), binary.NativeEndian, &rawEv); err != nil {
-		return ev, false, false
-	}
-	if rawEv.Kind == bpfEventWake {
-		return ev, true, true
-	}
+	rest := raw[n:]
+	return ev, rest[:min(int64(ev.PayloadLen), payloadCap, int64(len(rest)))], true
+}
 
-	var kind EventKind
-	switch rawEv.Kind {
-	case uint32(EventOpen):
-		kind = EventOpen
-	case uint32(EventSend):
-		kind = EventSend
-	case uint32(EventRecv):
-		kind = EventRecv
-	case uint32(EventClose):
-		kind = EventClose
-	default:
-		return ev, false, false
+// sweepFlows reads the totals of all connections. Events only tell of changes
+// now and then, and not at all while the buffer is full.
+func (s *bpfSource) sweepFlows(emit func(SocketEvent)) {
+	s.mu.Lock()
+	if s.closed || s.objs == nil {
+		s.mu.Unlock()
+		return
 	}
-
-	proto := protocolFromNumber(rawEv.Protocol)
-	if proto == "" {
-		return ev, false, false
-	}
-	localAddr, ok := addrFromBPF(rawEv.Family, rawEv.Saddr)
-	if !ok {
-		return ev, false, false
-	}
-	remoteAddr, ok := addrFromBPF(rawEv.Family, rawEv.Daddr)
-	if !ok {
-		return ev, false, false
-	}
-
-	now := time.Now()
-	evTime := now
-	if rawEv.KtimeNs != 0 {
-		if mono := monotonicNowNS(); mono > 0 {
-			delta := int64(rawEv.KtimeNs) - mono
-			if delta > -int64(time.Hour) && delta <= int64(time.Minute) {
-				evTime = now.Add(time.Duration(delta))
+	var (
+		cursor ebpf.MapBatchCursor
+		keys   [512]bpfFlowKey
+		values [512]bpfFlow
+		flows  = map[bpfFlowKey]bpfFlow{}
+	)
+	m := s.objs.FlowState
+	now := monotonicNowNS()
+	for {
+		n, err := m.BatchLookup(&cursor, keys[:], values[:], nil)
+		for i := range n {
+			flows[keys[i]] = values[i]
+			idle := time.Duration(now - int64(values[i].Last))
+			if values[i].Flags&flowClosed != 0 || idle > flowRetention {
+				_ = m.Delete(&keys[i]) // if it is used again, it gets a new entry
 			}
 		}
+		if err != nil {
+			if !errors.Is(err, ebpf.ErrKeyNotExist) {
+				s.status.Error = err.Error()
+			}
+			break
+		}
 	}
-
-	payloadLen := rawEv.PayloadLen
-	if payloadLen > payloadCap {
-		payloadLen = payloadCap
-	}
-	if payloadLen > uint32(len(rawEv.Payload)) {
-		payloadLen = uint32(len(rawEv.Payload))
-	}
-	var payload []byte
-	if payloadLen > 0 {
-		payload = append([]byte(nil), rawEv.Payload[:payloadLen]...)
-	}
-
-	ev = SocketEvent{
-		Kind:       kind,
-		Time:       evTime,
-		PID:        int64(rawEv.Pid),
-		Comm:       strings.TrimRight(string(rawEv.Comm[:]), "\x00"),
-		Protocol:   proto,
-		LocalAddr:  netip.AddrPortFrom(localAddr, rawEv.Sport),
-		RemoteAddr: netip.AddrPortFrom(remoteAddr, rawEv.Dport),
-		Bytes:      int64(rawEv.Bytes),
-		Payload:    payload,
-	}
-	return ev, false, true
+	s.mu.Unlock()
+	s.ledger.sweep(flows, time.Now(), emit)
 }
 
 func protocolFromNumber(p uint32) string {
@@ -607,6 +579,16 @@ func addrFromBPF(family uint32, b [16]uint8) (netip.Addr, bool) {
 	default:
 		return netip.Addr{}, false
 	}
+}
+
+// wallTime converts the kernel's monotonic clock.
+func wallTime(ktime uint64) time.Time {
+	now := time.Now()
+	mono := monotonicNowNS()
+	if ktime == 0 || mono == 0 {
+		return now
+	}
+	return now.Add(time.Duration(int64(ktime) - mono))
 }
 
 func monotonicNowNS() int64 {
