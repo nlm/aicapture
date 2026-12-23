@@ -114,7 +114,7 @@ func (m Model) problems() (out []problem) {
 		out = append(out, problem{name, text, name + " lost data: see Health"})
 	}
 	if missed > 0 {
-		out = append(out, problem{"traffic", formatNumber(missed) + " first packets or DNS answers were missed, so host names can be missing.", "traffic events were missed: see Health"})
+		out = append(out, problem{"traffic", formatNumber(missed) + " socket events were missed, so host names or connections can be missing.", "traffic events were missed: see Health"})
 	}
 	if unwatched > 0 {
 		out = append(out, problem{"traffic", formatNumber(unwatched) + " processes aren't watched, because there are too many.", "some processes aren't watched: see Health"})

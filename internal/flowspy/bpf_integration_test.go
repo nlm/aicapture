@@ -470,3 +470,47 @@ func TestBPFSourceIntegrationCountsAllBytes(t *testing.T) {
 		t.Errorf("%d events for traffic within the machine", local)
 	}
 }
+
+// Connections that there is no room for must not push out others unnoticed.
+func TestBPFSourceIntegrationTooManyConnections(t *testing.T) {
+	if os.Getenv("AICAPTURE_BPF_INTEGRATION") != "1" {
+		t.Skip("set AICAPTURE_BPF_INTEGRATION=1 with root and BTF to run")
+	}
+	opened, err := NewBPFSource()
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := opened.(*bpfSource)
+	defer src.Close()
+	if err := src.SetScope([]int64{int64(os.Getpid())}); err != nil {
+		t.Fatal(err)
+	}
+	flows := src.objs.FlowState
+	keys := make([]bpfFlowKey, flows.MaxEntries())
+	values := make([]bpfFlow, len(keys))
+	for i := range keys {
+		keys[i].Pid = uint32(i + 1)
+		values[i] = bpfFlow{Born: 1, Last: uint64(monotonicNowNS())}
+	}
+	if _, err := flows.BatchUpdate(keys, values, nil); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- src.Run(ctx, func(SocketEvent) {}) }()
+	time.Sleep(200 * time.Millisecond)
+	conn, err := net.Dial("udp4", ownAddress(t)+":9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.Write([]byte("x"))
+	if lost, _ := src.Lost(); lost == 0 {
+		t.Error("loss not counted")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
+}

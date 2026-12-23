@@ -36,7 +36,7 @@ type CollectorConfig struct {
 	ChildProcess func(pid int64, comm, agent string) string
 	// Destination labels a host that isn't known for inference.
 	Destination func(host string) string
-	// OnLoss is told of payloads with host names, and of processes, missed
+	// OnLoss is told of socket events, and of processes, missed
 	// since the last call.
 	OnLoss       func(events, processes int64)
 	Now          func() time.Time

@@ -243,7 +243,7 @@ func processExists(pid uint32) bool {
 	return err == nil
 }
 
-// Lost returns the payloads and the processes missed so far.
+// Lost returns the socket events and the processes missed so far.
 func (s *bpfSource) Lost() (events, processes int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

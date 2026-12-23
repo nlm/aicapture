@@ -37,7 +37,7 @@ typedef __u32 __be32;
 #define EVENT_CLOSE 4
 #define EVENT_WAKE 5
 
-#define LOST_EVENTS 0 /* no room for a payload, so for a host name */
+#define LOST_EVENTS 0 /* no room for a payload, or for a connection */
 #define LOST_SCOPE 1  /* the process list was full */
 
 #define FLAG_PAYLOAD 1
@@ -261,11 +261,13 @@ struct {
 	__uint(max_entries, 2);
 } lost SEC(".maps");
 
+/* Not an LRU map, which would drop totals without anyone noticing. Userspace
+ * removes idle connections. */
 struct {
-	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(type, BPF_MAP_TYPE_HASH);
 	__type(key, struct flow_key);
 	__type(value, struct flow);
-	__uint(max_entries, 16384);
+	__uint(max_entries, 65536);
 } flow_state SEC(".maps");
 
 struct {
@@ -695,8 +697,10 @@ static __always_inline void report(__u32 kind, __u32 tgid, const struct tuple *t
 	struct event *e;
 	int payload = 0;
 
-	if (!f)
+	if (!f) {
+		count_lost(LOST_EVENTS);
 		return;
+	}
 	f->last = now;
 	if (kind == EVENT_SEND) {
 		__sync_fetch_and_add(&f->bytes_out, size);

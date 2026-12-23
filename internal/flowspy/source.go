@@ -48,8 +48,8 @@ type WakeNotifier interface {
 
 // LossCounter is optionally implemented by Sources that can miss events.
 type LossCounter interface {
-	// Lost returns the payloads that can hold a host name, and the processes,
-	// missed so far. Byte counts are always complete.
+	// Lost returns the events with a possible host name, or of connections that
+	// there was no room for, and the processes, missed so far.
 	Lost() (events, processes int64)
 }
 
