@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"aicapture/internal/ecapture"
+	"github.com/nlm/aicapture/internal/ecapture"
 )
 
 func rec(conn, dir string, off uint64, at time.Time, data string) ecapture.Record {

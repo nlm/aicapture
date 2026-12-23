@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"aicapture/internal/live"
-	"aicapture/internal/probes"
+	"github.com/nlm/aicapture/internal/live"
+	"github.com/nlm/aicapture/internal/probes"
 )
 
 func writeEmptyConfig(t *testing.T) string {
@@ -39,7 +39,7 @@ func TestRunUsageVersion(t *testing.T) {
 	}
 	stdout.Reset()
 	stderr.Reset()
-	if code := Run([]string{"version"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "aicapture dev") {
+	if code := Run([]string{"version"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "aicapture "+version()) {
 		t.Fatalf("version exit=%d stdout=%q", code, stdout.String())
 	}
 }

@@ -6,8 +6,8 @@ import (
 	"strconv"
 	"time"
 
-	"aicapture/internal/ecapture"
-	"aicapture/internal/httpstream"
+	"github.com/nlm/aicapture/internal/ecapture"
+	"github.com/nlm/aicapture/internal/httpstream"
 )
 
 // ProbeName identifies this package's records.

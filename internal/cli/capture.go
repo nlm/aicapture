@@ -14,16 +14,16 @@ import (
 	"syscall"
 	"time"
 
-	"aicapture/internal/config"
-	"aicapture/internal/connreset"
-	"aicapture/internal/ecapture"
-	"aicapture/internal/flowspy"
-	"aicapture/internal/langfuse"
-	"aicapture/internal/live"
-	"aicapture/internal/metrics"
-	"aicapture/internal/pipeline"
-	"aicapture/internal/probes"
-	"aicapture/internal/profiles"
+	"github.com/nlm/aicapture/internal/config"
+	"github.com/nlm/aicapture/internal/connreset"
+	"github.com/nlm/aicapture/internal/ecapture"
+	"github.com/nlm/aicapture/internal/flowspy"
+	"github.com/nlm/aicapture/internal/langfuse"
+	"github.com/nlm/aicapture/internal/live"
+	"github.com/nlm/aicapture/internal/metrics"
+	"github.com/nlm/aicapture/internal/pipeline"
+	"github.com/nlm/aicapture/internal/probes"
+	"github.com/nlm/aicapture/internal/profiles"
 )
 
 const (

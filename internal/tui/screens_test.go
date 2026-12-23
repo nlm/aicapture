@@ -10,8 +10,8 @@ import (
 	"github.com/charmbracelet/colorprofile"
 	"github.com/charmbracelet/x/ansi"
 
-	"aicapture/internal/live"
-	"aicapture/internal/metrics"
+	"github.com/nlm/aicapture/internal/live"
+	"github.com/nlm/aicapture/internal/metrics"
 )
 
 func TestHomeShowsEveryRunningAgent(t *testing.T) {

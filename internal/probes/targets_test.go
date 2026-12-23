@@ -5,7 +5,7 @@ import (
 	"reflect"
 	"testing"
 
-	"aicapture/internal/config"
+	"github.com/nlm/aicapture/internal/config"
 )
 
 func absOf(t *testing.T, p string) string {

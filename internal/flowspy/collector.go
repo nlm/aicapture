@@ -9,8 +9,8 @@ import (
 	"sync"
 	"time"
 
-	"aicapture/internal/destinations"
-	"aicapture/internal/live"
+	"github.com/nlm/aicapture/internal/destinations"
+	"github.com/nlm/aicapture/internal/live"
 )
 
 const (

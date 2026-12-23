@@ -1,4 +1,4 @@
-module aicapture
+module github.com/nlm/aicapture
 
 go 1.26.8
 

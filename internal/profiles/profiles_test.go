@@ -4,7 +4,7 @@ import (
 	"os"
 	"testing"
 
-	"aicapture/internal/config"
+	"github.com/nlm/aicapture/internal/config"
 )
 
 type fakeLookup map[string]string

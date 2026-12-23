@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"aicapture/internal/ecapture"
+	"github.com/nlm/aicapture/internal/ecapture"
 )
 
 const h2ClientPreface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"

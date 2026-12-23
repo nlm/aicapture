@@ -12,7 +12,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/colorprofile"
 
-	"aicapture/internal/metrics"
+	"github.com/nlm/aicapture/internal/metrics"
 )
 
 type Options struct {

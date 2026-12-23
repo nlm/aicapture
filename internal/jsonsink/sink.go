@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"time"
 
-	"aicapture/internal/jsonl"
-	"aicapture/internal/metrics"
+	"github.com/nlm/aicapture/internal/jsonl"
+	"github.com/nlm/aicapture/internal/metrics"
 )
 
 const Schema = "aicapture.request.v1"

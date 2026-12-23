@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"time"
 
-	"aicapture/internal/jsonl"
-	"aicapture/internal/live"
+	"github.com/nlm/aicapture/internal/jsonl"
+	"github.com/nlm/aicapture/internal/live"
 )
 
 const Schema = "aicapture.traffic.v1"

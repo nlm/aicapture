@@ -9,8 +9,8 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"aicapture/internal/live"
-	"aicapture/internal/metrics"
+	"github.com/nlm/aicapture/internal/live"
+	"github.com/nlm/aicapture/internal/metrics"
 )
 
 var fixtureNow = time.Date(2026, 12, 22, 15, 4, 12, 0, time.Local)

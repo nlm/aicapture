@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"aicapture/internal/metrics"
+	"github.com/nlm/aicapture/internal/metrics"
 )
 
 func TestNewValidatesConfig(t *testing.T) {

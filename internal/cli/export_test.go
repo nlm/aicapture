@@ -14,13 +14,13 @@ import (
 	"testing/synctest"
 	"time"
 
-	"aicapture/internal/config"
-	"aicapture/internal/ecapture"
-	"aicapture/internal/eventsink"
-	"aicapture/internal/flowspy"
-	"aicapture/internal/live"
-	"aicapture/internal/metrics"
-	"aicapture/internal/profiles"
+	"github.com/nlm/aicapture/internal/config"
+	"github.com/nlm/aicapture/internal/ecapture"
+	"github.com/nlm/aicapture/internal/eventsink"
+	"github.com/nlm/aicapture/internal/flowspy"
+	"github.com/nlm/aicapture/internal/live"
+	"github.com/nlm/aicapture/internal/metrics"
+	"github.com/nlm/aicapture/internal/profiles"
 )
 
 func jsonLines(t *testing.T, text string) []map[string]any {

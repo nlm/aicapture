@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"aicapture/internal/config"
-	"aicapture/internal/profiles"
+	"github.com/nlm/aicapture/internal/config"
+	"github.com/nlm/aicapture/internal/profiles"
 )
 
 func resolvedSet(t *testing.T, cfg config.Config, lookup func(string) (string, error)) *profiles.Set {

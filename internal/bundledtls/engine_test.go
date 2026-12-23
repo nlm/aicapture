@@ -10,8 +10,8 @@ import (
 	"testing/synctest"
 	"time"
 
-	"aicapture/internal/ecapture"
-	"aicapture/internal/probes"
+	"github.com/nlm/aicapture/internal/ecapture"
+	"github.com/nlm/aicapture/internal/probes"
 )
 
 type fakeAttacher struct {

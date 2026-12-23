@@ -3,18 +3,30 @@
 Deferred polish and follow-up items from the v1 and agent observability
 implementation reviews are listed here for future iterations.
 
+## To research
+
+- **Reading Claude Code from the moment the TUI starts.** Connections that were
+  open before may not be readable, or not at once. To find out first:
+  - What is missed in practice? By design, an HTTP/1 connection is readable from
+    its next request, and an answer that is already streaming is missed. Check
+    this with real sessions, both idle and busy, and see whether Claude Code
+    keeps other connections, such as HTTP/2 ones, that stay unreadable.
+  - Can more be read without touching the connection, such as showing an answer
+    that is already streaming as a request with an unknown start?
+  - Only if that isn't enough: closing connections. It must not harm the
+    session, so never during a request, only idle connections, and only after
+    checking that Claude Code reconnects without an error or a lost message.
+    `--reset-connections` leaves Claude Code alone today, and doesn't check
+    whether a connection is idle.
+
 ## Deferred minors
 
 - **Parser warnings**: surface parser skip counts and unknown-kind warnings as
   periodic ops event rollups.
-- **Fuzz tests**: add fuzz targets for the eCapture record parser, SSE parser,
-  HTTP/1 chunked decoder, HTTP/2 frame/HPACK decoder, and metrics parsers.
 - **Unparsed map cleanup**: remove stale `unparsed` connection entries during
   `Sweep`/`Close` when `stream_end` never arrives.
 - **Shutdown drain**: drain remaining supervisor records without a shutdown
   race.
-- **HPACK settings**: honor peer `SETTINGS_HEADER_TABLE_SIZE` updates instead of
-  fixing HTTP/2 HPACK decoders at 4096 bytes.
 
 ## Traffic collector follow-ups
 
@@ -37,4 +49,3 @@ implementation reviews are listed here for future iterations.
 
 - Consider preflight verification for a pinned eCapture version range and probe
   symbol resolution once a validated eCapture range is established.
-- Add privileged BPF integration coverage in CI on a BTF-capable kernel.

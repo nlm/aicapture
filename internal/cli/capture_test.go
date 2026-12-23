@@ -18,12 +18,12 @@ import (
 	"testing"
 	"time"
 
-	"aicapture/internal/config"
-	"aicapture/internal/ecapture"
-	"aicapture/internal/flowspy"
-	"aicapture/internal/langfuse"
-	"aicapture/internal/metrics"
-	"aicapture/internal/profiles"
+	"github.com/nlm/aicapture/internal/config"
+	"github.com/nlm/aicapture/internal/ecapture"
+	"github.com/nlm/aicapture/internal/flowspy"
+	"github.com/nlm/aicapture/internal/langfuse"
+	"github.com/nlm/aicapture/internal/metrics"
+	"github.com/nlm/aicapture/internal/profiles"
 )
 
 type supervisorFn func(ctx context.Context, records chan<- ecapture.Record) error

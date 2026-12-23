@@ -9,10 +9,10 @@ import (
 	"sort"
 	"time"
 
-	"aicapture/internal/ecapture"
-	"aicapture/internal/httpstream"
-	"aicapture/internal/live"
-	"aicapture/internal/metrics"
+	"github.com/nlm/aicapture/internal/ecapture"
+	"github.com/nlm/aicapture/internal/httpstream"
+	"github.com/nlm/aicapture/internal/live"
+	"github.com/nlm/aicapture/internal/metrics"
 )
 
 const idleTimeout = 2 * time.Minute

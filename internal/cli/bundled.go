@@ -9,12 +9,12 @@ import (
 	"sync"
 	"time"
 
-	"aicapture/internal/bundledtls"
-	"aicapture/internal/config"
-	"aicapture/internal/ecapture"
-	"aicapture/internal/live"
-	"aicapture/internal/probes"
-	"aicapture/internal/profiles"
+	"github.com/nlm/aicapture/internal/bundledtls"
+	"github.com/nlm/aicapture/internal/config"
+	"github.com/nlm/aicapture/internal/ecapture"
+	"github.com/nlm/aicapture/internal/live"
+	"github.com/nlm/aicapture/internal/probes"
+	"github.com/nlm/aicapture/internal/profiles"
 )
 
 type statusRunner interface {

@@ -3,7 +3,7 @@ package metrics
 import (
 	"testing"
 
-	"aicapture/internal/httpstream"
+	"github.com/nlm/aicapture/internal/httpstream"
 )
 
 func TestSSEParserVariantBranches(t *testing.T) {

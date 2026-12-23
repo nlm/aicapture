@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"aicapture/internal/metrics"
+	"github.com/nlm/aicapture/internal/metrics"
 )
 
 func (s *Store) ListRequests(q Query) []metrics.Record {

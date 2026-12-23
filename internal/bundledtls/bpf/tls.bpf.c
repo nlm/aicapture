@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: MIT OR GPL-2.0-only
 //
 // Reads what programs pass to their own copy of a TLS library, and notes
 // which TCP connection each piece belongs to.
@@ -131,7 +131,7 @@ static void (*bpf_ringbuf_submit)(void *data, __u64 flags) = (void *)132;
 
 static long (*bpf_loop)(__u32 n, void *callback, void *ctx, __u64 flags) = (void *)181;
 
-char __license[] SEC("license") = "GPL";
+char __license[] SEC("license") = "Dual MIT/GPL";
 
 /* Programs seen using a hooked library; socket calls of others are ignored. */
 struct {

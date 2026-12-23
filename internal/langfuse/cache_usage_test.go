@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"aicapture/internal/metrics"
+	"github.com/nlm/aicapture/internal/metrics"
 )
 
 // Langfuse prices every usage key separately, so a cached token counted in

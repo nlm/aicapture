@@ -1,4 +1,5 @@
 /aicapture
+/aicapture.conf
 *.db
 *.db-wal
 *.db-shm

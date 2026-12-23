@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: MIT OR GPL-2.0-only
 //
 // Process-scoped socket flow tracing for aicapture's flow collector.
 //
@@ -219,7 +219,7 @@ static void *(*bpf_ringbuf_reserve)(void *ringbuf, __u64 size,
 static void (*bpf_ringbuf_submit)(void *data, __u64 flags) = (void *)132;
 static struct task_struct *(*bpf_get_current_task)(void) = (void *)35;
 
-char __license[] SEC("license") = "GPL";
+char __license[] SEC("license") = "Dual MIT/GPL";
 
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);

@@ -16,7 +16,7 @@ import (
 	"sync"
 	"time"
 
-	"aicapture/internal/metrics"
+	"github.com/nlm/aicapture/internal/metrics"
 )
 
 type Config struct {

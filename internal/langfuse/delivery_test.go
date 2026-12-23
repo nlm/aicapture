@@ -13,7 +13,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"aicapture/internal/metrics"
+	"github.com/nlm/aicapture/internal/metrics"
 )
 
 // fakeLangfuse answers each batch with what respond returns, without a

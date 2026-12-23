@@ -4,7 +4,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"aicapture/internal/config"
+	"github.com/nlm/aicapture/internal/config"
 )
 
 type Target struct {

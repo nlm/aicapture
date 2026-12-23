@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"aicapture/internal/config"
-	"aicapture/internal/httpstream"
+	"github.com/nlm/aicapture/internal/config"
+	"github.com/nlm/aicapture/internal/httpstream"
 )
 
 // lossRun feeds one streaming exchange to an extractor, 100 ms per event.

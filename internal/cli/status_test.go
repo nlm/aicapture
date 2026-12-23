@@ -4,10 +4,10 @@ import (
 	"os"
 	"testing"
 
-	"aicapture/internal/config"
-	"aicapture/internal/live"
-	"aicapture/internal/probes"
-	"aicapture/internal/profiles"
+	"github.com/nlm/aicapture/internal/config"
+	"github.com/nlm/aicapture/internal/live"
+	"github.com/nlm/aicapture/internal/probes"
+	"github.com/nlm/aicapture/internal/profiles"
 )
 
 type fakeProcForStatus struct{}

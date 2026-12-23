@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"aicapture/internal/metrics"
+	"github.com/nlm/aicapture/internal/metrics"
 )
 
 // sortOrders are what the s key goes through. The first is the default.

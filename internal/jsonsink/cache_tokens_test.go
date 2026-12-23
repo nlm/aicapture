@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"aicapture/internal/metrics"
+	"github.com/nlm/aicapture/internal/metrics"
 )
 
 func TestEncodeCacheTokens(t *testing.T) {

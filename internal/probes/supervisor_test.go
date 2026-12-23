@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"aicapture/internal/config"
-	"aicapture/internal/ecapture"
+	"github.com/nlm/aicapture/internal/config"
+	"github.com/nlm/aicapture/internal/ecapture"
 )
 
 type fakeProc struct {

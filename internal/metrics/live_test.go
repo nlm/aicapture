@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"aicapture/internal/httpstream"
+	"github.com/nlm/aicapture/internal/httpstream"
 )
 
 func TestLiveRequestShowsItsFirstToken(t *testing.T) {

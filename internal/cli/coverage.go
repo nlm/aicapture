@@ -5,10 +5,10 @@ import (
 	"sync"
 	"time"
 
-	"aicapture/internal/bundledtls"
-	"aicapture/internal/eventsink"
-	"aicapture/internal/live"
-	"aicapture/internal/profiles"
+	"github.com/nlm/aicapture/internal/bundledtls"
+	"github.com/nlm/aicapture/internal/eventsink"
+	"github.com/nlm/aicapture/internal/live"
+	"github.com/nlm/aicapture/internal/profiles"
 )
 
 // unreadableAfter is how long an agent has to talk to an inference API

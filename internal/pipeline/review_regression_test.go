@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"aicapture/internal/metrics"
+	"github.com/nlm/aicapture/internal/metrics"
 )
 
 func TestPipelineResponseBeforeRequestHeadersComplete(t *testing.T) {

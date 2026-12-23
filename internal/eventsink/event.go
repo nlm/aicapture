@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"time"
 
-	"aicapture/internal/jsonl"
+	"github.com/nlm/aicapture/internal/jsonl"
 )
 
 const Schema = "aicapture.event.v1"

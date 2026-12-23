@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"aicapture/internal/metrics"
+	"github.com/nlm/aicapture/internal/metrics"
 )
 
 func f64(v float64) *float64 { return &v }

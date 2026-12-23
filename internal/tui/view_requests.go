@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"aicapture/internal/metrics"
+	"github.com/nlm/aicapture/internal/metrics"
 )
 
 var requestColumns = []column{

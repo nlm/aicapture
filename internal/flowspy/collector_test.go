@@ -10,7 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"aicapture/internal/live"
+	"github.com/nlm/aicapture/internal/live"
 )
 
 func TestCollectorFlowLifecycleAndLoopbackDNS(t *testing.T) {

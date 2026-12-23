@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"aicapture/internal/live"
+	"github.com/nlm/aicapture/internal/live"
 )
 
 const (

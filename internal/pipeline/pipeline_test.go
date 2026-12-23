@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"aicapture/internal/ecapture"
-	"aicapture/internal/live"
-	"aicapture/internal/metrics"
+	"github.com/nlm/aicapture/internal/ecapture"
+	"github.com/nlm/aicapture/internal/live"
+	"github.com/nlm/aicapture/internal/metrics"
 )
 
 func rawRecord(at time.Time, conn, dir string, offset uint64, payload []byte) string {

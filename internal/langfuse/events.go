@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	"aicapture/internal/metrics"
+	"github.com/nlm/aicapture/internal/metrics"
 )
 
 const (

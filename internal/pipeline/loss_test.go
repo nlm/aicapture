@@ -6,10 +6,10 @@ import (
 	"testing"
 	"time"
 
-	"aicapture/internal/ecapture"
-	"aicapture/internal/httpstream"
-	"aicapture/internal/live"
-	"aicapture/internal/metrics"
+	"github.com/nlm/aicapture/internal/ecapture"
+	"github.com/nlm/aicapture/internal/httpstream"
+	"github.com/nlm/aicapture/internal/live"
+	"github.com/nlm/aicapture/internal/metrics"
 )
 
 // Losing one chunk used to leave every later request on the connection

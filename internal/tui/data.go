@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"aicapture/internal/live"
-	"aicapture/internal/metrics"
+	"github.com/nlm/aicapture/internal/live"
+	"github.com/nlm/aicapture/internal/metrics"
 )
 
 // DataSource is what the screens are drawn from. *live.Store is one.

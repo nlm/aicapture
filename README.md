@@ -50,9 +50,9 @@ You need:
 - Go 1.26.8 or newer, to build
 - root, or [a few capabilities](docs/deployment.md#ambient-capabilities-non-root)
 
-In the source directory:
-
 ```bash
+git clone https://github.com/nlm/aicapture
+cd aicapture
 go build -o aicapture ./cmd/aicapture
 sudo ./aicapture doctor
 sudo ./aicapture tui
@@ -163,4 +163,17 @@ go test ./...
 
 # tests that load eBPF programs into the kernel
 sudo AICAPTURE_BPF_INTEGRATION=1 go test ./internal/bundledtls ./internal/flowspy
+
+# can the latest releases of Claude Code, Codex and OpenCode still be read?
+scripts/check-agents.sh
+
+# look for inputs that break a parser
+go test ./internal/httpstream -run '^$' -fuzz FuzzReassembler -fuzztime 1m
 ```
+
+After changing an eBPF program (`internal/*/bpf/*.c`), run `go generate ./...`,
+which needs `clang` and `llvm-strip`.
+
+## License
+
+[MIT](LICENSE). The eBPF programs are also available under GPL-2.0.

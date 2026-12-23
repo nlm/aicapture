@@ -3,7 +3,7 @@ package main
 import (
 	"os"
 
-	"aicapture/internal/cli"
+	"github.com/nlm/aicapture/internal/cli"
 )
 
 func main() {

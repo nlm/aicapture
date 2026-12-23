@@ -11,8 +11,8 @@ import (
 	"syscall"
 	"time"
 
-	"aicapture/internal/ecapture"
-	"aicapture/internal/probes"
+	"github.com/nlm/aicapture/internal/ecapture"
+	"github.com/nlm/aicapture/internal/probes"
 )
 
 const scanInterval = 2 * time.Second

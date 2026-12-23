@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"aicapture/internal/live"
+	"github.com/nlm/aicapture/internal/live"
 )
 
 func TestEncodeTrafficSchema(t *testing.T) {

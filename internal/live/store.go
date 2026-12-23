@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"aicapture/internal/metrics"
+	"github.com/nlm/aicapture/internal/metrics"
 )
 
 // Classification values used by Flow.Classification.

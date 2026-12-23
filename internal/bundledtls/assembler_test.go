@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"aicapture/internal/ecapture"
+	"github.com/nlm/aicapture/internal/ecapture"
 )
 
 type feeder struct {

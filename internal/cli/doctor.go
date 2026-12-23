@@ -9,8 +9,8 @@ import (
 	"strconv"
 	"strings"
 
-	"aicapture/internal/config"
-	"aicapture/internal/profiles"
+	"github.com/nlm/aicapture/internal/config"
+	"github.com/nlm/aicapture/internal/profiles"
 )
 
 type CheckResult struct {

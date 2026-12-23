@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"aicapture/internal/config"
-	"aicapture/internal/httpstream"
+	"github.com/nlm/aicapture/internal/config"
+	"github.com/nlm/aicapture/internal/httpstream"
 )
 
 var testStart = time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)

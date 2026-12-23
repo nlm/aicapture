@@ -5,9 +5,9 @@ import (
 	"strings"
 	"testing"
 
-	"aicapture/internal/bundledtls"
-	"aicapture/internal/config"
-	"aicapture/internal/profiles"
+	"github.com/nlm/aicapture/internal/bundledtls"
+	"github.com/nlm/aicapture/internal/config"
+	"github.com/nlm/aicapture/internal/profiles"
 )
 
 func TestDoctorTellsHowEachAgentIsRead(t *testing.T) {

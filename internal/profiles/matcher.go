@@ -7,7 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	"aicapture/internal/config"
+	"github.com/nlm/aicapture/internal/config"
 )
 
 // ProcInfo is the subset of process metadata needed for attribution.

@@ -9,8 +9,8 @@ import (
 	"sort"
 	"strings"
 
-	"aicapture/internal/config"
-	"aicapture/internal/destinations"
+	"github.com/nlm/aicapture/internal/config"
+	"github.com/nlm/aicapture/internal/destinations"
 )
 
 // Resolved is an enabled profile with its name.

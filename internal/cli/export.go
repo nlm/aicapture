@@ -11,12 +11,12 @@ import (
 	"time"
 	"unicode"
 
-	"aicapture/internal/eventsink"
-	"aicapture/internal/jsonl"
-	"aicapture/internal/jsonsink"
-	"aicapture/internal/live"
-	"aicapture/internal/metrics"
-	"aicapture/internal/trafficsink"
+	"github.com/nlm/aicapture/internal/eventsink"
+	"github.com/nlm/aicapture/internal/jsonl"
+	"github.com/nlm/aicapture/internal/jsonsink"
+	"github.com/nlm/aicapture/internal/live"
+	"github.com/nlm/aicapture/internal/metrics"
+	"github.com/nlm/aicapture/internal/trafficsink"
 )
 
 const (

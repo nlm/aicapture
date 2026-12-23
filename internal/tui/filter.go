@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"aicapture/internal/metrics"
+	"github.com/nlm/aicapture/internal/metrics"
 )
 
 // filter holds words that must all match. agent:NAME matches exactly.

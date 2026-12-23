@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"aicapture/internal/httpstream"
+	"github.com/nlm/aicapture/internal/httpstream"
 )
 
 func TestResponseEventsBufferedUntilRequestRecognition(t *testing.T) {

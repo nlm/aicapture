@@ -14,7 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"aicapture/internal/httpstream"
+	"github.com/nlm/aicapture/internal/httpstream"
 )
 
 const (

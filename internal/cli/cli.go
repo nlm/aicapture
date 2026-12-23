@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,12 +18,12 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"aicapture/internal/config"
-	"aicapture/internal/eventsink"
-	"aicapture/internal/flowspy"
-	"aicapture/internal/live"
-	"aicapture/internal/profiles"
-	"aicapture/internal/tui"
+	"github.com/nlm/aicapture/internal/config"
+	"github.com/nlm/aicapture/internal/eventsink"
+	"github.com/nlm/aicapture/internal/flowspy"
+	"github.com/nlm/aicapture/internal/live"
+	"github.com/nlm/aicapture/internal/profiles"
+	"github.com/nlm/aicapture/internal/tui"
 )
 
 func usage(w io.Writer) {
@@ -42,12 +43,20 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	case "tui":
 		return runTUICmd(args[1:], stdout, stderr)
 	case "version":
-		fmt.Fprintln(stdout, "aicapture dev")
+		fmt.Fprintln(stdout, "aicapture", version())
 		return 0
 	default:
 		usage(stderr)
 		return 2
 	}
+}
+
+// version is the release, or for other builds the commit, if Go knows it.
+func version() string {
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return "dev"
 }
 
 func execRun(name string, args ...string) ([]byte, error) {

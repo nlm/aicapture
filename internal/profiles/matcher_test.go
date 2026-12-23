@@ -6,7 +6,7 @@ import (
 	"slices"
 	"testing"
 
-	"aicapture/internal/config"
+	"github.com/nlm/aicapture/internal/config"
 )
 
 type fakeProc map[int64]ProcInfo
