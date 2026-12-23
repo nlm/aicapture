@@ -21,6 +21,7 @@ const (
 	h2FrameContinuation = 0x9
 	h2FrameHeaderSize   = 9
 	h2MaxPlausibleFrame = 1 << 20
+	h2MaxHeaderTable    = 1 << 20
 
 	h2FlagEndStream  = 0x1
 	h2FlagEndHeaders = 0x4
@@ -95,10 +96,19 @@ func newHTTP2Conn(connID string, sink Sink) *http2Conn {
 	return &http2Conn{
 		connID:  connID,
 		sink:    sink,
-		reqDec:  hpack.NewDecoder(4096, nil),
-		respDec: hpack.NewDecoder(4096, nil),
+		reqDec:  newHeaderDecoder(),
+		respDec: newHeaderDecoder(),
 		streams: make(map[uint32]*h2Stream),
 	}
+}
+
+// newHeaderDecoder starts with the default table size. The header blocks say
+// when it changes. What the peer allowed is not checked, because its settings
+// may have been missed.
+func newHeaderDecoder() *hpack.Decoder {
+	d := hpack.NewDecoder(4096, nil)
+	d.SetAllowedMaxDynamicTableSize(h2MaxHeaderTable)
+	return d
 }
 
 func (c *http2Conn) setProbe(probe string) { c.probe = probe }
@@ -374,7 +384,9 @@ func (c *http2Conn) process(direction string, at time.Time) {
 		payload := b[9 : 9+length]
 		*bufp = b[9+length:]
 		if !c.handleFrame(direction, typ, flags, streamID, payload, at) {
-			*bufp = nil
+			if !c.closed { // a header block was lost, or the frames are out of step
+				c.breakConn(direction, 0, at)
+			}
 			return
 		}
 	}
@@ -516,20 +528,13 @@ func (c *http2Conn) handleFrame(direction string, typ, flags byte, streamID uint
 }
 
 func (c *http2Conn) finishHeaders(direction string, streamID uint32, block []byte, endStream bool, at time.Time) bool {
-	var dec **hpack.Decoder
+	dec := c.respDec
 	if direction == "request" {
-		dec = &c.reqDec
-	} else {
-		dec = &c.respDec
+		dec = c.reqDec
 	}
-	fields, err := (*dec).DecodeFull(block)
-	if c.headersMissing(direction, streamID) || c.loss(direction).doubt && (err != nil || !plausibleHeaders(direction, fields)) {
+	fields, err := dec.DecodeFull(block)
+	if err != nil || c.headersMissing(direction, streamID) || c.loss(direction).doubt && !plausibleHeaders(direction, fields) {
 		c.breakConn(direction, 0, at)
-		return false
-	}
-	if err != nil {
-		c.emitError(streamID, fmt.Errorf("http/2 hpack decode: %w", err), at)
-		*dec = hpack.NewDecoder(4096, nil)
 		return false
 	}
 	c.headersArrived(direction, streamID)
