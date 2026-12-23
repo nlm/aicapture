@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	maxRequestBody  = 1 << 20
+	maxRequestBody  = 1 << 20 // unless Options say otherwise
 	maxResponseBody = 8 << 20
 )
 
@@ -27,6 +27,7 @@ type Options struct {
 	EndpointPatterns   []string
 	DetectAnyModelJSON bool
 	CapturePayloads    bool
+	MaxRequestBody     int // bytes kept of each request, 1 MiB if 0
 }
 
 const maxRetiredExchanges = 4096
@@ -252,8 +253,9 @@ func (x *Extractor) handleRequestBodyChunk(ev httpstream.Event) []Record {
 	}
 	st.reqBytes += int64(ev.WireSize())
 	st.reqDecoded += int64(len(ev.Data))
-	if len(st.reqBuf) < maxRequestBody {
-		room := maxRequestBody - len(st.reqBuf)
+	// A small limit is only about what is kept: the model is still looked for.
+	if limit := max(x.opt.MaxRequestBody, maxRequestBody); len(st.reqBuf) < limit {
+		room := limit - len(st.reqBuf)
 		data := ev.Data
 		if len(data) > room {
 			data = data[:room]
@@ -326,10 +328,15 @@ func (x *Extractor) pending(exchangeID string, st *exchangeState) Record {
 		}
 	}
 	if x.opt.CapturePayloads {
-		rec.RequestPayload = bytes.Clone(st.reqBuf)
-		rec.RequestPayloadTruncated = st.reqDecoded > int64(len(st.reqBuf))
+		x.keepRequest(&rec, st)
 	}
 	return rec
+}
+
+func (x *Extractor) keepRequest(rec *Record, st *exchangeState) {
+	body := st.reqBuf[:min(len(st.reqBuf), cmp.Or(x.opt.MaxRequestBody, maxRequestBody))]
+	rec.RequestPayload = bytes.Clone(body)
+	rec.RequestPayloadTruncated = st.reqDecoded > int64(len(body))
 }
 
 func milliseconds(d time.Duration) float64 { return d.Seconds() * 1000 }
@@ -572,9 +579,8 @@ func (x *Extractor) finalize(exchangeID string, st *exchangeState, endAt time.Ti
 		StopReason:        st.stopReason,
 	}
 	if x.opt.CapturePayloads {
-		rec.RequestPayload = append([]byte(nil), st.reqBuf...)
+		x.keepRequest(&rec, st)
 		rec.ResponsePayload = append([]byte(nil), st.respBuf...)
-		rec.RequestPayloadTruncated = st.reqDecoded > int64(len(st.reqBuf))
 		rec.ResponsePayloadTruncated = st.respDecoded > int64(len(st.respBuf))
 	}
 	captureErr := st.captureError()

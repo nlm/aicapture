@@ -112,9 +112,11 @@ func (m Model) messageLines(r metrics.Record, width int) (out []line) {
 	messages, earlier, ok := readRequest(r.RequestPayload)
 	switch {
 	case !ok && r.RequestPayloadTruncated:
-		out = append(out, dim("The request is too long to keep whole, so its messages aren't shown."), nil)
+		out = append(out, dim("The request is too long to keep whole, so its messages aren't shown (--max-request-body raises the limit)."), nil)
+	case !ok && len(r.RequestPayload) == 0:
+		out = append(out, dim("The request's messages aren't shown, because its body couldn't be read."), nil)
 	case !ok:
-		out = append(out, dim("The request is in a format that aicapture doesn't know (v shows it)."), nil)
+		out = append(out, dim("The request's messages aren't shown, because aicapture doesn't know their format (v shows it)."), nil)
 	case earlier > 0:
 		out = append(out, dim(fmt.Sprintf("%s before this (v shows them)", count(earlier, "message"))), nil)
 	}

@@ -579,3 +579,24 @@ func TestOpsLineIsSafeOnATerminal(t *testing.T) {
 		t.Fatalf("line = %q", line)
 	}
 }
+
+func TestMaxRequestBodyReachesTheRecords(t *testing.T) {
+	cfg, set, matcher := testCaptureConfig(t)
+	cfg.CapturePayloads, cfg.MaxRequestBody = true, 10
+	reqRec, respRec := exchangeRecords(time.Now().Add(-time.Second))
+	ctx, cancel := context.WithCancel(context.Background())
+	fake := supervisorFn(func(runCtx context.Context, records chan<- ecapture.Record) error {
+		records <- reqRec
+		records <- respRec
+		cancel()
+		<-runCtx.Done()
+		return nil
+	})
+	sink := &recordSink{}
+	if err := runCaptureLoop(ctx, cfg, set, matcher, fake, sink, captureHooks{}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.records) != 1 || len(sink.records[0].RequestPayload) != 10 {
+		t.Fatalf("records = %+v", sink.records)
+	}
+}

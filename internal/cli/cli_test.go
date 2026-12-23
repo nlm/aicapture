@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"github.com/nlm/aicapture/internal/config"
 	"os"
 	"path/filepath"
 	"strings"
@@ -260,7 +261,7 @@ func TestTUICapturePayloadsFlagAndConfigReachModel(t *testing.T) {
 	if cfg.CapturePayloads {
 		t.Fatal("capture_payloads should default to false")
 	}
-	applyTUIOverrides(&cfg, parsed.resetConnections, parsed.capturePayloads)
+	applyTUIOverrides(&cfg, parsed)
 	opts := tuiModelOptions(cfg, parsed.since, parsed.mode)
 	if !opts.CapturePayloads || opts.Mode != tuiModeAll || opts.Since != 15*time.Minute {
 		t.Fatalf("flag did not reach tui options: %+v", opts)
@@ -274,7 +275,7 @@ func TestTUICapturePayloadsFlagAndConfigReachModel(t *testing.T) {
 	if code != 0 || parsed.capturePayloads {
 		t.Fatalf("parse without flag: code=%d parsed=%+v stderr=%q", code, parsed, stderr.String())
 	}
-	applyTUIOverrides(&cfg, parsed.resetConnections, parsed.capturePayloads)
+	applyTUIOverrides(&cfg, parsed)
 	opts = tuiModelOptions(cfg, parsed.since, parsed.mode)
 	if !opts.CapturePayloads || opts.Mode != "inference" || opts.Since != time.Hour {
 		t.Fatalf("config capture_payloads did not reach tui options: %+v", opts)
@@ -288,8 +289,40 @@ func TestTUICapturePayloadsFlagAndConfigReachModel(t *testing.T) {
 	if code != 0 || parsed.capturePayloads {
 		t.Fatalf("parse defaults: code=%d parsed=%+v stderr=%q", code, parsed, stderr.String())
 	}
-	applyTUIOverrides(&cfg, parsed.resetConnections, parsed.capturePayloads)
+	applyTUIOverrides(&cfg, parsed)
 	if opts = tuiModelOptions(cfg, parsed.since, parsed.mode); opts.CapturePayloads {
 		t.Fatal("capture_payloads should stay false without config or flag")
+	}
+}
+
+func TestMaxRequestBodyFlag(t *testing.T) {
+	limit := func(conf string, args ...string) config.Size {
+		t.Helper()
+		var stderr bytes.Buffer
+		parsed, code := parseTUIArgs(args, &stderr)
+		if code != 0 {
+			t.Fatalf("%q: %s", args, stderr.String())
+		}
+		cfg, _, _, err := prepareTUI(writeCLIConfig(t, conf), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		applyTUIOverrides(&cfg, parsed)
+		return cfg.MaxRequestBody
+	}
+	if got := limit(""); got != 1<<20 {
+		t.Errorf("default: %d", got)
+	}
+	if got := limit("max_request_body = \"2MiB\"\n"); got != 2<<20 {
+		t.Errorf("config: %d", got)
+	}
+	if got := limit("max_request_body = \"2MiB\"\n", "--max-request-body", "8MiB"); got != 8<<20 {
+		t.Errorf("flag: %d", got)
+	}
+	for _, command := range []string{"tui", "capture"} {
+		var stdout, stderr bytes.Buffer
+		if code := Run([]string{command, "--max-request-body", "1GiB"}, &stdout, &stderr); code != 2 || !strings.Contains(stderr.String(), "64MiB") {
+			t.Errorf("%s: exit %d, %s", command, code, stderr.String())
+		}
 	}
 }

@@ -28,8 +28,10 @@ type Config struct {
 	Verbose            bool               `toml:"verbose"`
 	ResetConnections   bool               `toml:"reset_connections"`
 	CapturePayloads    bool               `toml:"capture_payloads"`
-	Sink               string             `toml:"sink"`
-	Langfuse           Langfuse           `toml:"langfuse"`
+	// MaxRequestBody is how much is read and kept of each request body.
+	MaxRequestBody Size     `toml:"max_request_body"`
+	Sink           string   `toml:"sink"`
+	Langfuse       Langfuse `toml:"langfuse"`
 	// Destinations labels hosts, each with everything below it.
 	Destinations map[string]string `toml:"destinations"`
 }
@@ -166,6 +168,7 @@ func Defaults() Config {
 		EndpointPatterns: append([]string(nil), defaultEndpointPatterns...),
 		Profiles:         defaultProfiles(),
 		EcapBin:          "ecapture",
+		MaxRequestBody:   defaultMaxRequestBody,
 		Sink:             SinkJSON,
 	}
 }

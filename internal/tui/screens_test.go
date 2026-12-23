@@ -308,3 +308,24 @@ func TestHealthNamesUnknownEndpoints(t *testing.T) {
 		t.Errorf("listed %d times", n)
 	}
 }
+
+func TestTooLongRequestNamesTheFlag(t *testing.T) {
+	s := live.New(live.Options{Now: func() time.Time { return fixtureNow }})
+	r := finished("long", "claude", "claude-opus-5-6", "15:03:00", 1, 2, 10, 0, 10)
+	r.RequestPayload, r.RequestPayloadTruncated = []byte(anthropicRequest[:50]), true
+	s.Save(r)
+	open(t, s, Options{CapturePayloads: true}, 120, 45).press("2", "enter").shows("--max-request-body")
+}
+
+func TestUnreadableRequestSaysWhatIsMissing(t *testing.T) {
+	for body, want := range map[string]string{
+		"":              "The request's messages aren't shown, because its body couldn't be read.",
+		`{"unknown":1}`: "The request's messages aren't shown, because aicapture doesn't know their format (v shows it).",
+	} {
+		s := live.New(live.Options{Now: func() time.Time { return fixtureNow }})
+		r := finished("odd", "claude", "claude-opus-5-6", "15:03:00", 1, 2, 10, 0, 10)
+		r.RequestPayload, r.ResponsePayload = []byte(body), []byte(anthropicStream)
+		s.Save(r)
+		open(t, s, Options{CapturePayloads: true}, 120, 45).press("2", "enter").shows(want, "I'll check how the client is built")
+	}
+}

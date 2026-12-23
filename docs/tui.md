@@ -28,6 +28,10 @@ The pictures on this page show made-up example data.
 - `--capture-payloads`: keep requests and responses in memory, so that a
   request's page can show its messages. Headers are never kept, and nothing of
   it is exported.
+- `--max-request-body SIZE`: how much of each request body to read, `1MiB` by
+  default and up to `64MiB`. Raise it if the messages of long conversations
+  aren't shown. All kept bodies together take up to 64 MiB, and the oldest are
+  dropped first, so longer ones leave room for fewer requests.
 
 ## Screens
 

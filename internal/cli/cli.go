@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"flag"
 	"fmt"
@@ -238,6 +239,7 @@ type tuiArgs struct {
 	since            time.Duration
 	resetConnections bool
 	capturePayloads  bool
+	maxRequestBody   config.Size // 0 if not given
 }
 
 func parseTUIArgs(args []string, stderr io.Writer) (tuiArgs, int) {
@@ -250,6 +252,7 @@ func parseTUIArgs(args []string, stderr io.Writer) (tuiArgs, int) {
 	sinceStr := fs.String("since", "15m", "initial time window")
 	resetConnections := fs.Bool("reset-connections", false, resetConnectionsUsage)
 	capturePayloads := fs.Bool("capture-payloads", false, "capture request/response payloads in memory for the request detail view")
+	maxRequestBody := maxRequestBodyFlag(fs)
 	if err := fs.Parse(args); err != nil {
 		return tuiArgs{}, 2
 	}
@@ -270,14 +273,16 @@ func parseTUIArgs(args []string, stderr io.Writer) (tuiArgs, int) {
 		since:            since,
 		resetConnections: *resetConnections,
 		capturePayloads:  *capturePayloads,
+		maxRequestBody:   *maxRequestBody,
 	}, 0
 }
 
-func applyTUIOverrides(cfg *config.Config, resetConnections, capturePayloads bool) {
-	if resetConnections {
+func applyTUIOverrides(cfg *config.Config, args tuiArgs) {
+	cfg.MaxRequestBody = cmp.Or(args.maxRequestBody, cfg.MaxRequestBody)
+	if args.resetConnections {
 		cfg.ResetConnections = true
 	}
-	if capturePayloads {
+	if args.capturePayloads {
 		cfg.CapturePayloads = true
 	}
 }
@@ -296,7 +301,7 @@ func runTUICmd(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "aicapture tui: %v\n", err)
 		return 1
 	}
-	applyTUIOverrides(&cfg, parsed.resetConnections, parsed.capturePayloads)
+	applyTUIOverrides(&cfg, parsed)
 	mode := parsed.mode
 	since := parsed.since
 	liveStore := live.New(live.Options{MaxAge: 24 * time.Hour})

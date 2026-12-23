@@ -36,6 +36,9 @@ sudo aicapture capture --sink langfuse --config /etc/aicapture/config.toml --lan
 - `--reset-connections`: close the connections of Codex and of Go agents that
   were [already running](configuration.md#agents-that-were-already-running), so
   that they reconnect and can be read. Requests in progress are aborted.
+- `--max-request-body SIZE`: how much of each request body to read, `1MiB` by
+  default and up to `64MiB`. Bodies are never exported; this only matters for
+  the model of longer requests, which is otherwise taken from the answer.
 
 `capture --mode inference` (the default) starts the configured eCapture probes
 and runs the inference record pipeline into the selected sink. With

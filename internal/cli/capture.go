@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -117,6 +118,14 @@ func (discardTrafficSink) Emit(live.Flow)              {}
 func (discardTrafficSink) Done() <-chan struct{}       { return nil }
 func (discardTrafficSink) Close(context.Context) error { return nil }
 
+// maxRequestBodyFlag returns 0 if the flag isn't used.
+func maxRequestBodyFlag(fs *flag.FlagSet) *config.Size {
+	size := new(config.Size)
+	fs.Func("max-request-body", "how much to read of each request body, such as 512KiB or 4MiB, up to 64MiB (default "+config.Defaults().MaxRequestBody.String()+")",
+		func(s string) error { return size.UnmarshalText([]byte(s)) })
+	return size
+}
+
 func runCaptureCmd(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("capture", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -130,6 +139,7 @@ func runCaptureCmd(args []string, stdout, stderr io.Writer) int {
 	verbose := fs.Bool("verbose", false, "print probe/ops diagnostics to stderr")
 	fs.BoolVar(verbose, "v", false, "shorthand for --verbose")
 	resetConnections := fs.Bool("reset-connections", false, resetConnectionsUsage)
+	maxRequestBody := maxRequestBodyFlag(fs)
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -155,6 +165,7 @@ func runCaptureCmd(args []string, stdout, stderr io.Writer) int {
 	if *resetConnections {
 		cfg.ResetConnections = true
 	}
+	cfg.MaxRequestBody = cmp.Or(*maxRequestBody, cfg.MaxRequestBody)
 	if err := cfg.ValidateSink(); err != nil {
 		fmt.Fprintf(stderr, "aicapture capture: %v\n", err)
 		return 1
@@ -521,6 +532,7 @@ func runCaptureLoop(ctx context.Context, cfg config.Config, set *profiles.Set, m
 			EndpointPatterns:   endpoints,
 			DetectAnyModelJSON: cfg.DetectAnyModelJSON,
 			CapturePayloads:    cfg.CapturePayloads,
+			MaxRequestBody:     int(cfg.MaxRequestBody),
 		}
 	}
 	attribute := func(pid int64, pname string) string {
@@ -535,6 +547,7 @@ func runCaptureLoop(ctx context.Context, cfg config.Config, set *profiles.Set, m
 			EndpointPatterns:   cfg.EndpointPatterns,
 			DetectAnyModelJSON: cfg.DetectAnyModelJSON,
 			CapturePayloads:    cfg.CapturePayloads,
+			MaxRequestBody:     int(cfg.MaxRequestBody),
 		},
 		Attribute:  attribute,
 		MetricsFor: metricsFor,

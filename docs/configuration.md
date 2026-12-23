@@ -40,6 +40,11 @@ reset_connections = false
 # payloads are never written to JSONL or sent to Langfuse. Off by default.
 capture_payloads = false
 
+# How much is read of each request body (same as --max-request-body): a number of
+# bytes, or KiB or MiB, up to 64MiB. A longer request is still recorded, but its
+# messages aren't shown, and its model is only known from the answer.
+max_request_body = "1MiB"
+
 # Also recognize any POST JSON request whose body has a "model" string.
 detect_any_model_json = false
 

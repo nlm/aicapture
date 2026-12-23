@@ -218,3 +218,42 @@ func TestExtractorCapturesSSEPayload(t *testing.T) {
 		t.Fatalf("SSE response payload = %q, want %q", final.ResponsePayload, raw)
 	}
 }
+
+func TestMaxRequestBody(t *testing.T) {
+	body := []byte(`{"model":"m1","input":"` + strings.Repeat("x", 2<<20) + `"}`)
+	for _, c := range []struct {
+		limit, kept int
+		model       string // while waiting for the answer
+	}{
+		{0, 1 << 20, ""},
+		{4 << 20, len(body), "m1"},
+		{10, 10, ""},
+	} {
+		x := NewExtractor(Options{CapturePayloads: true, MaxRequestBody: c.limit, EndpointPatterns: []string{"/v1/chat/completions"}})
+		at := time.Unix(1000, 0)
+		chunk := makeEvent(httpstream.EventRequestBodyChunk, "e1", at)
+		chunk.Data = body
+		recs := handleAll(x, reqHeaders(at, "POST", "/v1/chat/completions", "api.openai.com"), chunk, reqBodyComplete(at),
+			respHeaders(at, 200, "application/json"), respBodyComplete(at))
+		if len(recs) != 2 {
+			t.Fatalf("limit %d: %d records", c.limit, len(recs))
+		}
+		if recs[0].Model != c.model {
+			t.Errorf("limit %d: model %q, want %q", c.limit, recs[0].Model, c.model)
+		}
+		for _, r := range recs {
+			if len(r.RequestPayload) != c.kept || r.RequestPayloadTruncated != (c.kept < len(body)) {
+				t.Errorf("limit %d: kept %d, truncated %v", c.limit, len(r.RequestPayload), r.RequestPayloadTruncated)
+			}
+		}
+	}
+	// A small limit is about what is kept, and doesn't hide the model.
+	x := NewExtractor(Options{CapturePayloads: true, MaxRequestBody: 10, EndpointPatterns: []string{"/v1/chat/completions"}})
+	at := time.Unix(1000, 0)
+	chunk := makeEvent(httpstream.EventRequestBodyChunk, "e1", at)
+	chunk.Data = []byte(`{"model":"m1","input":"hello"}`)
+	recs := handleAll(x, reqHeaders(at, "POST", "/v1/chat/completions", "api.openai.com"), chunk, reqBodyComplete(at))
+	if len(recs) != 1 || recs[0].Model != "m1" || string(recs[0].RequestPayload) != `{"model":"` || !recs[0].RequestPayloadTruncated {
+		t.Errorf("got %+v", recs)
+	}
+}
