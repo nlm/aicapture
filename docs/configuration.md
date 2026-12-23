@@ -35,6 +35,10 @@ verbose = false
 # requests.
 reset_connections = false
 
+# Started as root, capture and tui continue as nobody with only the capabilities
+# they need. This turns it off (same as --keep-root).
+keep_root = false
+
 # Opt-in: capture request/response payload bodies in the TUI's in-memory live
 # store (same as tui --capture-payloads). Headers are never captured, and
 # payloads are never written to JSONL or sent to Langfuse. Off by default.

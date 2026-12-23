@@ -21,6 +21,7 @@ type CheckResult struct {
 }
 
 type DoctorEnv struct {
+	NeedsSysAdmin bool // to attach probes
 	UID           int
 	CapEff        uint64
 	Stat          func(string) (os.FileInfo, error)
@@ -129,6 +130,21 @@ func RunChecks(cfg config.Config, set *profiles.Set, env DoctorEnv) []CheckResul
 		} else {
 			results = append(results, CheckResult{Name: "capabilities", Required: true, OK: false, Detail: "missing " + strings.Join(missing, ", ")})
 		}
+	}
+
+	if env.NeedsSysAdmin && env.UID != 0 {
+		r := CheckResult{Name: "perf_event_paranoid", OK: env.CapEff&(1<<21) != 0, Detail: "above 2, and CAP_SYS_ADMIN is there"}
+		if !r.OK {
+			r.Detail = "kernel.perf_event_paranoid is above 2, so reading requests also needs CAP_SYS_ADMIN"
+		}
+		results = append(results, r)
+	}
+
+	const tracefsPath = "/sys/kernel/tracing/events/sched/sched_process_exec/id"
+	if _, err := stat(tracefsPath); err != nil {
+		results = append(results, CheckResult{Name: "tracefs", Detail: err.Error() + ": the traffic collector needs it (add CAP_DAC_READ_SEARCH if only root may read it)"})
+	} else {
+		results = append(results, CheckResult{Name: "tracefs", OK: true, Detail: "readable"})
 	}
 
 	const btfPath = "/sys/kernel/btf/vmlinux"

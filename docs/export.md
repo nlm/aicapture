@@ -39,6 +39,7 @@ sudo aicapture capture --sink langfuse --config /etc/aicapture/config.toml --lan
 - `--max-request-body SIZE`: how much of each request body to read, `1MiB` by
   default and up to `64MiB`. Bodies are never exported; this only matters for
   the model of longer requests, which is otherwise taken from the answer.
+- `--keep-root`: don't [give up root](deployment.md#giving-up-root) at the start.
 
 `capture --mode inference` (the default) starts the configured eCapture probes
 and runs the inference record pipeline into the selected sink. With

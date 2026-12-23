@@ -332,13 +332,16 @@ reported. Langfuse gets requests only; connections and events go to JSON lines.
 - Langfuse keys are read only from the environment.
 
 aicapture itself needs root or strong capabilities, because it can read what
-other programs encrypt. Treat access to it accordingly.
+other programs encrypt. Treat access to it accordingly. Started as root, it
+[gives up most of that](deployment.md#giving-up-root) before it looks at any
+traffic.
 
 ## Where to find it in the code
 
 | Package | What it does |
 | --- | --- |
 | `internal/cli` | commands, and how the parts are put together |
+| `internal/privdrop` | gives up root |
 | `internal/config`, `internal/profiles` | settings; matching processes to agents |
 | `internal/probes`, `internal/ecapture` | runs eCapture, restarts it, and reads its output |
 | `internal/bundledtls` | finds and hooks TLS libraries inside programs |

@@ -28,6 +28,8 @@ type Config struct {
 	Verbose            bool               `toml:"verbose"`
 	ResetConnections   bool               `toml:"reset_connections"`
 	CapturePayloads    bool               `toml:"capture_payloads"`
+	// KeepRoot turns off that a capture gives up root when it starts.
+	KeepRoot bool `toml:"keep_root"`
 	// MaxRequestBody is how much is read and kept of each request body.
 	MaxRequestBody Size     `toml:"max_request_body"`
 	Sink           string   `toml:"sink"`

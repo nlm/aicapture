@@ -6,7 +6,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# Either run as root (User=root with no AmbientCapabilities), or as an
+# Either run as root (User=root with no AmbientCapabilities; it then continues as
+# nobody with only the capabilities it needs), or as an
 # unprivileged user with the ambient capabilities below. Ambient capabilities
 # are inherited by the child ecapture probe processes; plain setcap on the
 # aicapture binary alone does not work.
@@ -24,7 +25,11 @@ ExecStart=/usr/local/bin/aicapture capture --config /etc/aicapture/config.toml
 Restart=on-failure
 RestartSec=5
 
-AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_SYS_PTRACE CAP_NET_ADMIN
+AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_SYS_PTRACE CAP_NET_ADMIN CAP_DAC_READ_SEARCH
+# Where `sysctl kernel.perf_event_paranoid` is above 2 (Ubuntu, Debian), attaching
+# probes needs this one as well:
+# AmbientCapabilities=CAP_SYS_ADMIN
+NoNewPrivileges=true
 # Raise the memlock limit for the in-process eBPF flow collector.
 LimitMEMLOCK=infinity
 ConfigurationDirectory=aicapture

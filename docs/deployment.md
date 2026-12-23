@@ -8,7 +8,7 @@
   `ecapture <module> --model text --text-source pcapng --text-raw`.
   The `tls`, `gotls`, and `gnutls` modules are supported for v1.
 - Capture privileges: run `capture` or `tui` as root, or grant the service
-  `CAP_BPF CAP_PERFMON CAP_SYS_PTRACE CAP_NET_ADMIN` (kernel 5.8+).
+  [the capabilities below](#ambient-capabilities-non-root) (kernel 5.8+).
 - Built-in probes for Claude Code, OpenCode and Codex: x86-64 and Linux 5.17 or
   newer. Elsewhere the rest works without them.
 - Traffic audit collector: Linux kernel 5.8+ with readable kernel BTF at
@@ -40,14 +40,43 @@ To run as root instead, remove `User=`, `Group=`, and `AmbientCapabilities=` fro
 the unit and point `--config` at the root default
 (`/etc/aicapture/config.toml`).
 
+## Giving up root
+
+Started as root, `capture` and `tui` first read their settings and then start
+themselves again as the user `nobody`, before they look at any traffic. eCapture
+runs the same way. What they keep are the capabilities below, because agents
+that start later need new probes. So if captured data ever exploited a bug in
+aicapture, it would
+
+- not be root: it couldn't write files of root or of any other user, load kernel
+  modules, or become another user;
+- not be able to debug other processes or write to their memory, or to mount
+  file systems or enter containers: these system calls are blocked, also for
+  child processes;
+- still be able to read files and network traffic, use the network, and load
+  eBPF programs.
+
+That last point is a real limit. eBPF is powerful, above all together with
+`CAP_SYS_ADMIN`, so this makes an attack much harder, but isn't a complete
+sandbox.
+
+`--keep-root`, or `keep_root = true`, turns it off. That is needed if eCapture or
+an agent can only be executed by its owner. If root can't be given up, for
+example in some containers, aicapture says so and carries on as root.
+
 ## Ambient capabilities (non-root)
 
 To run as a dedicated unprivileged `aicapture` user, grant capabilities on the
 systemd unit:
 
 ```ini
-AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_SYS_PTRACE CAP_NET_ADMIN
+AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_SYS_PTRACE CAP_NET_ADMIN CAP_DAC_READ_SEARCH
 ```
+
+Add `CAP_SYS_ADMIN` if `sysctl kernel.perf_event_paranoid` shows more than 2, as
+on Ubuntu and Debian: there, only that lets a program attach probes. Without
+`CAP_DAC_READ_SEARCH` the traffic collector can't start where only root can read
+`/sys/kernel/tracing`. `doctor` checks both.
 
 Ambient capabilities are inherited by child `ecapture` processes. Setting file
 capabilities only on the `aicapture` binary with `setcap` is not supported

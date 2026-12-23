@@ -12,6 +12,15 @@ compressed, and can't be decompressed without its beginning. Closing
 connections would not help: on an idle one nothing is missed, and on a busy one
 it would abort the answer.
 
+## Less privilege
+
+- **Separate the parsers**: a small process keeps the capabilities, attaches
+  probes and passes on raw data; another one without any parses, displays and
+  exports. Today one process does both, so a bug in a parser still gets
+  [the remaining capabilities](deployment.md#giving-up-root).
+- **Attach without perf events**: `uprobe_multi` links (Linux 6.6) may not need
+  `CAP_SYS_ADMIN` on Ubuntu and Debian. eCapture would still need it.
+
 ## Deferred minors
 
 - **Parser warnings**: surface parser skip counts and unknown-kind warnings as

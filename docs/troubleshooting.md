@@ -45,9 +45,10 @@ in parentheses are codes from the log.
   `ecapture tls --help` advertises `--text-source` and `--text-raw` and that the
   binary is the v2-compatible build. `capture` still attempts to run if the
   check fails, but capture will not work without these flags.
-- **Permission errors**: run `capture` or `tui` as root or with the four
-  ambient capabilities listed above; `doctor` shows missing capabilities for
-  non-root users.
+- **Permission errors**: run `capture` or `tui` as root or with the
+  [ambient capabilities](deployment.md#ambient-capabilities-non-root); `doctor`
+  shows which are missing. If it only fails since aicapture
+  [gives up root](deployment.md#giving-up-root), try `--keep-root`.
 - **Traffic collector failure / doctor `btf` or `kernel` failure**: the flow
   collector requires Linux kernel 5.8+ and readable kernel BTF at
   `/sys/kernel/btf/vmlinux`. `capture --mode traffic` exits non-zero on BPF

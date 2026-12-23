@@ -140,6 +140,7 @@ func runCaptureCmd(args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(verbose, "v", false, "shorthand for --verbose")
 	resetConnections := fs.Bool("reset-connections", false, resetConnectionsUsage)
 	maxRequestBody := maxRequestBodyFlag(fs)
+	keepRoot := fs.Bool("keep-root", false, keepRootUsage)
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -166,6 +167,7 @@ func runCaptureCmd(args []string, stdout, stderr io.Writer) int {
 		cfg.ResetConnections = true
 	}
 	cfg.MaxRequestBody = cmp.Or(*maxRequestBody, cfg.MaxRequestBody)
+	cfg.KeepRoot = cfg.KeepRoot || *keepRoot
 	if err := cfg.ValidateSink(); err != nil {
 		fmt.Fprintf(stderr, "aicapture capture: %v\n", err)
 		return 1
@@ -187,6 +189,7 @@ func runCaptureCmd(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "aicapture capture: %v\n", err)
 		return 1
 	}
+	giveUpRoot(cfg, "capture", *configPath, args, stderr)
 	matcher := profiles.NewMatcher(set, profiles.ProcFS{})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

@@ -23,6 +23,7 @@ import (
 	"github.com/nlm/aicapture/internal/eventsink"
 	"github.com/nlm/aicapture/internal/flowspy"
 	"github.com/nlm/aicapture/internal/live"
+	"github.com/nlm/aicapture/internal/privdrop"
 	"github.com/nlm/aicapture/internal/profiles"
 	"github.com/nlm/aicapture/internal/tui"
 )
@@ -168,6 +169,7 @@ func runDoctorCmd(args []string, stdout, stderr io.Writer) int {
 	env := DoctorEnv{
 		UID:           os.Geteuid(),
 		CapEff:        capEff,
+		NeedsSysAdmin: privdrop.NeedsSysAdmin(),
 		Stat:          os.Stat,
 		LookPath:      exec.LookPath,
 		Interfaces:    listInterfaceNames(),
@@ -240,6 +242,7 @@ type tuiArgs struct {
 	resetConnections bool
 	capturePayloads  bool
 	maxRequestBody   config.Size // 0 if not given
+	keepRoot         bool
 }
 
 func parseTUIArgs(args []string, stderr io.Writer) (tuiArgs, int) {
@@ -253,6 +256,7 @@ func parseTUIArgs(args []string, stderr io.Writer) (tuiArgs, int) {
 	resetConnections := fs.Bool("reset-connections", false, resetConnectionsUsage)
 	capturePayloads := fs.Bool("capture-payloads", false, "capture request/response payloads in memory for the request detail view")
 	maxRequestBody := maxRequestBodyFlag(fs)
+	keepRoot := fs.Bool("keep-root", false, keepRootUsage)
 	if err := fs.Parse(args); err != nil {
 		return tuiArgs{}, 2
 	}
@@ -274,11 +278,13 @@ func parseTUIArgs(args []string, stderr io.Writer) (tuiArgs, int) {
 		resetConnections: *resetConnections,
 		capturePayloads:  *capturePayloads,
 		maxRequestBody:   *maxRequestBody,
+		keepRoot:         *keepRoot,
 	}, 0
 }
 
 func applyTUIOverrides(cfg *config.Config, args tuiArgs) {
 	cfg.MaxRequestBody = cmp.Or(args.maxRequestBody, cfg.MaxRequestBody)
+	cfg.KeepRoot = cfg.KeepRoot || args.keepRoot
 	if args.resetConnections {
 		cfg.ResetConnections = true
 	}
@@ -302,6 +308,7 @@ func runTUICmd(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	applyTUIOverrides(&cfg, parsed)
+	rootWarning := giveUpRoot(cfg, "tui", parsed.configPath, args, stderr)
 	mode := parsed.mode
 	since := parsed.since
 	liveStore := live.New(live.Options{MaxAge: 24 * time.Hour})
@@ -316,6 +323,9 @@ func runTUICmd(args []string, stdout, stderr io.Writer) int {
 	onOps := func(ev live.OpEvent) {
 		liveStore.AddOp(ev)
 		coverage.op(ev)
+	}
+	if rootWarning != "" {
+		onOps(live.OpEvent{Time: time.Now(), Level: "warn", Probe: "watch", Code: "root_kept", Message: rootWarning})
 	}
 	recheck := make(chan struct{}, 1)
 	flowEnabled := mode != tuiModeInference
