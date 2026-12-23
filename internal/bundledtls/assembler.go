@@ -173,10 +173,10 @@ func (a *assembler) data(ev event) {
 		a.sessions[key] = s
 	}
 	joined := s.seen
-	restarted := ev.offset == 0 && s.seen > 0 // the kernel has forgotten it
-	if restarted {
-		joined = 0
-	}
+	// The kernel counts from zero again if it has forgotten the session. The
+	// very first piece can be lost.
+	restarted := ev.offset < s.start || ev.offset == 0 && s.seen > 0
+	joined = min(joined, ev.offset)
 	s.seen = ev.offset + uint64(ev.size)
 	s.lastUse = ev.at
 	conn := a.connectionFor(ev, s)

@@ -128,6 +128,26 @@ func TestSessionForgottenByTheKernel(t *testing.T) {
 	f.want(t, "1 request@0 GET /a", "1 response@0 one", "1 request@6 GET /b", "1 response@3 two", "1 response@6 three")
 }
 
+func TestSessionForgottenByTheKernelAndItsStartLost(t *testing.T) {
+	f := newFeeder()
+	f.data("write", 1, conn(5000), "GET /a")
+	f.data("read", 1, conn(5000), "a long answer")
+	f.socket(eventClosed, conn(5000))
+	f.data("write", 1, conn(5001), "GET /b")
+	f.data("read", 1, conn(5001), "another")
+	for _, c := range []tuple{conn(5001), conn(5002)} { // the same connection, and a new one
+		clear(f.offsets)
+		f.data("write", 1, c, "GET /c")
+		f.lose("read", 1, "x")
+		f.data("read", 1, c, "yz")
+	}
+	for _, r := range f.records {
+		if r.Offset > 100 {
+			t.Errorf("%s at %d", r.Direction, r.Offset)
+		}
+	}
+}
+
 func TestSeparateKeysPerDirection(t *testing.T) {
 	f := newFeeder()
 	f.data("write, sent later", 1, tuple{}, "GET /a ")
