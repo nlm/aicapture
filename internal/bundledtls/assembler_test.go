@@ -96,6 +96,38 @@ func TestSessionOnSeveralConnectionsInTurn(t *testing.T) {
 	f.want(t, "1 request@0 GET /a", "1 response@0 one", "2 request@0 GET /b", "2 response@0 two")
 }
 
+// The kernel's offsets go on counting when memory is used again.
+func TestSessionReusedAfterItsConnectionClosed(t *testing.T) {
+	f := newFeeder()
+	f.data("write", 1, conn(5000), "GET /a")
+	f.data("read", 1, conn(5000), "one")
+	f.socket(eventClosed, conn(5000))
+	f.data("write", 1, conn(5001), "GET /b")
+	f.data("read", 1, conn(5001), "two")
+	f.want(t, "1 request@0 GET /a", "1 response@0 one", "1 end", "2 request@0 GET /b", "2 response@0 two")
+
+	// What is lost at the start of the new one is still noticed.
+	f.records = nil
+	f.socket(eventClosed, conn(5001))
+	f.data("write", 1, conn(5002), "GET /c")
+	f.lose("read", 1, "HTTP")
+	f.data("read", 1, conn(5002), "/1.1")
+	f.want(t, "1 end", "2 request@0 GET /c", "2 response@4 /1.1")
+}
+
+// The kernel remembers a limited number of sessions, and counts from zero if
+// it has forgotten one.
+func TestSessionForgottenByTheKernel(t *testing.T) {
+	f := newFeeder()
+	f.data("write", 1, conn(5000), "GET /a")
+	f.data("read", 1, conn(5000), "one")
+	clear(f.offsets)
+	f.data("write", 1, conn(5000), "GET /b")
+	f.data("read", 1, conn(5000), "two")
+	f.data("read", 1, conn(5000), "three")
+	f.want(t, "1 request@0 GET /a", "1 response@0 one", "1 request@6 GET /b", "1 response@3 two", "1 response@6 three")
+}
+
 func TestSeparateKeysPerDirection(t *testing.T) {
 	f := newFeeder()
 	f.data("write, sent later", 1, tuple{}, "GET /a ")
@@ -151,8 +183,8 @@ func TestClosedConnectionEndsAndIsForgotten(t *testing.T) {
 	f.data("write", 1, conn(5000), "GET /b")
 	f.want(t, "1 request@0 GET /a", "1 end", "2 request@0 GET /b")
 	f.socket(eventClosed, conn(5000))
-	if len(f.a.conns)+len(f.a.sessions) != 0 {
-		t.Fatalf("kept %d connections and %d sessions", len(f.a.conns), len(f.a.sessions))
+	if len(f.a.conns) != 0 {
+		t.Fatalf("kept %d connections", len(f.a.conns))
 	}
 }
 
@@ -160,7 +192,7 @@ func TestQuietConnectionsAreForgotten(t *testing.T) {
 	f := newFeeder()
 	f.data("write", 1, conn(5000), "GET /a")
 	f.data("write", 2, tuple{}, "GET /never bound")
-	f.a.tick(f.at.Add(sessionRetention + time.Minute))
+	f.a.tick(f.at.Add(sessionMemory + time.Minute))
 	if len(f.a.conns)+len(f.a.sessions) != 0 {
 		t.Fatalf("kept %d connections and %d sessions", len(f.a.conns), len(f.a.sessions))
 	}

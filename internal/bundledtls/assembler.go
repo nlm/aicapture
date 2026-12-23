@@ -25,6 +25,9 @@ const (
 	maxUnsent     = 64 << 20 // bytes held for all threads
 	// sessionRetention is only for connections whose end was missed.
 	sessionRetention = 2 * time.Hour
+	// sessionMemory is long, because the kernel goes on counting when a
+	// session's memory is used again.
+	sessionMemory = 24 * time.Hour
 
 	// An answer whose request was missed is told from other traffic by its
 	// steady flow of data.
@@ -170,6 +173,10 @@ func (a *assembler) data(ev event) {
 		a.sessions[key] = s
 	}
 	joined := s.seen
+	restarted := ev.offset == 0 && s.seen > 0 // the kernel has forgotten it
+	if restarted {
+		joined = 0
+	}
 	s.seen = ev.offset + uint64(ev.size)
 	s.lastUse = ev.at
 	conn := a.connectionFor(ev, s)
@@ -177,7 +184,7 @@ func (a *assembler) data(ev event) {
 		return
 	}
 	conn.lastUse = ev.at
-	if conn != s.conn {
+	if conn != s.conn || restarted {
 		s.conn, s.start, s.base = conn, joined, conn.next[ev.dir]
 	}
 	if !conn.started {
@@ -275,9 +282,9 @@ func (a *assembler) endUnread(c *connection) {
 func (a *assembler) end(c *connection, at time.Time) {
 	a.endUnread(c)
 	delete(a.conns, c.key)
-	for k, s := range a.sessions {
+	for _, s := range a.sessions {
 		if s.conn == c {
-			delete(a.sessions, k)
+			s.conn = nil // how far it got matters to the next connection
 		}
 	}
 	if c.started {
@@ -301,7 +308,7 @@ func (a *assembler) tick(now time.Time) {
 		}
 	}
 	for k, s := range a.sessions {
-		if now.Sub(s.lastUse) > sessionRetention {
+		if now.Sub(s.lastUse) > sessionMemory {
 			delete(a.sessions, k)
 		}
 	}
