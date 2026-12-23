@@ -137,7 +137,9 @@ Fields that aren't known are null or empty. See
 
 Traffic JSONL (`capture --mode traffic`, schema `aicapture.traffic.v1`) emits
 one upsert record per flow update. `dns_names` is always a JSON array (empty
-when no names are known). `host_source` is `sni`, `http_host`, `dns`, or empty;
+when no names are known). `host_source` is `sni`, `http_host`, `dns`,
+`request` (the host of a request that was read on a connection of the same
+process to the same address), or empty;
 `quic_sni` is reserved in the schema but not yet emitted because QUIC Initial
 SNI extraction is not implemented. `classification` is `inference` or `other`.
 `destination` is `inference`, `telemetry`, `code_hosting`, `packages`, `other`,
@@ -182,7 +184,10 @@ readable `detail`.
   `decoded` (requests are read) or `traffic_only` (only connections are seen).
 - `data_loss`: something is missing. `source` is `capture` (missed while
   watching) or `export` (seen, but not written), `code` gives the kind, and
-  `count` and `bytes` the amount where known.
+  `count` and `bytes` the amount where known. Codes worth acting on:
+  `unknown_endpoint` (requests that look like inference but match no
+  `endpoint_patterns` entry, so they aren't exported) and `answer_unread` (an
+  answer was already running when the capture started).
 
 ```json
 {"schema":"aicapture.event.v1","time":"2026-01-01T10:00:00Z","type":"coverage","agent":"codex","detail":"bundled:codex: /usr/bin/codex","coverage":"decoded"}

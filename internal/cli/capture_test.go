@@ -136,7 +136,7 @@ func TestRunCaptureLoopEmitsInferenceCorrelation(t *testing.T) {
 		agent  string
 	}
 	var calls []call
-	hooks := captureHooks{OnInference: func(pid int64, remote netip.AddrPort, agent string) {
+	hooks := captureHooks{OnInference: func(pid int64, remote netip.AddrPort, agent, _ string) {
 		calls = append(calls, call{pid, remote.String(), agent})
 	}}
 	if err := runCaptureLoop(ctx, cfg, set, matcher, fake, &recordSink{}, hooks, io.Discard); err != nil {

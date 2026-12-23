@@ -12,16 +12,6 @@ compressed, and can't be decompressed without its beginning. Closing
 connections would not help: on an idle one nothing is missed, and on a busy one
 it would abort the answer.
 
-- **Say that an answer is being missed**: show the agent as answering, with an
-  unknown start, instead of nothing until its next request.
-- **Notice unknown endpoints**: an agent's streaming POST to an inference host
-  that matches no endpoint pattern is dropped silently. Report it on the Health
-  screen and as an event. Claude Code's move to `/v1/messages/threads/` went
-  unnoticed because of this.
-- **Host names of joined connections**: take the name from the first request
-  that was read. Without the TLS handshake or a DNS answer they only show an
-  address.
-
 ## Deferred minors
 
 - **Parser warnings**: surface parser skip counts and unknown-kind warnings as

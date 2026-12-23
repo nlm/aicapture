@@ -42,7 +42,11 @@ func withBundledTLS(ctx context.Context, main statusRunner, cfg config.Config, m
 		return out
 	}
 	engine := bundledtls.NewEngine(programs, func(ev probes.OpsEvent) {
-		emitOps(live.OpEvent{Time: ev.Time, Level: ev.Level, Probe: ev.Probe, Code: ev.Code, Message: ev.Message})
+		agent := ""
+		if ev.PID > 0 {
+			agent = matcher.Attribute(ev.PID, "")
+		}
+		emitOps(live.OpEvent{Time: ev.Time, Level: ev.Level, Probe: ev.Probe, Code: ev.Code, Message: ev.Message, Count: ev.Count, Agent: agent})
 	})
 	engine.Recheck = recheck
 	engine.OnAttach = func(p bundledtls.Program, targets []bundledtls.Target) {

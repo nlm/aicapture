@@ -25,6 +25,13 @@ const (
 	maxUnsent     = 64 << 20 // bytes held for all threads
 	// sessionRetention is only for connections whose end was missed.
 	sessionRetention = 2 * time.Hour
+
+	// An answer whose request was missed is told from other traffic by its
+	// steady flow of data.
+	unreadPieces = 5
+	unreadAfter  = time.Second
+	unreadPause  = 5 * time.Second  // starts the count again
+	unreadEnd    = 15 * time.Second // of silence
 )
 
 type tuple struct {
@@ -59,6 +66,14 @@ type connection struct {
 	joined  bool // data was sent before that
 	next    [2]uint64
 	lastUse time.Time
+	unread  unreadAnswer
+}
+
+// unreadAnswer is data that arrives before a request was seen.
+type unreadAnswer struct {
+	since, last time.Time
+	pieces      int
+	reported    bool
 }
 
 type sessionKey struct {
@@ -85,7 +100,8 @@ type assembler struct {
 	pname    func(pid uint32) string
 	emit     func(ecapture.Record)
 	onJoin   func(*connection) // called for connections that began too early to be read
-	run      string            // tells the connections of different runs apart
+	onUnread func(c *connection, answering bool)
+	run      string // tells the connections of different runs apart
 	seq      int
 	conns    map[connKey]*connection
 	sessions map[sessionKey]*session
@@ -99,6 +115,7 @@ func newAssembler(pname func(uint32) string, emit func(ecapture.Record)) *assemb
 		run:      strconv.FormatInt(time.Now().UnixMilli(), 36),
 		emit:     emit,
 		onJoin:   func(*connection) {},
+		onUnread: func(*connection, bool) {},
 		conns:    map[connKey]*connection{},
 		sessions: map[sessionKey]*session{},
 		unsent:   map[threadKey][]event{},
@@ -165,6 +182,7 @@ func (a *assembler) data(ev event) {
 	}
 	if !conn.started {
 		if ev.dir != dirWrite {
+			a.noteUnread(conn, ev.at)
 			return
 		}
 		if !httpstream.StartsConnection(ev.data) {
@@ -176,6 +194,7 @@ func (a *assembler) data(ev event) {
 		}
 		// Whatever came before belongs to requests that were missed.
 		conn.started = true
+		a.endUnread(conn)
 		for k, other := range a.sessions {
 			if other.conn == conn {
 				other.start, other.base = other.seen, 0
@@ -233,7 +252,28 @@ func (a *assembler) connectionFor(ev event, s *session) *connection {
 	return c
 }
 
+func (a *assembler) noteUnread(c *connection, at time.Time) {
+	u := &c.unread
+	if !u.reported && at.Sub(u.last) > unreadPause {
+		*u = unreadAnswer{since: at}
+	}
+	u.last = at
+	u.pieces++
+	if !u.reported && u.pieces >= unreadPieces && at.Sub(u.since) >= unreadAfter {
+		u.reported = true
+		a.onUnread(c, true)
+	}
+}
+
+func (a *assembler) endUnread(c *connection) {
+	if c.unread.reported {
+		a.onUnread(c, false)
+	}
+	c.unread = unreadAnswer{}
+}
+
 func (a *assembler) end(c *connection, at time.Time) {
+	a.endUnread(c)
 	delete(a.conns, c.key)
 	for k, s := range a.sessions {
 		if s.conn == c {
@@ -253,6 +293,9 @@ func (a *assembler) tick(now time.Time) {
 		}
 	}
 	for _, c := range a.conns {
+		if c.unread.reported && now.Sub(c.unread.last) > unreadEnd {
+			a.endUnread(c)
+		}
 		if now.Sub(c.lastUse) > sessionRetention {
 			a.end(c, now)
 		}

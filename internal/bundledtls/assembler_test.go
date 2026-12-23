@@ -196,3 +196,42 @@ func TestUnsentDataIsBounded(t *testing.T) {
 		t.Fatalf("holding %d bytes", held)
 	}
 }
+
+func TestAnswerToMissedRequestIsNoticed(t *testing.T) {
+	f := newFeeder()
+	var seen []string
+	f.a.onUnread = func(c *connection, answering bool) {
+		seen = append(seen, fmt.Sprintf("%d %v", c.key.tuple.local.Port(), answering))
+	}
+	read := func(port uint16, pieces int, pause time.Duration) {
+		for range pieces {
+			f.at = f.at.Add(pause)
+			f.data("read", uint64(port), conn(port), "piece")
+		}
+	}
+	expect := func(want ...string) {
+		t.Helper()
+		if strings.Join(seen, ", ") != strings.Join(want, ", ") {
+			t.Fatalf("got %q, want %q", seen, want)
+		}
+		seen = nil
+	}
+	read(1, 9, 10*time.Millisecond) // over at once
+	read(2, 9, 20*time.Second)      // signs of life
+	expect()
+	read(3, 9, 300*time.Millisecond)
+	expect("3 true")
+	f.a.tick(f.at.Add(5 * time.Second))
+	expect()
+	f.data("write", 3, conn(3), "POST /next") // the next one can be read
+	expect("3 false")
+	read(3, 9, 300*time.Millisecond)
+	expect()
+	read(4, 9, 300*time.Millisecond)
+	read(5, 9, 300*time.Millisecond)
+	expect("4 true", "5 true")
+	f.socket(eventClosed, conn(4))
+	expect("4 false")
+	f.a.tick(f.at.Add(time.Minute))
+	expect("5 false")
+}

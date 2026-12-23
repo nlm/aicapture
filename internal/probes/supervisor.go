@@ -36,6 +36,7 @@ type OpsEvent struct {
 	Code    string
 	Message string
 	Count   int64
+	PID     int64 // of the program that it is about, if it is about one
 }
 
 type Options struct {

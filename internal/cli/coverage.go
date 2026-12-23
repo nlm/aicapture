@@ -40,7 +40,7 @@ func newCoverageTracker(set *profiles.Set, emit func(eventsink.Event)) *coverage
 
 func (c *coverageTracker) op(ev live.OpEvent) {
 	switch ev.Code {
-	case "data_lost", "connection_unreadable", "traffic_lost", "processes_unwatched":
+	case "data_lost", "connection_unreadable", "traffic_lost", "processes_unwatched", "unknown_endpoint", "answer_unread":
 		c.emit(eventsink.Event{Time: ev.Time, Type: eventsink.TypeDataLoss, Agent: ev.Agent, Source: eventsink.SourceCapture,
 			Code: ev.Code, Count: ev.Count, Bytes: ev.Bytes, Detail: ev.Message})
 	case "probe_started":

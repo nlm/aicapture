@@ -282,3 +282,29 @@ func BenchmarkUpdate(b *testing.B) {
 		m.View()
 	}
 }
+
+func TestAnswerInProgressAtTheStart(t *testing.T) {
+	s := live.New(live.Options{Now: func() time.Time { return fixtureNow }})
+	s.SetProfileStatuses([]live.ProfileStatus{{Name: "claude", Enabled: true, Installed: true, MatchedPIDs: []int{1}, Coverage: live.Decoded}})
+	begin := live.OpEvent{Time: fixtureNow, Level: "info", Probe: "bundled", Code: "answer_unread", Agent: "claude", Message: "an answer isn't recorded"}
+	end := begin
+	end.Code = "answer_unread_end"
+	s.AddOp(end) // its begin is too old to be kept
+	s.AddOp(begin)
+	s.AddOp(begin)
+	s.AddOp(end)
+	open(t, s, Options{}, 120, 36).shows("claude answering")
+	s.AddOp(end)
+	open(t, s, Options{}, 120, 36).shows("claude idle").press("4").shows("info claude an answer isn't recorded").hides("unread end")
+}
+
+func TestHealthNamesUnknownEndpoints(t *testing.T) {
+	s := fixture()
+	for range 2 {
+		s.AddOp(live.OpEvent{Time: fixtureNow, Level: "warn", Probe: "pipeline", Code: "unknown_endpoint", Agent: "claude", Count: 1, Message: "api.example.com/v2/chat looks like inference"})
+	}
+	c := open(t, s, Options{}, 120, 45).press("4").shows("claude Not all requests are recorded: api.example.com/v2/chat looks like inference")
+	if n := strings.Count(c.screen(), "Not all requests"); n != 1 {
+		t.Errorf("listed %d times", n)
+	}
+}

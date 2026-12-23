@@ -332,9 +332,9 @@ func runTUICmd(args []string, stdout, stderr io.Writer) int {
 		OnOps:    onOps,
 		Recheck:  recheck,
 		OnStatus: status.SetProbes,
-		OnInference: func(pid int64, remote netip.AddrPort, agent string) {
+		OnInference: func(pid int64, remote netip.AddrPort, agent, host string) {
 			if collector != nil {
-				collector.MarkInference(pid, remote, agent)
+				collector.MarkInference(pid, remote, agent, host)
 			}
 			coverage.inference(agent)
 		},

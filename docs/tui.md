@@ -33,7 +33,8 @@ The pictures on this page show made-up example data.
 
 - **Agents**: one row per agent that runs or was seen, with what it is doing
   now, requests, median TTFT and output speed, tokens, errors, traffic of the
-  last minute, and coverage. Below it, the selected agent at a glance. `Enter`
+  last minute, and coverage. `answering` is an answer that can't be read, because
+  it began before aicapture did. Below it, the selected agent at a glance. `Enter`
   opens the agent's own page: speed over time, models, destinations and latest
   requests.
 - **Requests**: every request in the time window, running ones included, with a
@@ -45,7 +46,7 @@ The pictures on this page show made-up example data.
   process, such as `git` or `npm` started by an agent, and `What` is the
   destination's label. Destinations that weren't used before are listed below.
 - **Health**: what can be read of each agent, how, and why not; what needs
-  attention, such as lost data; the capture engines; and the log. `r` looks
+  attention, such as lost data or requests to an unknown endpoint; the capture engines; and the log. `r` looks
   again at programs that couldn't be read.
 
 ![The Requests screen](images/requests.png)

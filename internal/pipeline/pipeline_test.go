@@ -94,18 +94,19 @@ func TestPipelineEmitsInferenceCorrelationOnce(t *testing.T) {
 		pid    int64
 		remote string
 		agent  string
+		host   string
 	}
 	var calls []call
 	opts := Options{
 		Metrics:   metrics.Options{EndpointPatterns: []string{"/v1/messages"}},
 		Attribute: func(int64, string) string { return "claude" },
-		OnInference: func(pid int64, remote netip.AddrPort, agent string) {
-			calls = append(calls, call{pid, remote.String(), agent})
+		OnInference: func(pid int64, remote netip.AddrPort, agent, host string) {
+			calls = append(calls, call{pid, remote.String(), agent, host})
 		},
 	}
 	p := NewPipeline(opts)
 	feedExchangeWithTuple(t, p, "api.anthropic.com", "/v1/messages", 42, "claude", "10.0.0.2:50000", "1.2.3.4:443")
-	if len(calls) != 1 || calls[0].pid != 42 || calls[0].remote != "1.2.3.4:443" || calls[0].agent != "claude" {
+	if len(calls) != 1 || calls[0].pid != 42 || calls[0].remote != "1.2.3.4:443" || calls[0].agent != "claude" || calls[0].host != "api.anthropic.com" {
 		t.Fatalf("correlation calls = %+v", calls)
 	}
 }

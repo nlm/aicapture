@@ -48,7 +48,7 @@ func TestCollectorFlowLifecycleAndLoopbackDNS(t *testing.T) {
 		last.BytesOut != 150 || last.BytesIn != 300 || !last.FirstSeen.Equal(now) {
 		t.Fatalf("flow = %+v", last)
 	}
-	c.MarkInference(7, remote, "crush")
+	c.MarkInference(7, remote, "crush", "")
 	last = flows[len(flows)-1]
 	if !last.InferenceDecoded {
 		t.Fatalf("MarkInference did not re-emit decoded flow: %+v", last)
@@ -293,7 +293,7 @@ func TestCollectorMarkInferenceBeforeFlow(t *testing.T) {
 	}, func(f live.Flow) { flows = append(flows, f) })
 	local := netip.MustParseAddrPort("10.0.0.2:50050")
 	remote := netip.MustParseAddrPort("1.2.3.4:443")
-	c.MarkInference(7, remote, "crush")
+	c.MarkInference(7, remote, "crush", "")
 	c.HandleEvent(SocketEvent{Kind: EventSend, Time: now, PID: 7, Comm: "crush", Protocol: "tcp",
 		LocalAddr: local, RemoteAddr: remote, Bytes: 9})
 	if len(flows) != 1 {
@@ -420,7 +420,7 @@ func TestCollectorCorrelatesIPv4MappedAddresses(t *testing.T) {
 	plainRemote := netip.MustParseAddrPort("1.2.3.4:443")
 	mappedRemote := netip.MustParseAddrPort("[::ffff:1.2.3.4]:443")
 	mappedLocal := netip.MustParseAddrPort("[::ffff:10.0.0.2]:50080")
-	c.MarkInference(7, plainRemote, "crush")
+	c.MarkInference(7, plainRemote, "crush", "")
 	c.HandleEvent(SocketEvent{Kind: EventSend, Time: now, PID: 7, Comm: "crush", Protocol: "tcp",
 		LocalAddr: mappedLocal, RemoteAddr: mappedRemote, Bytes: 9})
 	if len(flows) != 1 {
@@ -435,7 +435,7 @@ func TestCollectorCorrelatesIPv4MappedAddresses(t *testing.T) {
 		t.Fatalf("mapped flow id = %q", f.FlowID)
 	}
 	// A mapped mark must also match a plain event.
-	c.MarkInference(8, mappedRemote, "crush")
+	c.MarkInference(8, mappedRemote, "crush", "")
 	c.HandleEvent(SocketEvent{Kind: EventSend, Time: now, PID: 8, Comm: "crush", Protocol: "tcp",
 		LocalAddr: netip.MustParseAddrPort("10.0.0.2:50081"), RemoteAddr: plainRemote, Bytes: 1})
 	last := flows[len(flows)-1]
@@ -519,7 +519,7 @@ func TestCollectorLabelsDestinationsAndChildren(t *testing.T) {
 			t.Errorf("%s: child %q destination %q", tc.host, last.ChildProcess, last.Destination)
 		}
 	}
-	c.MarkInference(1, netip.MustParseAddrPort("203.0.113.9:1002"), "claude")
+	c.MarkInference(1, netip.MustParseAddrPort("203.0.113.9:1002"), "claude", "")
 	if last.Destination != "inference" || !last.InferenceDecoded {
 		t.Errorf("after decoding: %+v", last)
 	}
@@ -585,4 +585,30 @@ func TestCollectorReportsLossesOnce(t *testing.T) {
 			t.Fatalf("got %v", got)
 		}
 	})
+}
+
+func TestCollectorNamesHostsAfterRequests(t *testing.T) {
+	now := time.Unix(8000, 0)
+	last := map[string]live.Flow{}
+	c := NewCollector(CollectorConfig{Attribute: func(int64, string) string { return "claude" }, Now: func() time.Time { return now }}, func(f live.Flow) { last[f.LocalAddr] = f })
+	remote := netip.MustParseAddrPort("1.2.3.4:443")
+	send := func(local string, payload []byte) {
+		c.HandleEvent(SocketEvent{Kind: EventSend, Time: now, PID: 7, Protocol: "tcp", LocalAddr: netip.MustParseAddrPort(local), RemoteAddr: remote, Bytes: 9, Payload: payload})
+	}
+	want := func(local, host, source string) {
+		t.Helper()
+		if f := last[local]; f.Host != host || f.HostSource != source {
+			t.Fatalf("%s: host %q from %q, want %q from %q", local, f.Host, f.HostSource, host, source)
+		}
+	}
+	send("10.0.0.2:1", nil)
+	send("10.0.0.2:2", []byte("GET / HTTP/1.1\r\nHost: other.example\r\n\r\n"))
+	c.MarkInference(7, remote, "claude", "API.example.com:443")
+	want("10.0.0.2:1", "api.example.com", "request")
+	want("10.0.0.2:2", "other.example", "http_host")
+	c.MarkInference(7, remote, "claude", "")
+	send("10.0.0.2:3", nil) // connected before, but noticed later
+	want("10.0.0.2:3", "api.example.com", "request")
+	send("10.0.0.2:3", []byte("GET / HTTP/1.1\r\nHost: better.example\r\n\r\n"))
+	want("10.0.0.2:3", "better.example", "http_host")
 }

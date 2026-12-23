@@ -53,6 +53,8 @@ func (m Model) doing(a agent) line {
 		return in(inkBlue, fmt.Sprintf("%d streaming", a.streaming))
 	case a.waiting > 0:
 		return txt(fmt.Sprintf("%d waiting", a.waiting))
+	case a.unread > 0: // the log on the Health screen says why
+		return in(inkOrange, "answering")
 	case m.now.Sub(a.lastSeen) < 10*time.Second:
 		return txt("active")
 	case len(a.profile.MatchedPIDs) > 0:

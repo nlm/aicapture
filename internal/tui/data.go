@@ -61,6 +61,7 @@ type agent struct {
 	conns    []connection
 
 	streaming, waiting           int
+	unread                       int // answers in progress that can't be read
 	finished, errors, incomplete int
 	ttft50, ttft95, tps50        float64
 	usage                        usage
@@ -233,6 +234,16 @@ func derive(s snapshot, now time.Time, span time.Duration, f filter) view {
 	for _, p := range s.profiles {
 		if a := agents[p.Name]; a != nil {
 			a.profile = p
+		}
+	}
+	for _, op := range slices.Backward(s.ops) { // the oldest first
+		if a := agents[op.Agent]; a != nil {
+			switch op.Code {
+			case "answer_unread":
+				a.unread++
+			case "answer_unread_end":
+				a.unread = max(0, a.unread-1) // the begin may be gone
+			}
 		}
 	}
 	for _, a := range agents {

@@ -32,6 +32,10 @@ type Options struct {
 const maxRetiredExchanges = 4096
 
 type Extractor struct {
+	// OnUnrecorded, if set, is told of requests that match no endpoint but
+	// are answered like inference requests.
+	OnUnrecorded func(host, path string)
+
 	opt         Options
 	states      map[string]*exchangeState
 	retired     map[string]struct{}
@@ -276,8 +280,11 @@ func (x *Extractor) handleRequestBodyComplete(ev httpstream.Event) []Record {
 	detect := x.opt.DetectAnyModelJSON && strings.EqualFold(st.method, "POST") && st.model != ""
 	if !st.candidate && !detect {
 		st.ignored = true
-		x.deleteState(ev.ExchangeID)
-		return nil
+		st.reqBuf, st.respBuf = nil, nil
+		if x.OnUnrecorded == nil || st.respComplete || !strings.EqualFold(st.method, "POST") || !st.respHeadersAt.IsZero() && !st.contentTypeSSE {
+			x.deleteState(ev.ExchangeID)
+		}
+		return nil // otherwise the answer tells more
 	}
 	st.recognized = true
 	records := []Record{x.pending(ev.ExchangeID, st)}
@@ -348,7 +355,7 @@ func (x *Extractor) handleResponseHeaders(ev httpstream.Event) []Record {
 		return nil
 	}
 	st := x.ensureState(ev)
-	if st == nil || st.ignored {
+	if st == nil {
 		return nil
 	}
 	st.status = ev.Response.Status
@@ -358,6 +365,9 @@ func (x *Extractor) handleResponseHeaders(ev httpstream.Event) []Record {
 		st.contentTypeSSE = true
 	}
 	st.stream = st.stream || st.contentTypeSSE
+	if st.ignored && !st.contentTypeSSE {
+		x.deleteState(ev.ExchangeID)
+	}
 	return nil
 }
 
@@ -388,7 +398,11 @@ func (x *Extractor) handleSSE(ev httpstream.Event) []Record {
 		return nil
 	}
 	if st.ignored {
-		if parseSSE(*ev.SSE).Done {
+		out := parseSSE(*ev.SSE)
+		if out.Content && x.OnUnrecorded != nil {
+			x.OnUnrecorded(st.host, st.endpoint)
+		}
+		if out.Content || out.Done {
 			x.deleteState(ev.ExchangeID)
 		}
 		return nil

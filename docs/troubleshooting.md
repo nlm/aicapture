@@ -28,6 +28,15 @@ in parentheses are codes from the log.
   HTTP/1 connections are readable from the next request, others once the agent
   reconnects (see
   [Agents that were already running](configuration.md#agents-that-were-already-running)).
+- **`unknown_endpoint`**: an agent's requests get answers like those of an
+  inference API, but match none of the `endpoint_patterns`, so they aren't
+  recorded. Agents move to new endpoints from time to time. The message names
+  the endpoint, with `*` for ids, as it can be added to
+  [`endpoint_patterns`](configuration.md), or to `endpoints` of the agent's
+  profile. Either list replaces the default one, so keep the entries you need.
+- **`answer_unread`**: an answer was already running when capture started, and
+  can't be read without its beginning. The TUI shows the agent as `answering`
+  until it ends. HTTP/1 requests that come after it are recorded.
 - **Compressed bodies**: gzip, deflate, brotli, and zstd are decoded for POST
   requests, up to 64 MiB per body, 8 MiB per captured chunk, and 64 bodies at a
   time. Beyond that, or with another encoding, status, sizes, and timings are

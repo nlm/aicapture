@@ -51,7 +51,7 @@ type captureSink interface {
 type captureHooks struct {
 	OnUpdate    func(metrics.Record)
 	OnOps       func(live.OpEvent)
-	OnInference func(pid int64, remote netip.AddrPort, agent string)
+	OnInference func(pid int64, remote netip.AddrPort, agent, host string)
 	OnStatus    func([]probes.Status)
 	Recheck     <-chan struct{} // look again at programs that can't be read
 }
@@ -263,8 +263,8 @@ func runAll(ctx context.Context, set *profiles.Set, matcher *profiles.Matcher, e
 	})
 	captureErr := capture(ctx, captureHooks{
 		OnOps: coverage.op,
-		OnInference: func(pid int64, remote netip.AddrPort, agent string) {
-			collector.MarkInference(pid, remote, agent)
+		OnInference: func(pid int64, remote netip.AddrPort, agent, host string) {
+			collector.MarkInference(pid, remote, agent, host)
 			coverage.inference(agent)
 		},
 	})

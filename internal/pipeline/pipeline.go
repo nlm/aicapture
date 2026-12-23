@@ -7,7 +7,9 @@ import (
 	"net/netip"
 	"slices"
 	"sort"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/nlm/aicapture/internal/ecapture"
 	"github.com/nlm/aicapture/internal/httpstream"
@@ -23,7 +25,7 @@ type Options struct {
 	MetricsFor  func(agent string) metrics.Options
 	OnUpdate    func(metrics.Record)
 	OnRecord    func(metrics.Record)
-	OnInference func(pid int64, remote netip.AddrPort, agent string)
+	OnInference func(pid int64, remote netip.AddrPort, agent, host string)
 	OnOps       func(live.OpEvent)
 	Logf        func(format string, args ...any)
 }
@@ -35,13 +37,18 @@ type connTuple struct {
 
 type loss struct{ gaps, bytes int64 }
 
+type endpoint struct{ agent, url string }
+
+const maxUnknownEndpoints = 100
+
 type Pipeline struct {
 	opts          Options
 	reassembler   *httpstream.Reassembler
 	extractors    map[string]*metrics.Extractor
 	exchangeAgent map[string]string
 	unparsed      map[string]int64
-	losses        map[string]loss // by agent
+	losses        map[string]loss    // by agent
+	unknown       map[endpoint]int64 // not reported yet
 	connTuples    map[string]connTuple
 	seenInference map[string]bool
 }
@@ -59,6 +66,7 @@ func NewPipeline(opts Options) *Pipeline {
 		exchangeAgent: make(map[string]string),
 		unparsed:      make(map[string]int64),
 		losses:        make(map[string]loss),
+		unknown:       make(map[endpoint]int64),
 		connTuples:    make(map[string]connTuple),
 		seenInference: make(map[string]bool),
 	}
@@ -164,7 +172,7 @@ func (p *Pipeline) handleEvent(ev httpstream.Event) {
 			}
 			if tuple, ok := p.connTuple(ev.Probe, connID); ok && tuple.remote.IsValid() {
 				p.seenInference[r.ExchangeID] = true
-				p.opts.OnInference(r.PID, tuple.remote, agent)
+				p.opts.OnInference(r.PID, tuple.remote, agent, r.Host)
 			}
 		}
 		if r.Finished {
@@ -220,8 +228,50 @@ func (p *Pipeline) extractorFor(agent string) *metrics.Extractor {
 		}
 	}
 	x := metrics.NewExtractor(opt)
+	if agent != "" {
+		x.OnUnrecorded = func(host, path string) { p.unrecorded(endpoint{agent, urlPattern(host, path)}) }
+	}
 	p.extractors[agent] = x
 	return x
+}
+
+// unrecorded reports an endpoint at once when it is first seen, and counts
+// further requests for the next summary.
+func (p *Pipeline) unrecorded(e endpoint) {
+	if _, known := p.unknown[e]; known {
+		p.unknown[e]++
+	} else if len(p.unknown) < maxUnknownEndpoints {
+		p.unknown[e] = 0
+		p.reportUnrecorded(e, 1, time.Now())
+	}
+}
+
+func (p *Pipeline) reportUnrecorded(e endpoint, n int64, at time.Time) {
+	p.opts.OnOps(live.OpEvent{
+		Time:    at,
+		Level:   "warn",
+		Probe:   "pipeline",
+		Code:    "unknown_endpoint",
+		Message: e.url + " answers like an inference API, but matches none of the endpoint patterns",
+		Count:   n,
+		Agent:   e.agent,
+	})
+}
+
+// urlPattern is a URL that also fits other requests, and is safe to show.
+func urlPattern(host, path string) string {
+	segments := strings.Split(path[:min(len(path), 200)], "/")
+	for i, s := range segments {
+		if len(s) >= 8 && strings.ContainsAny(s, "0123456789") {
+			segments[i] = "*" // probably an id
+		}
+	}
+	return strings.Map(func(r rune) rune {
+		if !unicode.IsPrint(r) {
+			return -1
+		}
+		return r
+	}, host[:min(len(host), 253)]+strings.Join(segments, "/"))
 }
 
 func zeroOptions(opt metrics.Options) bool {
@@ -247,6 +297,12 @@ func (p *Pipeline) FlushOps(now time.Time) {
 		})
 	}
 	clear(p.losses)
+	for e, n := range p.unknown {
+		if n > 0 {
+			p.reportUnrecorded(e, n, now)
+			p.unknown[e] = 0
+		}
+	}
 	if len(p.unparsed) == 0 {
 		return
 	}

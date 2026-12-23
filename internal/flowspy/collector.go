@@ -1,9 +1,11 @@
 package flowspy
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"strings"
 	"sync"
@@ -62,6 +64,8 @@ type inferenceKey struct {
 	remote netip.AddrPort
 }
 
+type inferenceMark struct{ agent, host string }
+
 type flowState struct {
 	flow live.Flow
 }
@@ -82,7 +86,7 @@ type Collector struct {
 	flows     map[flowKey]*flowState
 	closed    map[flowKey]*closedEntry
 	dns       map[dnsKey]dnsEntry
-	inference map[inferenceKey]string
+	inference map[inferenceKey]inferenceMark
 	emitted   map[flowKey]time.Time
 }
 
@@ -115,7 +119,7 @@ func NewCollector(cfg CollectorConfig, onFlow func(live.Flow)) *Collector {
 		flows:     make(map[flowKey]*flowState),
 		closed:    make(map[flowKey]*closedEntry),
 		dns:       make(map[dnsKey]dnsEntry),
-		inference: make(map[inferenceKey]string),
+		inference: make(map[inferenceKey]inferenceMark),
 		emitted:   make(map[flowKey]time.Time),
 	}
 }
@@ -254,8 +258,8 @@ func (c *Collector) handleEventLocked(ev SocketEvent, out *[]live.Flow) {
 		changed = true
 	}
 
-	markAgent, marked := c.inference[inferenceKey{pid: ev.PID, remote: ev.RemoteAddr}]
-	if c.applyMarkLocked(fs, markAgent, marked) {
+	mark, marked := c.inference[inferenceKey{pid: ev.PID, remote: ev.RemoteAddr}]
+	if marked && applyMark(fs, mark) {
 		changed = true
 	}
 
@@ -322,17 +326,21 @@ func laterTime(a, b time.Time) time.Time {
 	return a
 }
 
-func (c *Collector) applyMarkLocked(fs *flowState, markAgent string, marked bool) bool {
-	if !marked {
-		return false
-	}
+// applyMark notes that requests were read on a connection to the same address.
+// Their host is used if nothing better is known, which is so for connections
+// from before the capture.
+func applyMark(fs *flowState, mark inferenceMark) bool {
 	changed := false
+	if mark.host != "" && fs.flow.Host != mark.host && (fs.flow.HostSource == "" || fs.flow.HostSource == "request") {
+		fs.flow.Host, fs.flow.HostSource = mark.host, "request"
+		changed = true
+	}
 	if !fs.flow.InferenceDecoded {
 		fs.flow.InferenceDecoded = true
 		changed = true
 	}
-	if fs.flow.Agent == "" && markAgent != "" {
-		fs.flow.Agent = markAgent
+	if fs.flow.Agent == "" && mark.agent != "" {
+		fs.flow.Agent = mark.agent
 		changed = true
 	}
 	return changed
@@ -355,7 +363,7 @@ func (c *Collector) applyDNSNameLocked(fs *flowState, name string) bool {
 		fs.flow.DNSNames = []string{name}
 		changed = true
 	}
-	if fs.flow.HostSource == "" || fs.flow.HostSource == "dns" {
+	if fs.flow.HostSource != "sni" && fs.flow.HostSource != "http_host" {
 		if fs.flow.Host != name || fs.flow.HostSource != "dns" {
 			fs.flow.Host = name
 			fs.flow.HostSource = "dns"
@@ -458,32 +466,25 @@ func (c *Collector) handleDNSLocked(agent string, ev SocketEvent, now time.Time,
 }
 
 // MarkInference records an inference stream for (pid, remote) and re-emits any
-// active matching flow as decoded inference.
-func (c *Collector) MarkInference(pid int64, remote netip.AddrPort, agent string) {
+// active matching flow as decoded inference. host is where the request went.
+func (c *Collector) MarkInference(pid int64, remote netip.AddrPort, agent, host string) {
 	remote = normalizeAddrPort(remote)
 	c.mu.Lock()
 	markKey := inferenceKey{pid: pid, remote: remote}
-	if agent != "" {
-		c.inference[markKey] = agent
-	} else if _, ok := c.inference[markKey]; !ok {
-		c.inference[markKey] = ""
+	if name, _, err := net.SplitHostPort(host); err == nil {
+		host = name
 	}
+	mark := c.inference[markKey]
+	mark = inferenceMark{agent: cmp.Or(agent, mark.agent), host: cmp.Or(strings.ToLower(host), mark.host)}
+	c.inference[markKey] = mark
 	now := c.cfg.Now()
 	var out []live.Flow
 	for key, fs := range c.flows {
 		if key.pid != pid || key.remote != remote {
 			continue
 		}
-		changed := false
-		if !fs.flow.InferenceDecoded {
-			fs.flow.InferenceDecoded = true
-			changed = true
-		}
+		changed := applyMark(fs, mark)
 		if c.refreshClassificationLocked(fs) {
-			changed = true
-		}
-		if fs.flow.Agent == "" && agent != "" {
-			fs.flow.Agent = agent
 			changed = true
 		}
 		if changed {

@@ -65,8 +65,14 @@ func (m Model) problems() (out []problem) {
 	}
 	lost := map[string]*loss{}
 	var missed, unwatched int64
+	unknown := map[string]bool{}
 	for _, op := range m.snap.ops {
 		switch op.Code {
+		case "unknown_endpoint":
+			if !unknown[op.Agent+op.Message] {
+				unknown[op.Agent+op.Message] = true
+				out = append(out, problem{op.Agent, "Not all requests are recorded: " + op.Message + ".", "some requests of " + op.Agent + " aren't recorded: see Health"})
+			}
 		case "data_lost", "connection_unreadable":
 			who := cmp.Or(op.Agent, unattributed)
 			if lost[who] == nil {
@@ -209,7 +215,7 @@ func (m Model) engineRows() []engineRow {
 func (m Model) log() []live.OpEvent {
 	words := parseFilter(m.filter)
 	return slices.DeleteFunc(slices.Clone(m.snap.ops), func(op live.OpEvent) bool {
-		return op.Code == "heartbeat" || m.warningsOnly && op.Level != "warn" && op.Level != "error" ||
+		return op.Code == "heartbeat" || op.Code == "answer_unread_end" || m.warningsOnly && op.Level != "warn" && op.Level != "error" ||
 			!words.match(logSource(op), op.Level, logSource(op), op.Code, logText(op))
 	})
 }

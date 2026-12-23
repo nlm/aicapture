@@ -113,9 +113,17 @@ func (e *Engine) Run(ctx context.Context, records chan<- ecapture.Record) error 
 		}
 	})
 	asm.onJoin = func(c *connection) {
-		e.ops(probes.OpsEvent{Time: time.Now(), Level: "info", Probe: ProbeName, Code: "connection_joined", Message: fmt.Sprintf(
+		e.ops(probes.OpsEvent{Time: time.Now(), Level: "info", Probe: ProbeName, Code: "connection_joined", PID: int64(c.key.pid), Message: fmt.Sprintf(
 			"%q (pid %d) was already connected to %s: readable from its next HTTP/1 request, or once it reconnects if it uses HTTP/2 or WebSockets",
 			c.pname, c.key.pid, c.key.tuple.remote)})
+	}
+	asm.onUnread = func(c *connection, answering bool) {
+		ev := probes.OpsEvent{Time: time.Now(), Level: "info", Probe: ProbeName, Code: "answer_unread_end", PID: int64(c.key.pid)}
+		if answering {
+			ev.Code, ev.Count = "answer_unread", 1
+			ev.Message = "an answer isn't recorded, because its request was sent before the connection could be read"
+		}
+		e.ops(ev)
 	}
 	return att.run(ctx, asm.handle, asm.tick)
 }

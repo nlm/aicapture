@@ -139,6 +139,10 @@ on its protocol:
 | Codex | after it reconnects: HTTP/2 headers and WebSocket messages build on earlier data |
 | Crush and other Go agents | after it reconnects: eCapture needs the start of the TLS connection |
 
+Such a connection also shows no host name, as that is sent when it opens. It
+gets the name from the first request that is read on it, or on another
+connection of the same process to the same address.
+
 `--reset-connections` closes the connections of the last two, so that they
 reconnect. That aborts requests in progress.
 
@@ -316,7 +320,8 @@ reported. Langfuse gets requests only; connections and events go to JSON lines.
 ## Privacy
 
 - **Not exported, ever:** prompts, responses, headers, cookies, API keys, and
-  the paths of requests that aren't inference requests.
+  the paths of requests that aren't inference requests. The path of a request
+  that is answered like one is named in a warning, without ids and query.
 - **Exported:** metadata, such as times, sizes, token counts, status and error
   texts, the model, the endpoint, process names, addresses and host names. The
   complete list is in [Exporting data](export.md#jsonl-schemas).
