@@ -1,6 +1,7 @@
 package httpstream
 
 import (
+	"bufio"
 	"compress/flate"
 	"compress/gzip"
 	"compress/zlib"
@@ -47,7 +48,7 @@ func openDecoder(encoding string) (func(r io.Reader) (io.Reader, func(), error),
 	switch encoding {
 	case "gzip", "x-gzip":
 		return func(r io.Reader) (io.Reader, func(), error) {
-			zr, err := gzip.NewReader(r)
+			zr, err := newGzipReader(r)
 			return zr, release, err
 		}, true
 	case "deflate":
@@ -74,6 +75,40 @@ func openDecoder(encoding string) (func(r io.Reader) (io.Reader, func(), error),
 		}, true
 	}
 	return nil, false
+}
+
+// gzipReader returns all of a gzip member before it looks for another one.
+// gzip.Reader does the opposite, and would hold back the end of the body while
+// it waits for data that doesn't come.
+type gzipReader struct {
+	src   *bufio.Reader
+	zr    *gzip.Reader
+	ended bool
+}
+
+func newGzipReader(r io.Reader) (*gzipReader, error) {
+	src := bufio.NewReader(r)
+	zr, err := gzip.NewReader(src)
+	if err != nil {
+		return nil, err
+	}
+	zr.Multistream(false)
+	return &gzipReader{src: src, zr: zr}, nil
+}
+
+func (g *gzipReader) Read(p []byte) (int, error) {
+	if g.ended {
+		if err := g.zr.Reset(g.src); err != nil {
+			return 0, err
+		}
+		g.zr.Multistream(false)
+		g.ended = false
+	}
+	n, err := g.zr.Read(p)
+	if errors.Is(err, io.EOF) {
+		g.ended, err = true, nil
+	}
+	return n, err
 }
 
 func unsupportedEncoding(encoding string) error {
