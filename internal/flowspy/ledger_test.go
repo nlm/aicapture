@@ -51,7 +51,7 @@ func TestLedgerTellsOnlyWhatIsNew(t *testing.T) {
 	}
 	l.handle(event(EventOpen, 3, 0, 0), nil, emit)
 	l.sweep(nil, now, emit)
-	l.sweep(nil, now.Add(flowRetention+time.Second), emit)
+	l.sweep(nil, now.Add(goneRetention+time.Second), emit)
 	if len(l) != 0 {
 		t.Errorf("%d entries kept", len(l))
 	}

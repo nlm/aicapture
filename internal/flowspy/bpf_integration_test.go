@@ -4,6 +4,7 @@ package flowspy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cilium/ebpf"
 )
 
 func TestBPFSourceRequiresBTF(t *testing.T) {
@@ -532,5 +535,32 @@ func TestBPFSourceIntegrationTooManyConnections(t *testing.T) {
 	cancel()
 	if err := <-done; err != nil {
 		t.Error(err)
+	}
+}
+
+// Traffic can go on between reading the totals and removing them.
+func TestBPFSourceIntegrationRemovesLatestTotals(t *testing.T) {
+	if os.Getenv("AICAPTURE_BPF_INTEGRATION") != "1" {
+		t.Skip("set AICAPTURE_BPF_INTEGRATION=1 with root and BTF to run")
+	}
+	opened, err := NewBPFSource()
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := opened.(*bpfSource)
+	defer src.Close()
+	m := src.objs.FlowState
+	key := bpfFlowKey{Pid: 1}
+	flows := map[bpfFlowKey]bpfFlow{key: totals(1, 10, 0)}
+	if err := m.Put(key, totals(1, 30, 0)); err != nil {
+		t.Fatal(err)
+	}
+	removeFlow(m, key, flows)
+	if got := flows[key].BytesOut; got != 30 {
+		t.Errorf("%d bytes, want 30", got)
+	}
+	var left bpfFlow
+	if err := m.Lookup(key, &left); !errors.Is(err, ebpf.ErrKeyNotExist) {
+		t.Errorf("still there: %v", err)
 	}
 }

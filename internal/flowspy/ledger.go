@@ -14,6 +14,10 @@ const flowRetention = 10 * time.Minute
 // crowdedRetention applies instead when the kernel's list gets full.
 const crowdedRetention = 5 * time.Second
 
+// goneRetention is for events that are still on the way when the kernel has
+// already removed a connection.
+const goneRetention = 10 * time.Second
+
 // ledger holds what was already passed on of the kernel's running totals, to
 // tell what is new. Totals can arrive late, or twice, but nothing gets lost
 // when some of them don't arrive.
@@ -73,7 +77,7 @@ func (l ledger) sweep(flows map[bpfFlowKey]bpfFlow, now time.Time, emit func(Soc
 			entry.gone = time.Time{}
 		} else if entry.gone.IsZero() {
 			entry.gone = now
-		} else if now.Sub(entry.gone) > flowRetention {
+		} else if now.Sub(entry.gone) > goneRetention {
 			delete(l, key)
 		}
 	}

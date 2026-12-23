@@ -557,11 +557,26 @@ func (s *bpfSource) sweepFlows(emit func(SocketEvent)) {
 	}
 	for key, flow := range flows {
 		if flow.Flags&flowClosed != 0 || time.Duration(now-int64(flow.Last)) > retention {
-			_ = m.Delete(&key) // if it is used again, it gets a new entry
+			removeFlow(m, key, flows)
 		}
 	}
 	s.mu.Unlock()
 	s.ledger.sweep(flows, time.Now(), emit)
+}
+
+// removeFlow removes a flow, and puts its latest totals into flows. If its
+// connection is used again, it gets a new entry.
+func removeFlow(m *ebpf.Map, key bpfFlowKey, flows map[bpfFlowKey]bpfFlow) {
+	var latest bpfFlow
+	err := m.LookupAndDelete(&key, &latest)
+	if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) { // needs Linux 5.14
+		if err = m.Lookup(&key, &latest); err == nil {
+			_ = m.Delete(&key)
+		}
+	}
+	if err == nil {
+		flows[key] = latest
+	}
 }
 
 func protocolFromNumber(p uint32) string {
