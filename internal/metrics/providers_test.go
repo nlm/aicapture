@@ -214,3 +214,14 @@ func TestCodexWithChatGPTLoginIsInference(t *testing.T) {
 		t.Fatal("not matched")
 	}
 }
+
+// Claude Code sends only what is new in a conversation to this endpoint.
+func TestAnthropicThreadsAreInference(t *testing.T) {
+	patterns := config.Defaults().EndpointPatterns
+	if !endpointMatches("/v1/messages/threads/thrd_01Ab/messages?beta=true", patterns) {
+		t.Fatal("not recognized")
+	}
+	if endpointMatches("/v1/messages/threads/thrd_01Ab", patterns) {
+		t.Fatal("a thread itself is not a request to a model")
+	}
+}

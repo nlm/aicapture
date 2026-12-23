@@ -63,6 +63,7 @@ endpoint_patterns = [
   "/v1/responses",
   "/backend-api/codex/responses",   # Codex with a ChatGPT login
   "/v1/messages",
+  "/v1/messages/threads/*/messages", # Claude Code
   # plus the four default Gemini patterns (generateContent and
   # streamGenerateContent); setting this list replaces all of the defaults
 ]

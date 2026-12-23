@@ -74,6 +74,7 @@ var defaultEndpointPatterns = []string{
 	"/v1/responses",
 	"/backend-api/codex/responses", // Codex with a ChatGPT login
 	"/v1/messages",
+	"/v1/messages/threads/*/messages", // Claude Code
 	"/models/*:generateContent",
 	"/models/*:streamGenerateContent",
 	"/v1internal:generateContent",

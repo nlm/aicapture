@@ -135,7 +135,7 @@ on its protocol:
 
 | Agent | Readable |
 | --- | --- |
-| Claude Code, OpenCode | from the next request: each HTTP/1 request stands for itself |
+| Claude Code, OpenCode | from the next request: each HTTP/1 request stands for itself. An answer that is already streaming is missed |
 | Codex | after it reconnects: HTTP/2 headers and WebSocket messages build on earlier data |
 | Crush and other Go agents | after it reconnects: eCapture needs the start of the TLS connection |
 

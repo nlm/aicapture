@@ -3,21 +3,24 @@
 Deferred polish and follow-up items from the v1 and agent observability
 implementation reviews are listed here for future iterations.
 
-## To research
+## Reading agents from the start
 
-- **Reading Claude Code from the moment the TUI starts.** Connections that were
-  open before may not be readable, or not at once. To find out first:
-  - What is missed in practice? By design, an HTTP/1 connection is readable from
-    its next request, and an answer that is already streaming is missed. Check
-    this with real sessions, both idle and busy, and see whether Claude Code
-    keeps other connections, such as HTTP/2 ones, that stay unreadable.
-  - Can more be read without touching the connection, such as showing an answer
-    that is already streaming as a request with an unknown start?
-  - Only if that isn't enough: closing connections. It must not harm the
-    session, so never during a request, only idle connections, and only after
-    checking that Claude Code reconnects without an error or a lost message.
-    `--reset-connections` leaves Claude Code alone today, and doesn't check
-    whether a connection is idle.
+Tested with Claude Code 2.1.357, already running when the capture starts: it
+uses HTTP/1.1, and everything is readable from its next request, on the same
+connection. Only an answer that is already streaming is missed. It is
+compressed, and can't be decompressed without its beginning. Closing
+connections would not help: on an idle one nothing is missed, and on a busy one
+it would abort the answer.
+
+- **Say that an answer is being missed**: show the agent as answering, with an
+  unknown start, instead of nothing until its next request.
+- **Notice unknown endpoints**: an agent's streaming POST to an inference host
+  that matches no endpoint pattern is dropped silently. Report it on the Health
+  screen and as an event. Claude Code's move to `/v1/messages/threads/` went
+  unnoticed because of this.
+- **Host names of joined connections**: take the name from the first request
+  that was read. Without the TLS handshake or a DNS answer they only show an
+  address.
 
 ## Deferred minors
 
