@@ -239,7 +239,7 @@ func parseTUIArgs(args []string, stderr io.Writer) (tuiArgs, int) {
 	fs.Var(&profileFlag, "profile", "profile to enable (repeatable or comma-separated)")
 	modeFlag := fs.String("mode", tuiModeAll, "tui mode: all, inference, or traffic")
 	sinceStr := fs.String("since", "15m", "initial time window")
-	resetConnections := fs.Bool("reset-connections", false, "reset existing TLS connections of gotls binaries after probe startup")
+	resetConnections := fs.Bool("reset-connections", false, resetConnectionsUsage)
 	capturePayloads := fs.Bool("capture-payloads", false, "capture request/response payloads in memory for the request detail view")
 	if err := fs.Parse(args); err != nil {
 		return tuiArgs{}, 2

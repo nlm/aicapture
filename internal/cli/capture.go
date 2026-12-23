@@ -129,7 +129,7 @@ func runCaptureCmd(args []string, stdout, stderr io.Writer) int {
 	_ = fs.Bool("foreground", true, "run in foreground")
 	verbose := fs.Bool("verbose", false, "print probe/ops diagnostics to stderr")
 	fs.BoolVar(verbose, "v", false, "shorthand for --verbose")
-	resetConnections := fs.Bool("reset-connections", false, "reset existing TLS connections of gotls binaries after probe startup")
+	resetConnections := fs.Bool("reset-connections", false, resetConnectionsUsage)
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -470,7 +470,10 @@ func runCapture(ctx context.Context, cfg config.Config, set *profiles.Set, match
 	return runCaptureLoop(ctx, cfg, set, matcher, runner, sink, hooks, stderr)
 }
 
-const resetConnectionsDelay = time.Second
+const (
+	resetConnectionsDelay = time.Second
+	resetConnectionsUsage = "after startup, close the port-443 connections of Codex and of Go agents such as Crush that were already running, so that they reconnect and can be read; aborts requests in progress"
+)
 
 func resetGoConnections(ctx context.Context, path string, emitOps func(live.OpEvent)) {
 	timer := time.NewTimer(resetConnectionsDelay)
