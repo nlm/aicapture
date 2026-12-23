@@ -11,6 +11,9 @@ import (
 // flowRetention is how long idle connections are remembered.
 const flowRetention = 10 * time.Minute
 
+// crowdedRetention applies instead when the kernel's list gets full.
+const crowdedRetention = 5 * time.Second
+
 // ledger holds what was already passed on of the kernel's running totals, to
 // tell what is new. Totals can arrive late, or twice, but nothing gets lost
 // when some of them don't arrive.

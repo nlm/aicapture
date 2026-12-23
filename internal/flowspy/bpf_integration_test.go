@@ -491,6 +491,9 @@ func TestBPFSourceIntegrationTooManyConnections(t *testing.T) {
 	for i := range keys {
 		keys[i].Pid = uint32(i + 1)
 		values[i] = bpfFlow{Born: 1, Last: uint64(monotonicNowNS())}
+		if i%2 == 0 {
+			values[i].Last -= uint64(time.Minute)
+		}
 	}
 	if _, err := flows.BatchUpdate(keys, values, nil); err != nil {
 		t.Fatal(err)
@@ -508,6 +511,14 @@ func TestBPFSourceIntegrationTooManyConnections(t *testing.T) {
 	conn.Write([]byte("x"))
 	if lost, _ := src.Lost(); lost == 0 {
 		t.Error("loss not counted")
+	}
+
+	// Idle ones make room soon, because their totals were read.
+	time.Sleep(2 * sweepEvery)
+	before, _ := src.Lost()
+	conn.Write([]byte("x"))
+	if lost, _ := src.Lost(); lost != before {
+		t.Error("still no room")
 	}
 	cancel()
 	if err := <-done; err != nil {

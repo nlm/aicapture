@@ -543,16 +543,21 @@ func (s *bpfSource) sweepFlows(emit func(SocketEvent)) {
 		n, err := m.BatchLookup(&cursor, keys[:], values[:], nil)
 		for i := range n {
 			flows[keys[i]] = values[i]
-			idle := time.Duration(now - int64(values[i].Last))
-			if values[i].Flags&flowClosed != 0 || idle > flowRetention {
-				_ = m.Delete(&keys[i]) // if it is used again, it gets a new entry
-			}
 		}
 		if err != nil {
 			if !errors.Is(err, ebpf.ErrKeyNotExist) {
 				s.status.Error = err.Error()
 			}
 			break
+		}
+	}
+	retention := flowRetention
+	if len(flows) > int(m.MaxEntries())/2 {
+		retention = crowdedRetention
+	}
+	for key, flow := range flows {
+		if flow.Flags&flowClosed != 0 || time.Duration(now-int64(flow.Last)) > retention {
+			_ = m.Delete(&key) // if it is used again, it gets a new entry
 		}
 	}
 	s.mu.Unlock()
