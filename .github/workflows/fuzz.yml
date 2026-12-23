@@ -1,0 +1,32 @@
+name: Fuzz
+
+on:
+  schedule:
+    - cron: "41 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: FuzzParser, package: ecapture }
+          - { target: FuzzReassembler, package: httpstream }
+          - { target: FuzzSSE, package: httpstream }
+          - { target: FuzzExtractor, package: metrics }
+          - { target: FuzzPayload, package: flowspy }
+          - { target: FuzzLocate, package: bundledtls }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go test ./internal/${{ matrix.package }} -run '^$' -fuzz '^${{ matrix.target }}$' -fuzztime 5m
+      - name: Show the failing input
+        if: failure()
+        run: cat internal/${{ matrix.package }}/testdata/fuzz/${{ matrix.target }}/*
