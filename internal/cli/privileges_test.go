@@ -60,8 +60,8 @@ func TestDoctorChecksWhatProbesNeed(t *testing.T) {
 	cfg := config.Defaults()
 	for caps, ok := range map[uint64]bool{1<<39 | 1<<38 | 1<<19 | 1<<12: false, 1<<39 | 1<<38 | 1<<21 | 1<<19 | 1<<12: true} {
 		found := false
-		for _, r := range RunChecks(cfg, resolvedSet(t, cfg, noLookup), DoctorEnv{UID: 1000, CapEff: caps, NeedsSysAdmin: true}) {
-			if r.Name == "perf_event_paranoid" {
+		for _, r := range RunChecks(cfg, resolvedSet(t, cfg, noLookup), DoctorEnv{UID: 1000, CapEff: caps}) {
+			if r.Name == "attach probes" {
 				found = true
 				if r.OK != ok || r.Required || !strings.Contains(r.Detail, "CAP_SYS_ADMIN") {
 					t.Errorf("%x: %+v", caps, r)

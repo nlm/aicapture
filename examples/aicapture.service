@@ -25,10 +25,8 @@ ExecStart=/usr/local/bin/aicapture capture --config /etc/aicapture/config.toml
 Restart=on-failure
 RestartSec=5
 
-AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_SYS_PTRACE CAP_NET_ADMIN CAP_DAC_READ_SEARCH
-# Where `sysctl kernel.perf_event_paranoid` is above 2 (Ubuntu, Debian), attaching
-# probes needs this one as well:
-# AmbientCapabilities=CAP_SYS_ADMIN
+# CAP_SYS_ADMIN is for attaching probes to agents. --mode traffic works without.
+AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_SYS_PTRACE CAP_NET_ADMIN CAP_DAC_READ_SEARCH CAP_SYS_ADMIN
 NoNewPrivileges=true
 # Raise the memlock limit for the in-process eBPF flow collector.
 LimitMEMLOCK=infinity

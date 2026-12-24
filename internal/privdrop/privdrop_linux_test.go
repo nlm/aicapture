@@ -48,10 +48,7 @@ func TestDropped(t *testing.T) {
 		t.Fatal(err)
 	}
 	fields := strings.Join(strings.Fields(string(status)), " ")
-	caps := "000000c000081004"
-	if NeedsSysAdmin() {
-		caps = "000000c000281004"
-	}
+	const caps = "000000c000281004"
 	for _, want := range []string{
 		"Uid: 65534 65534 65534 65534", "Gid: 65534 65534 65534 65534", "Groups: NStgid", "NoNewPrivs: 1", "Seccomp: 2",
 		"CapPrm: " + caps, "CapEff: " + caps, "CapBnd: " + caps, "CapAmb: " + caps,

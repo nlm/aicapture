@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"runtime"
-	"slices"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -49,10 +48,6 @@ func dropThread() error {
 	var have, keep [2]unix.CapUserData
 	if err := unix.Capget(&header, &have[0]); err != nil {
 		return fmt.Errorf("read capabilities: %w", err)
-	}
-	needed := needed
-	if NeedsSysAdmin() {
-		needed = append(slices.Clip(needed), sysAdmin)
 	}
 	for _, c := range needed {
 		word, bit := c/32, uint32(1)<<(c%32)

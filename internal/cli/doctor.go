@@ -21,7 +21,6 @@ type CheckResult struct {
 }
 
 type DoctorEnv struct {
-	NeedsSysAdmin bool // to attach probes
 	UID           int
 	CapEff        uint64
 	Stat          func(string) (os.FileInfo, error)
@@ -132,10 +131,10 @@ func RunChecks(cfg config.Config, set *profiles.Set, env DoctorEnv) []CheckResul
 		}
 	}
 
-	if env.NeedsSysAdmin && env.UID != 0 {
-		r := CheckResult{Name: "perf_event_paranoid", OK: env.CapEff&(1<<21) != 0, Detail: "above 2, and CAP_SYS_ADMIN is there"}
+	if env.UID != 0 {
+		r := CheckResult{Name: "attach probes", OK: env.CapEff&(1<<21) != 0, Detail: "CAP_SYS_ADMIN is there"}
 		if !r.OK {
-			r.Detail = "kernel.perf_event_paranoid is above 2, so reading requests also needs CAP_SYS_ADMIN"
+			r.Detail = "reading requests also needs CAP_SYS_ADMIN (--mode traffic doesn't)"
 		}
 		results = append(results, r)
 	}

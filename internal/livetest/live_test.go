@@ -434,7 +434,6 @@ func TestSystemdUnit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	paranoid, _ := os.ReadFile("/proc/sys/kernel/perf_event_paranoid")
 	name := fmt.Sprintf("aicapture-livetest-%d", os.Getpid())
 	args := []string{"--quiet", "--pipe", "--wait", "--collect", "--unit=" + name, fmt.Sprintf("--property=NetworkNamespacePath=/proc/%d/ns/net", os.Getpid())}
 	var check, command string
@@ -443,9 +442,6 @@ func TestSystemdUnit(t *testing.T) {
 	service, _, _ = strings.Cut(service, "\n[")
 	for line := range strings.Lines(service) {
 		line = strings.TrimSpace(line)
-		if line == "# AmbientCapabilities=CAP_SYS_ADMIN" && strings.TrimSpace(string(paranoid)) > "2" {
-			line = strings.TrimPrefix(line, "# ")
-		}
 		line = strings.NewReplacer("/usr/local/bin", dir, "/etc/aicapture", dir, "User=aicapture", "User=nobody", "Group=aicapture", "Group=nogroup").Replace(line)
 		switch key, value, _ := strings.Cut(line, "="); {
 		case line == "" || strings.HasPrefix(line, "#"):

@@ -23,7 +23,6 @@ import (
 	"github.com/nlm/aicapture/internal/eventsink"
 	"github.com/nlm/aicapture/internal/flowspy"
 	"github.com/nlm/aicapture/internal/live"
-	"github.com/nlm/aicapture/internal/privdrop"
 	"github.com/nlm/aicapture/internal/profiles"
 	"github.com/nlm/aicapture/internal/tui"
 )
@@ -171,7 +170,6 @@ func runDoctorCmd(args []string, stdout, stderr io.Writer) int {
 	env := DoctorEnv{
 		UID:           os.Geteuid(),
 		CapEff:        capEff,
-		NeedsSysAdmin: privdrop.NeedsSysAdmin(),
 		Stat:          os.Stat,
 		LookPath:      exec.LookPath,
 		Interfaces:    listInterfaceNames(),
