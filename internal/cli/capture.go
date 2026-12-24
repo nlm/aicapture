@@ -573,6 +573,7 @@ func runCaptureLoop(ctx context.Context, cfg config.Config, set *profiles.Set, m
 	p := pipeline.NewPipeline(opts)
 	records := make(chan ecapture.Record, 1024)
 	errCh := make(chan error, 1)
+	matcher.ScopePIDs() // remembers the agents, which can end before their requests arrive
 	go func() {
 		errCh <- sup.Run(ctx, records)
 	}()
@@ -625,6 +626,7 @@ func runCaptureLoop(ctx context.Context, cfg config.Config, set *profiles.Set, m
 		case now := <-opsTicker.C:
 			p.FlushOps(now)
 		case now := <-heartbeatTicker.C:
+			matcher.ScopePIDs()
 			emitOps(live.OpEvent{Time: now, Level: "info", Probe: "watch", Code: "heartbeat"})
 		case <-statusTick:
 			hooks.OnStatus(statusSource.Statuses())
