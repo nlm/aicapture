@@ -183,6 +183,19 @@ func TestStrangeNames(t *testing.T) {
 	}
 }
 
+// Over a WebSocket, the status is any number that the server sends.
+func TestStrangeStatuses(t *testing.T) {
+	m := New("v1")
+	for i := range 2000 {
+		r := answered("a")
+		r.Status = i * 7
+		m.Request(r)
+	}
+	if n := strings.Count(scrape(t, m), "aicapture_requests_total{"); n > 502 {
+		t.Errorf("%d series", n)
+	}
+}
+
 func TestLint(t *testing.T) {
 	m := New("v1")
 	m.Request(answered("a"))

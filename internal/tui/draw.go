@@ -58,9 +58,12 @@ func (m Model) draw() (f *frame, scroll int) {
 		if m.detail.raw {
 			keys[3].text = "conversation"
 		}
+	case m.screen == screenSessions:
+		scroll = m.drawSessions(body)
+		keys = []shortcut{keyEsc, {"enter", "requests", "enter"}, keyFilter, keyWindow, keyPause, keyHelp, keyQuit}
 	case m.screen == screenAgents && m.agent != "":
 		m.drawAgent(body)
-		keys = []shortcut{keyEsc, {"r", "requests", "r"}, {"t", "traffic", "t"}, keyWindow, keyHelp, keyQuit}
+		keys = []shortcut{keyEsc, {"s", "sessions", "s"}, {"r", "requests", "r"}, {"t", "traffic", "t"}, keyWindow, keyHelp, keyQuit}
 	case m.screen == screenAgents:
 		scroll = m.drawAgents(body)
 		keys = []shortcut{keyEnter, keyFilter, keySort, keyWindow, keyPause, keyHelp, keyQuit}
@@ -126,7 +129,7 @@ func (m Model) drawTop(f *frame) {
 	var starts [screenCount + 1]int
 	for s, name := range screenNames {
 		starts[s] = l.width()
-		if screen(s) == m.screen {
+		if screen(s) == m.screen || screen(s) == screenAgents && m.screen == screenSessions {
 			l = append(l, span{text: " " + name + " ", ink: inkBlue, bold: true, reverse: true})
 		} else {
 			l = append(l, sp(" "+name+" ", inkText))
@@ -193,12 +196,13 @@ func (m Model) drawHelp(f *frame) {
 		{"enter", "open, or expand"},
 		{"esc", "go back, then clear the filter"},
 		{"/", "filter: words that must all match"},
-		{"", "agent:NAME shows one agent only"},
+		{"", "agent:NAME shows one agent only,"},
+		{"", "session:ID and subagent:ID too"},
 		{"c", "clear the filter"},
 		{"s, S", "sort by the next column, reverse"},
 		{"w", "time window: 15m, 1h, 24h"},
 		{"p, F7", "pause the display, not the capture"},
-		{"r, t", "requests or traffic of an agent"},
+		{"r, t, s", "agent: requests, traffic, sessions"},
 		{"e", "requests: errors only"},
 		{"n, p, v", "request: next, previous, raw JSON"},
 		{"g", "traffic: group differently"},

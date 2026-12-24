@@ -313,7 +313,7 @@ func (m Model) drawAgent(f *frame) {
 	if n := len(a.profile.MatchedPIDs); n > 0 {
 		running = count(n, "process")
 	}
-	m.crumbs(f, "Agents", join(line{bold(a.name)}, dim(running), coverageText(a.profile), m.shownFilter()))
+	m.crumbs(f, "Agents", join(line{bold(a.name)}, dim(running), coverageText(a.profile), txt(a.sessionCount()), m.shownFilter()))
 	if m.roomy() {
 		f.blank(1)
 	}

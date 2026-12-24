@@ -247,12 +247,12 @@ func TestNothingRunning(t *testing.T) {
 }
 
 func TestEveryScreenFitsEverySize(t *testing.T) {
-	s := fixture()
+	s := withSessions(fixture())
 	s.Save(metrics.Record{ExchangeID: "evil", Agent: "x\x1b[2J\nname", Model: strings.Repeat("長い", 50), Error: "a\r\nb\tc", StartedAt: fixtureNow, Finished: true})
 	for _, width := range []int{1, 20, 50, 63, 80, 99, 100, 120, 233} {
 		for _, height := range []int{1, 5, 12, 17, 24, 31, 32, 50} {
 			c := open(t, s, Options{CapturePayloads: true}, width, height)
-			for _, keys := range []string{"", "enter", "r", "enter", "v", "esc esc esc 3", "enter down enter", "g", "g", "4", "end", "/", "esc ?"} {
+			for _, keys := range []string{"", "enter", "r", "enter", "v", "esc esc esc 3", "enter down enter", "g", "g", "4", "end", "/", "esc", "esc esc 1 enter s", "down", "enter", "esc ?"} {
 				c.press(strings.Fields(keys)...)
 				lines := strings.Split(c.m.View().Content, "\n")
 				if len(lines) > height {

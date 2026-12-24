@@ -30,7 +30,10 @@ const (
 	screenRequests
 	screenTraffic
 	screenHealth
-	screenCount
+	screenCount // of those with a tab
+
+	screenSessions = screenCount // opens from the page of an agent
+	allScreens     = screenCount + 1
 )
 
 var screenNames = [screenCount]string{"Agents", "Requests", "Traffic", "Health"}
@@ -79,8 +82,8 @@ type Model struct {
 	typing       bool
 	filterBefore string
 
-	cursors      [screenCount]cursor
-	sorts        [screenCount]sorting
+	cursors      [allScreens]cursor
+	sorts        [allScreens]sorting
 	errorsOnly   bool
 	warningsOnly bool
 	grouping     int
@@ -91,6 +94,7 @@ type Model struct {
 	agents   []agent          // sorted
 	requests []metrics.Record // sorted
 	tree     []node           // visible
+	sessions []sessionRow     // of the open agent
 
 	detail detail
 	drawn  *frame
@@ -311,6 +315,10 @@ func (m Model) screenKey(key string) (Model, tea.Cmd) {
 		return m, nil
 	case key == "p":
 		return m.pause()
+	case m.screen == screenSessions:
+		if i := m.cursors[screenSessions].index; key == "enter" && i < len(m.sessions) {
+			return m.openSession(m.sessions[i]), nil
+		}
 	case m.screen == screenAgents:
 		name := m.agent
 		if name == "" {
@@ -329,6 +337,8 @@ func (m Model) screenKey(key string) (Model, tea.Cmd) {
 			if m.agent == "" {
 				return m.nextSort(key), nil
 			}
+			m.cursors[screenSessions] = cursor{}
+			return m.open(place{screen: screenSessions, agent: m.agent, filter: m.filter}), nil
 		}
 	case m.screen == screenRequests:
 		switch key {
@@ -471,7 +481,7 @@ func (m Model) move(by int) Model {
 		m.detail.scroll = max(0, m.detail.scroll+by) // drawing it limits this
 		return m
 	}
-	if m.agent != "" {
+	if m.agent != "" && m.screen != screenSessions {
 		return m
 	}
 	c := &m.cursors[m.screen]
@@ -488,6 +498,8 @@ func (m Model) length() int {
 		return len(m.requests)
 	case screenTraffic:
 		return len(m.tree)
+	case screenSessions:
+		return len(m.sessions)
 	}
 	return math.MaxInt32 // drawing it limits this
 }
@@ -503,6 +515,8 @@ func (m Model) keyAt(i int) string {
 		return m.requests[i].ExchangeID
 	case m.screen == screenTraffic:
 		return m.tree[i].key
+	case m.screen == screenSessions:
+		return m.sessions[i].key()
 	}
 	return ""
 }
@@ -541,11 +555,19 @@ func (m Model) update() Model {
 	m.agents = sortAgents(slices.Clone(m.view.agents), m.sorts[screenAgents])
 	m.requests = sortRequests(m.listedRequests(), m.sorts[screenRequests], m.now)
 	m.tree = m.buildTree()
+	m.sessions = nil
+	if m.screen == screenSessions {
+		a, _ := m.view.agent(m.agent)
+		m.sessions = a.sessions()
+	}
 	return m.redraw()
 }
 
 func (m Model) redraw() Model {
-	for s := range screenCount {
+	for s := range allScreens {
+		if s == screenSessions && m.screen != s {
+			continue // its list is empty, but it can be opened again
+		}
 		at := m
 		at.screen = s
 		c := &m.cursors[s]
@@ -569,7 +591,7 @@ func (m Model) redraw() Model {
 	switch {
 	case m.request != "":
 		m.detail.scroll = scroll
-	case m.agent == "":
+	case m.agent == "" || m.screen == screenSessions:
 		m.cursors[m.screen].scroll = scroll
 		if m.screen == screenHealth {
 			m.cursors[m.screen].index = scroll
@@ -580,7 +602,7 @@ func (m Model) redraw() Model {
 
 func (m Model) unavailable() string {
 	switch {
-	case m.opts.Mode == "traffic" && m.screen == screenRequests:
+	case m.opts.Mode == "traffic" && (m.screen == screenRequests || m.screen == screenSessions):
 		return "Requests aren't read in traffic mode. Start aicapture tui with --mode all to see them."
 	case m.opts.Mode == "inference" && m.screen == screenTraffic:
 		return "Connections aren't watched in inference mode. Start aicapture tui with --mode all to see them."

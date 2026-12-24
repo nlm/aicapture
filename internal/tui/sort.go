@@ -11,7 +11,7 @@ import (
 )
 
 // sortOrders are what the s key goes through. The first is the default.
-var sortOrders = [screenCount][]string{
+var sortOrders = [allScreens][]string{
 	screenAgents:   {"requests", "ttft", "speed", "input", "output", "errors", "traffic", "agent"},
 	screenRequests: {"time", "ttft", "total", "speed", "input", "output", "status", "agent", "model"},
 	screenTraffic:  {"bytes", "conns", "sent", "received", "seen", "name"},

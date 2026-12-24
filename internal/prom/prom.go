@@ -117,8 +117,10 @@ func (m *Metrics) Request(r metrics.Record) {
 	case r.Error != "" || r.Status >= 400:
 		result = "error"
 	}
-	if r.Status > 0 {
+	if r.Status >= 100 && r.Status <= 599 {
 		code = strconv.Itoa(r.Status)
+	} else if r.Status != 0 {
+		code = "other"
 	}
 	m.requests.WithLabelValues(append(labels, code, result)...).Inc()
 	count := func(c *prometheus.CounterVec, n *int64, more ...string) {

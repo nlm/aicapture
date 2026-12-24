@@ -261,7 +261,7 @@ func tokenFrame(r metrics.Record, width int) *frame {
 }
 
 func requestFrame(r metrics.Record, width int) *frame {
-	f := newFrame(width, 9)
+	f := newFrame(width, 11)
 	f.heading("Request", nil)
 	f.add(field("Endpoint", txt(cmp.Or(r.Host, "unknown host")+r.Endpoint)))
 	protocol := map[string]string{"h2": "HTTP/2", "http/1.1": "HTTP/1.1"}[r.Protocol]
@@ -271,6 +271,12 @@ func requestFrame(r metrics.Record, width int) *frame {
 	}
 	f.add(field("Protocol", txt(protocol)))
 	f.add(field("Process", txt(fmt.Sprintf("%s, pid %d", cmp.Or(r.PName, "unknown"), r.PID))))
+	if r.SessionID != "" {
+		f.add(field("Session", txt(r.SessionID)))
+	}
+	if r.SubagentID != "" {
+		f.add(field("Subagent", txt(subagentName(r.Caller))))
+	}
 	size := formatBytes(r.RequestBytes) + " sent"
 	if r.Finished {
 		size += ", " + formatBytes(r.ResponseBytes) + " received"
