@@ -18,6 +18,7 @@ import (
 	"github.com/nlm/aicapture/internal/config"
 	"github.com/nlm/aicapture/internal/connreset"
 	"github.com/nlm/aicapture/internal/ecapture"
+	"github.com/nlm/aicapture/internal/eventsink"
 	"github.com/nlm/aicapture/internal/flowspy"
 	"github.com/nlm/aicapture/internal/langfuse"
 	"github.com/nlm/aicapture/internal/live"
@@ -256,11 +257,18 @@ func opsWriter(cfg config.Config, stderr io.Writer) io.Writer {
 	return io.Discard
 }
 
+// output is where requests, traffic and events go.
+type output interface {
+	requests() captureSink
+	traffic() trafficSink
+	emitEvent(eventsink.Event)
+}
+
 // runAll captures requests and traffic together, so that connections can be
 // marked as readable. If one of them fails, both end.
-func runAll(ctx context.Context, set *profiles.Set, matcher *profiles.Matcher, e *exporter, openFlows func() (flowspy.Source, error), stderr io.Writer, capture func(context.Context, captureHooks) error) error {
-	coverage := newCoverageTracker(set, e.emitEvent)
-	collector := newTrafficCollector(set, matcher, flowTee{e.traffic(), coverage}, coverage.op, stderr)
+func runAll(ctx context.Context, set *profiles.Set, matcher *profiles.Matcher, out output, openFlows func() (flowspy.Source, error), stderr io.Writer, capture func(context.Context, captureHooks) error) error {
+	coverage := newCoverageTracker(set, out.emitEvent)
+	collector := newTrafficCollector(set, matcher, flowTee{out.traffic(), coverage}, coverage.op, stderr)
 	src, err := openFlows()
 	if err != nil {
 		return err
@@ -275,13 +283,7 @@ func runAll(ctx context.Context, set *profiles.Set, matcher *profiles.Matcher, e
 			cancel()
 		}
 	})
-	captureErr := capture(ctx, captureHooks{
-		OnOps: coverage.op,
-		OnInference: func(pid int64, remote netip.AddrPort, agent, host string) {
-			collector.MarkInference(pid, remote, agent, host)
-			coverage.inference(agent)
-		},
-	})
+	captureErr := capture(ctx, coverage.hooks(collector))
 	cancel()
 	wg.Wait()
 	return errors.Join(captureErr, flowErr)

@@ -1,12 +1,14 @@
 package cli
 
 import (
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/nlm/aicapture/internal/bundledtls"
 	"github.com/nlm/aicapture/internal/eventsink"
+	"github.com/nlm/aicapture/internal/flowspy"
 	"github.com/nlm/aicapture/internal/live"
 	"github.com/nlm/aicapture/internal/profiles"
 )
@@ -36,6 +38,20 @@ type agentCoverage struct {
 
 func newCoverageTracker(set *profiles.Set, emit func(eventsink.Event)) *coverageTracker {
 	return &coverageTracker{set: set, emit: emit, state: map[string]agentCoverage{}}
+}
+
+// hooks tell the tracker what a capture sees, and collector, if there is one,
+// which connections are for inference.
+func (c *coverageTracker) hooks(collector *flowspy.Collector) captureHooks {
+	return captureHooks{
+		OnOps: c.op,
+		OnInference: func(pid int64, remote netip.AddrPort, agent, host string) {
+			if collector != nil {
+				collector.MarkInference(pid, remote, agent, host)
+			}
+			c.inference(agent)
+		},
+	}
 }
 
 func (c *coverageTracker) op(ev live.OpEvent) {

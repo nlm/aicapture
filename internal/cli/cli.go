@@ -29,7 +29,7 @@ import (
 )
 
 func usage(w io.Writer) {
-	fmt.Fprintln(w, "usage: aicapture <capture|doctor|tui|version> [flags]")
+	fmt.Fprintln(w, "usage: aicapture <tui|capture|prometheus|doctor|version> [flags]")
 }
 
 func Run(args []string, stdout, stderr io.Writer) int {
@@ -40,6 +40,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "capture":
 		return runCaptureCmd(args[1:], stdout, stderr)
+	case "prometheus":
+		return runPrometheusCmd(args[1:], stderr)
 	case "doctor":
 		return runDoctorCmd(args[1:], stdout, stderr)
 	case "tui":
