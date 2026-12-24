@@ -60,7 +60,7 @@ func TestBPFSourceIntegrationCapturesTCPFlow(t *testing.T) {
 	if err := src.SetScope([]int64{pid}); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	events := make(chan SocketEvent, 256)
 	done := make(chan error, 1)
@@ -92,8 +92,7 @@ func TestBPFSourceIntegrationCapturesTCPFlow(t *testing.T) {
 		_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
 	}()
 
-	// Allow the source goroutine to attach its BPF programs before generating traffic.
-	time.Sleep(150 * time.Millisecond)
+	waitAttached(t, src)
 	conn, err := net.Dial("tcp4", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
@@ -154,7 +153,7 @@ func TestBPFSourceIntegrationCapturesWritevPayload(t *testing.T) {
 	if err := src.SetScope([]int64{pid}); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	events := make(chan SocketEvent, 256)
 	done := make(chan error, 1)
@@ -185,8 +184,7 @@ func TestBPFSourceIntegrationCapturesWritevPayload(t *testing.T) {
 		_, _ = conn.Read(buf)
 	}()
 
-	// Allow the source goroutine to attach its BPF programs before generating traffic.
-	time.Sleep(150 * time.Millisecond)
+	waitAttached(t, src)
 	conn, err := net.Dial("tcp4", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
@@ -278,7 +276,7 @@ func TestBPFSourceIntegrationSeesChildrenAtOnce(t *testing.T) {
 	if err := src.SetScope([]int64{int64(os.Getpid())}); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	ln, err := net.Listen("tcp4", ownAddress(t)+":0")
 	if err != nil {
@@ -299,7 +297,7 @@ func TestBPFSourceIntegrationSeesChildrenAtOnce(t *testing.T) {
 			}
 		}
 	}()
-	time.Sleep(150 * time.Millisecond)
+	waitAttached(t, src)
 	cmd := exec.CommandContext(ctx, "bash", "-c", fmt.Sprintf("echo hello > /dev/tcp/%s/%d", ownAddress(t), ln.Addr().(*net.TCPAddr).Port))
 	if err := cmd.Run(); err != nil {
 		t.Skipf("needs bash: %v", err)
@@ -327,12 +325,12 @@ func TestBPFSourceIntegrationScope(t *testing.T) {
 	if err := src.SetScope([]int64{int64(os.Getpid())}); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	block := make(chan struct{})
 	done := make(chan error, 1)
 	go func() { done <- src.Run(ctx, func(SocketEvent) { <-block }) }()
-	time.Sleep(200 * time.Millisecond)
+	waitAttached(t, src)
 
 	// Finished children don't stay in the list.
 	for range 20 {
@@ -366,6 +364,24 @@ func TestBPFSourceIntegrationScope(t *testing.T) {
 	cancel()
 	if err := <-done; err != nil {
 		t.Error(err)
+	}
+}
+
+// waitAttached waits until the source sees everything, which some kernels need
+// seconds for.
+func waitAttached(t *testing.T, src Source) {
+	t.Helper()
+	s := src.(*bpfSource)
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		s.mu.Lock()
+		attached := len(s.links) > 0
+		s.mu.Unlock()
+		if attached {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("not attached")
+		}
 	}
 }
 
@@ -412,7 +428,7 @@ func TestBPFSourceIntegrationCountsAllBytes(t *testing.T) {
 	}()
 	port := uint16(ln.Addr().(*net.TCPAddr).Port)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	busy := make(chan struct{})
 	const connections, writes, size = 3, 5000, 10
@@ -433,14 +449,14 @@ func TestBPFSourceIntegrationCountsAllBytes(t *testing.T) {
 				bytes += ev.Bytes
 				packets += ev.Packets
 			case EventClose:
-				closed++
-				if closed == connections {
-					cancel()
-				}
+				closed++ // twice if the first look at all sockets saw it too
+			}
+			if closed >= connections && packets >= connections*writes {
+				cancel()
 			}
 		})
 	}()
-	time.Sleep(200 * time.Millisecond)
+	waitAttached(t, src)
 	noise, err := net.Dial("udp4", "127.0.0.1:9")
 	if err != nil {
 		t.Fatal(err)
@@ -463,7 +479,7 @@ func TestBPFSourceIntegrationCountsAllBytes(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if closed != connections || bytes != connections*writes*size || packets != connections*writes {
+	if closed < connections || bytes != connections*writes*size || packets != connections*writes {
 		t.Errorf("%d connections closed after %d bytes in %d packets", closed, bytes, packets)
 	}
 	if lost, _ := src.(LossCounter).Lost(); lost != 0 {
@@ -501,11 +517,11 @@ func TestBPFSourceIntegrationTooManyConnections(t *testing.T) {
 	if _, err := flows.BatchUpdate(keys, values, nil); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- src.Run(ctx, func(SocketEvent) {}) }()
-	time.Sleep(200 * time.Millisecond)
+	waitAttached(t, src)
 	server, err := net.ListenPacket("udp4", ownAddress(t)+":0")
 	if err != nil {
 		t.Fatal(err)

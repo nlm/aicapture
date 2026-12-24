@@ -47,14 +47,20 @@ typedef __u32 __be32;
 
 #define PAYLOAD_CAP 1024
 
-/* iov_iter layouts: 6.3+ (iter_type/__iov/__ubuf_iovec) vs pre-6.3
- * (type/iov), which also shifted the ITER_IOVEC enum value. In the legacy
- * layout bit 0 of type carries the data direction (write/source sets it), so
- * it must be masked off when checking the iterator kind. */
-#define ITER_UBUF 0
-#define ITER_IOVEC 1
-#define ITER_IOVEC_LEGACY 0
-#define ITER_LEGACY_DIR 1
+/* The kinds of iov_iter. Kernels number them differently, so the values here
+ * mean nothing: bpf_core_enum_value asks the running one. */
+enum iter_type {
+	ITER_IOVEC = 1,
+	ITER_UBUF = 2, /* Linux 6.0 */
+};
+
+/* __builtin_preserve_enum_value() kinds (enum bpf_enum_value_kind). */
+#define BPF_ENUMVAL_EXISTS 0
+#define BPF_ENUMVAL_VALUE 1
+#define bpf_core_enum_value_exists(type, value) \
+	__builtin_preserve_enum_value(*(typeof(type) *)value, BPF_ENUMVAL_EXISTS)
+#define bpf_core_enum_value(type, value) \
+	__builtin_preserve_enum_value(*(typeof(type) *)value, BPF_ENUMVAL_VALUE)
 
 /* __builtin_preserve_field_info() kind (enum bpf_field_info_kind). */
 #define BPF_FIELD_EXISTS 2
@@ -112,7 +118,6 @@ struct iovec {
 };
 
 struct iov_iter {
-	/* Kernel 6.3+ layout. */
 	__u8 iter_type;
 	__u64 iov_offset;
 	union {
@@ -123,9 +128,10 @@ struct iov_iter {
 		};
 	};
 	unsigned long nr_segs;
-	/* Kernel 5.8-6.2 layout; only accessed behind field-exists guards. */
+	/* Older kernels; only accessed behind field-exists guards. */
 	__u8 type;
 	const struct iovec *iov;
+	void *ubuf;
 };
 
 struct msghdr {
@@ -514,46 +520,23 @@ static __always_inline struct flow *get_flow(const struct flow_key *key)
 	return bpf_map_lookup_elem(&flow_state, key);
 }
 
-/*
- * copy_user_payload copies up to cap bytes from a user buffer into dst
- * (ring buffer memory) using fixed 8-byte/1-byte helper sizes so the
- * verifier can prove every access stays inside dst.
- */
-static __always_inline __u32 copy_user_payload(__u8 *dst, __u32 cap,
+/* copy_user_payload copies up to PAYLOAD_CAP bytes from a user buffer into dst,
+ * which has room for them. */
+static __always_inline __u32 copy_user_payload(__u8 *dst, __u64 size,
 					       const __u8 *src, __u64 avail,
 					       __u64 skip)
 {
-	__u32 n, full;
-	const __u8 *base;
-
 	if (skip >= avail)
 		return 0;
-	avail -= skip;
-	n = cap;
-	if (avail < (__u64)n)
-		n = (__u32)avail;
-	if (n == 0)
+	if (size > avail - skip)
+		size = avail - skip;
+	/* Older kernels only accept a limit that is checked right before. */
+	asm volatile("" : "+r"(size));
+	if (size == 0 || size > PAYLOAD_CAP)
 		return 0;
-	base = src + skip;
-	full = n & ~7U;
-
-	for (int i = 0; i < 128; i++) {
-		__u32 off = (__u32)i * 8U;
-
-		if (off >= full)
-			break;
-		if (bpf_probe_read_user(dst + off, 8, base + off) != 0)
-			return off;
-	}
-	for (int i = 0; i < 7; i++) {
-		__u32 off = full + (__u32)i;
-
-		if (off >= n)
-			break;
-		if (bpf_probe_read_user(dst + off, 1, base + off) != 0)
-			return off;
-	}
-	return n;
+	if (bpf_probe_read_user(dst, size, src + skip) != 0)
+		return 0;
+	return size;
 }
 
 /*
@@ -594,97 +577,69 @@ static __always_inline int iter_from_iov(const struct iovec *iov,
 	return 0;
 }
 
-/* Current iov_iter layout (kernel 6.3+): __iov points at struct iovec[]. */
-static __always_inline int iter_user_iov_new(struct msghdr *msg, __u64 skip,
-					     struct recv_saved *out)
-{
-	const struct iovec *iov = NULL;
-	unsigned long nr_segs = 0;
-
-	bpf_probe_read_kernel(&iov, 8,
-			      __builtin_preserve_access_index(&msg->msg_iter.__iov));
-	bpf_probe_read_kernel(&nr_segs, 8,
-			      __builtin_preserve_access_index(&msg->msg_iter.nr_segs));
-	return iter_from_iov(iov, nr_segs, skip, out);
-}
-
-/* Legacy iov_iter layout (kernel 5.8-6.2): iov points at struct iovec[]. */
-static __always_inline int iter_user_iov_legacy(struct msghdr *msg, __u64 skip,
-						struct recv_saved *out)
-{
-	const struct iovec *iov = NULL;
-	unsigned long nr_segs = 0;
-
-	bpf_probe_read_kernel(&iov, 8,
-			      __builtin_preserve_access_index(&msg->msg_iter.iov));
-	bpf_probe_read_kernel(&nr_segs, 8,
-			      __builtin_preserve_access_index(&msg->msg_iter.nr_segs));
-	return iter_from_iov(iov, nr_segs, skip, out);
-}
-
 /*
  * Locate the user buffer referenced by msg's iterator without copying.
  *
- * Supports both iov_iter layouts:
- *  - kernel 6.3+: u8 iter_type, iov_offset, union { __ubuf_iovec; __iov; },
- *    nr_segs; ITER_UBUF=0, ITER_IOVEC=1.
- *  - kernel 5.8-6.2: u8 type, iov_offset, const struct iovec *iov, nr_segs;
- *    ITER_IOVEC=0 with bit 0 carrying direction (write/source = 1).
- * Field-existence checks select the layout and guard each layout-specific
- * field so the unused branch is dead and its CO-RE relocations are pruned.
+ * The kind of iterator is in "type" before Linux 5.14, together with a bit for
+ * the direction, and then in "iter_type". The buffers are in "iov" before 6.4,
+ * and then in "__iov"; a single one is in "ubuf" (6.0) or "__ubuf_iovec" (6.4).
+ * Field-existence checks make the unused branches dead, which also prunes
+ * their CO-RE relocations.
  */
 static __always_inline int iter_user_region(struct msghdr *msg,
 					    struct recv_saved *out)
 {
+	const struct iovec *iov = NULL;
+	unsigned long nr_segs = 0;
 	__u64 iov_offset = 0;
+	__u8 kind = 0;
 
 	if (!msg)
 		return 0;
-	if (bpf_core_field_exists(msg->msg_iter.iter_type)) {
-		__u8 iter_type = 0;
-
-		bpf_probe_read_kernel(&iter_type, 1,
+	if (bpf_core_field_exists(msg->msg_iter.iter_type))
+		bpf_probe_read_kernel(&kind, 1,
 				      __builtin_preserve_access_index(&msg->msg_iter.iter_type));
-		bpf_probe_read_kernel(&iov_offset, 8,
-				      __builtin_preserve_access_index(&msg->msg_iter.iov_offset));
-		if (iter_type == ITER_UBUF) {
-			const void *base = NULL;
-			__u64 len = 0;
+	else if (bpf_core_field_exists(msg->msg_iter.type))
+		bpf_probe_read_kernel(&kind, 1,
+				      __builtin_preserve_access_index(&msg->msg_iter.type));
+	else
+		return 0;
+	if (!bpf_core_field_exists(msg->msg_iter.iter_type))
+		kind &= ~1; /* the direction */
+	bpf_probe_read_kernel(&iov_offset, 8,
+			      __builtin_preserve_access_index(&msg->msg_iter.iov_offset));
 
-			if (!bpf_core_field_exists(msg->msg_iter.__ubuf_iovec.iov_base))
-				return 0;
+	if (bpf_core_enum_value_exists(enum iter_type, ITER_UBUF) &&
+	    kind == bpf_core_enum_value(enum iter_type, ITER_UBUF)) {
+		const void *base = NULL;
+		__u64 left = 0;
+
+		if (bpf_core_field_exists(msg->msg_iter.__ubuf_iovec))
 			bpf_probe_read_kernel(&base, 8,
 					      __builtin_preserve_access_index(&msg->msg_iter.__ubuf_iovec.iov_base));
-			bpf_probe_read_kernel(&len, 8,
-					      __builtin_preserve_access_index(&msg->msg_iter.__ubuf_iovec.iov_len));
-			if (!base)
-				return 0;
-			out->base = (__u64)base;
-			out->len = len;
-			out->skip = iov_offset;
-			return 1;
-		}
-		if (iter_type == ITER_IOVEC) {
-			if (!bpf_core_field_exists(msg->msg_iter.__iov))
-				return 0;
-			return iter_user_iov_new(msg, iov_offset, out);
-		}
+		else if (bpf_core_field_exists(msg->msg_iter.ubuf))
+			bpf_probe_read_kernel(&base, 8,
+					      __builtin_preserve_access_index(&msg->msg_iter.ubuf));
+		bpf_probe_read_kernel(&left, 8,
+				      __builtin_preserve_access_index(&msg->msg_iter.count));
+		if (!base)
+			return 0;
+		out->base = (__u64)base;
+		out->len = iov_offset + left;
+		out->skip = iov_offset;
+		return 1;
+	}
+	if (kind != bpf_core_enum_value(enum iter_type, ITER_IOVEC))
 		return 0;
-	}
-	if (bpf_core_field_exists(msg->msg_iter.type)) {
-		__u8 type = 0;
-
-		bpf_probe_read_kernel(&type, 1,
-				      __builtin_preserve_access_index(&msg->msg_iter.type));
-		bpf_probe_read_kernel(&iov_offset, 8,
-				      __builtin_preserve_access_index(&msg->msg_iter.iov_offset));
-		if ((type & ~ITER_LEGACY_DIR) != ITER_IOVEC_LEGACY)
-			return 0;
-		if (!bpf_core_field_exists(msg->msg_iter.iov))
-			return 0;
-		return iter_user_iov_legacy(msg, iov_offset, out);
-	}
-	return 0;
+	if (bpf_core_field_exists(msg->msg_iter.__iov))
+		bpf_probe_read_kernel(&iov, 8,
+				      __builtin_preserve_access_index(&msg->msg_iter.__iov));
+	else if (bpf_core_field_exists(msg->msg_iter.iov))
+		bpf_probe_read_kernel(&iov, 8,
+				      __builtin_preserve_access_index(&msg->msg_iter.iov));
+	bpf_probe_read_kernel(&nr_segs, 8,
+			      __builtin_preserve_access_index(&msg->msg_iter.nr_segs));
+	return iter_from_iov(iov, nr_segs, iov_offset, out);
 }
 
 /* A flow that starts or goes on: emit an event if it tells something new. */
