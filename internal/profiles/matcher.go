@@ -6,6 +6,8 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/nlm/aicapture/internal/config"
 )
@@ -36,6 +38,47 @@ type Matcher struct {
 	rules  []matcherRule
 
 	lookPath func(string) (string, error)
+	now      func() time.Time
+	ended    memory
+}
+
+const (
+	maxRemembered = 8192
+	rememberFor   = time.Minute
+)
+
+// memory is about processes that have ended, because what they sent can
+// arrive later.
+type memory struct {
+	mu     sync.Mutex
+	agents map[int64]seenAgent
+}
+
+type seenAgent struct {
+	profile string
+	at      time.Time // when the process was last seen
+}
+
+func (m *memory) remember(pid int64, profile string, now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if profile == "" {
+		delete(m.agents, pid)
+		return
+	}
+	if m.agents == nil || len(m.agents) >= maxRemembered {
+		m.agents = map[int64]seenAgent{} // those that still run come back at once
+	}
+	m.agents[pid] = seenAgent{profile, now}
+}
+
+func (m *memory) recall(pid int64, now time.Time) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if known := m.agents[pid]; now.Sub(known.at) < rememberFor {
+		return known.profile
+	}
+	return ""
 }
 
 // ProcInfo returns process metadata for pid from the matcher's lookup.
@@ -48,7 +91,7 @@ func (m *Matcher) ProcInfo(pid int64) (ProcInfo, bool) {
 
 // NewMatcher builds a matcher over the enabled profiles in set.
 func NewMatcher(set *Set, lookup ProcLookup) *Matcher {
-	m := &Matcher{set: set, lookup: lookup, lookPath: DefaultLookup}
+	m := &Matcher{set: set, lookup: lookup, lookPath: DefaultLookup, now: time.Now}
 	if set == nil {
 		return m
 	}
@@ -91,9 +134,19 @@ func (m *Matcher) Attribute(pid int64, pname string) string {
 		return ""
 	}
 	chain := m.processChain(pid, pname)
-	if len(chain) == 0 {
-		return ""
+	profile := m.match(chain)
+	if m.lookup == nil {
+		return profile
 	}
+	if chain[0].Exe != "" {
+		m.ended.remember(pid, profile, m.now())
+	} else if profile == "" {
+		return m.ended.recall(pid, m.now())
+	}
+	return profile
+}
+
+func (m *Matcher) match(chain []ProcInfo) string {
 	var best matchCandidate
 	for _, rule := range m.rules {
 		cand := matchCandidate{name: rule.name}
