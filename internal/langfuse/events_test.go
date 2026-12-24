@@ -215,3 +215,20 @@ func TestEventsMetadataOmitsPayloads(t *testing.T) {
 		t.Fatalf("langfuse events leaked payloads: %s", text)
 	}
 }
+
+func TestEventsNameSessionAndSubagent(t *testing.T) {
+	r := metrics.Record{ExchangeID: "e1", Agent: "claude", Caller: metrics.Caller{SessionID: "s1", SubagentID: "a2", ParentID: "a1", SubagentType: "Explore"}}
+	events := Events(r)
+	if got := events[0].Body.(TraceBody).SessionID; got != "s1" {
+		t.Errorf("trace session = %q, want s1", got)
+	}
+	got := events[1].Body.(GenerationBody).Metadata
+	for key, want := range map[string]string{"session_id": "s1", "subagent_id": "a2", "parent_subagent_id": "a1", "subagent_type": "Explore"} {
+		if got[key] != want {
+			t.Errorf("%s = %v, want %s", key, got[key], want)
+		}
+	}
+	if _, ok := Events(metrics.Record{ExchangeID: "e2"})[1].Body.(GenerationBody).Metadata["subagent_id"]; ok {
+		t.Error("a request without a subagent has a subagent_id")
+	}
+}

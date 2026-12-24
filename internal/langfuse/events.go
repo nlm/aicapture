@@ -24,6 +24,7 @@ type IngestionEvent struct {
 type TraceBody struct {
 	ID        string         `json:"id"`
 	Name      string         `json:"name"`
+	SessionID string         `json:"sessionId,omitempty"`
 	Timestamp string         `json:"timestamp"`
 	Metadata  map[string]any `json:"metadata,omitempty"`
 }
@@ -87,6 +88,11 @@ func metadata(r metrics.Record) map[string]any {
 		"stop_reason":    r.StopReason,
 		"request_bytes":  r.RequestBytes,
 		"response_bytes": r.ResponseBytes,
+	}
+	for key, id := range map[string]string{"session_id": r.SessionID, "subagent_id": r.SubagentID, "parent_subagent_id": r.ParentID, "subagent_type": r.SubagentType} {
+		if id != "" {
+			m[key] = id
+		}
 	}
 	if r.CaptureError != "" {
 		m["capture_error"] = r.CaptureError
@@ -175,6 +181,7 @@ func Events(r metrics.Record) []IngestionEvent {
 		Body: TraceBody{
 			ID:        traceID,
 			Name:      TraceName,
+			SessionID: r.SessionID,
 			Timestamp: startStr,
 			Metadata:  map[string]any{"agent": r.Agent},
 		},

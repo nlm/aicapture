@@ -16,7 +16,7 @@ func i64(v int64) *int64     { return &v }
 var allJSONKeys = []string{
 	"schema", "exchange_id", "connection_id", "stream_id", "protocol",
 	"started_at", "finished", "provider", "host", "endpoint", "method",
-	"model", "pid", "process", "agent", "stream", "has_reasoning", "status", "error", "capture_error",
+	"model", "pid", "process", "agent", "session_id", "subagent_id", "parent_subagent_id", "subagent_type", "stream", "has_reasoning", "status", "error", "capture_error",
 	"request_bytes", "response_bytes", "request_sent_at",
 	"response_headers_at", "first_token_at", "last_token_at", "end_at",
 	"headers_ms", "ttft_ms", "generation_ms", "total_ms", "chunks",

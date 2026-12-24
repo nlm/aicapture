@@ -42,6 +42,7 @@ type Extractor struct {
 	retired     map[string]struct{}
 	retiredRing []string
 	retiredNext int
+	roots       map[string]string // the session of each subagent
 }
 
 type exchangeState struct {
@@ -55,6 +56,7 @@ type exchangeState struct {
 	method    string
 	pid       int64
 	pname     string
+	caller    Caller
 
 	candidate  bool
 	ignored    bool
@@ -120,6 +122,7 @@ func NewExtractor(opt Options) *Extractor {
 		opt:     opt,
 		states:  make(map[string]*exchangeState),
 		retired: make(map[string]struct{}),
+		roots:   make(map[string]string),
 	}
 }
 
@@ -239,6 +242,7 @@ func (x *Extractor) handleRequestHeaders(ev httpstream.Event) []Record {
 	st.method = ev.Request.Method
 	st.pid = ev.PID
 	st.pname = ev.PName
+	st.caller = x.callerFromHeaders(ev.Request.Headers)
 	st.candidate = strings.EqualFold(st.method, "POST") && endpointMatchesHost(ev.Request.Host, ev.Request.Path, x.opt.EndpointPatterns)
 	st.provider = providerFor(ev.Request.Host, x.opt.Providers)
 	st.endpoint = stripQuery(ev.Request.Path)
@@ -278,7 +282,7 @@ func (x *Extractor) handleRequestBodyComplete(ev httpstream.Event) []Record {
 	} else {
 		st.requestSentAt = ev.Time
 	}
-	applyRequestJSON(st)
+	x.applyRequestJSON(st)
 	detect := x.opt.DetectAnyModelJSON && strings.EqualFold(st.method, "POST") && st.model != ""
 	if !st.candidate && !detect {
 		st.ignored = true
@@ -312,6 +316,7 @@ func (x *Extractor) pending(exchangeID string, st *exchangeState) Record {
 		Model:             st.model,
 		PID:               st.pid,
 		PName:             st.pname,
+		Caller:            st.caller,
 		Stream:            st.stream,
 		Status:            st.status,
 		RequestBytes:      st.reqBytes,
@@ -341,16 +346,16 @@ func (x *Extractor) keepRequest(rec *Record, st *exchangeState) {
 
 func milliseconds(d time.Duration) float64 { return d.Seconds() * 1000 }
 
-func applyRequestJSON(st *exchangeState) {
-	var obj map[string]any
-	if len(st.reqBuf) == 0 || json.Unmarshal(st.reqBuf, &obj) != nil {
-		return
-	}
+func (x *Extractor) applyRequestJSON(st *exchangeState) {
+	obj := jsonObject(st.reqBuf)
 	if s, ok := obj["model"].(string); ok {
 		st.model = s
 	}
 	if b, ok := obj["stream"].(bool); ok {
 		st.stream = st.stream || b
+	}
+	if c, ok := x.callerFromBody(obj["client_metadata"]); ok {
+		st.caller = c
 	}
 }
 
@@ -518,7 +523,7 @@ func (x *Extractor) handleError(ev httpstream.Event) []Record {
 		return nil
 	}
 	if !st.recognized {
-		applyRequestJSON(st)
+		x.applyRequestJSON(st)
 		detect := x.opt.DetectAnyModelJSON && strings.EqualFold(st.method, "POST") && st.model != ""
 		if !st.candidate && !detect {
 			x.deleteState(ev.ExchangeID)
@@ -566,6 +571,7 @@ func (x *Extractor) finalize(exchangeID string, st *exchangeState, endAt time.Ti
 		Model:             st.model,
 		PID:               st.pid,
 		PName:             st.pname,
+		Caller:            st.caller,
 		Stream:            st.stream,
 		HasReasoning:      st.hasReasoning,
 		Status:            st.status,
