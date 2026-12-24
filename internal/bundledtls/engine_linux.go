@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/features"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/ringbuf"
 	"github.com/cilium/ebpf/rlimit"
@@ -29,9 +31,14 @@ type bpfAttacher struct {
 	reader  *ringbuf.Reader
 }
 
+var errOldKernel = errors.New("reading agents that contain their own TLS library needs Linux 5.17")
+
 func openAttacher() (attacher, error) {
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return nil, fmt.Errorf("raise the memlock limit (needs root or CAP_BPF): %w", err)
+	}
+	if errors.Is(features.HaveProgramHelper(ebpf.Kprobe, asm.FnLoop), ebpf.ErrNotSupported) {
+		return nil, errOldKernel
 	}
 	a := &bpfAttacher{}
 	if loadProbes(&a.objs, true) != nil {

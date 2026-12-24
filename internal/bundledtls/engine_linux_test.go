@@ -7,6 +7,7 @@ import (
 	"context"
 	"debug/elf"
 	"encoding/binary"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,11 +30,24 @@ func TestDecodeEventRejectsShortOnes(t *testing.T) {
 	}
 }
 
-// Needs root: AICAPTURE_BPF_INTEGRATION=1 AICAPTURE_AGENT_BINARIES=/path/a:/path/b
-func TestProbesLoadAndAttach(t *testing.T) {
+func needsKernel(t *testing.T) {
+	t.Helper()
 	if os.Getenv("AICAPTURE_BPF_INTEGRATION") != "1" {
 		t.Skip("set AICAPTURE_BPF_INTEGRATION=1 to load the probes into the kernel")
 	}
+	att, err := openAttacher()
+	if errors.Is(err, errOldKernel) {
+		t.Skip(err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	att.close()
+}
+
+// Needs root: AICAPTURE_BPF_INTEGRATION=1 AICAPTURE_AGENT_BINARIES=/path/a:/path/b
+func TestProbesLoadAndAttach(t *testing.T) {
+	needsKernel(t)
 	att, err := openAttacher()
 	if err != nil {
 		t.Fatal(err)
@@ -58,9 +72,7 @@ func TestProbesLoadAndAttach(t *testing.T) {
 // Requests with a long conversation are several megabytes in one write, and
 // parts of them can be in swap.
 func TestProbesReadWholeWrites(t *testing.T) {
-	if os.Getenv("AICAPTURE_BPF_INTEGRATION") != "1" {
-		t.Skip("set AICAPTURE_BPF_INTEGRATION=1 to load the probes into the kernel")
-	}
+	needsKernel(t)
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "writer")
 	if out, err := exec.Command("gcc", "-O1", "-no-pie", "-o", bin, "testdata/writer.c").CombinedOutput(); err != nil {
@@ -142,9 +154,7 @@ func symbolOffset(t *testing.T, path, name string) uint64 {
 }
 
 func TestProbesLoadOnOlderKernels(t *testing.T) {
-	if os.Getenv("AICAPTURE_BPF_INTEGRATION") != "1" {
-		t.Skip("set AICAPTURE_BPF_INTEGRATION=1 to load the probes into the kernel")
-	}
+	needsKernel(t)
 	for _, wait := range []bool{true, false} {
 		var objs bpfObjects
 		if err := loadProbes(&objs, wait); err != nil {
