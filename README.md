@@ -3,7 +3,7 @@
 **See what your AI coding agents do, from the outside.**
 
 aicapture watches agents such as Claude Code, Codex, OpenCode and Crush on your
-Linux machine: how fast their inference APIs answer, what they cost in tokens,
+Linux machine: how fast their inference APIs answer, how many tokens they use,
 and where else they connect. There is no proxy, no certificate to install, and
 no plugin or setting in the agents.
 
@@ -17,21 +17,24 @@ no plugin or setting in the agents.
 - **External traffic**: every destination an agent connects to, including
   through `git`, `npm` or whatever else it starts, with labels such as
   telemetry or code hosting
+- **Sessions and subagents**: which session a request belongs to, and which of
+  its subagents sent it
 - **Live TUI** that keeps everything in memory
-- **Data export** as JSON lines, or to [Langfuse](https://langfuse.com)
+- **Data export** as JSON lines, to [Langfuse](https://langfuse.com), or as
+  [Prometheus](https://prometheus.io) metrics
 - **Honest about gaps**: shows which agents it can't read and why, and counts
   lost data
 
 ## Supported agents
 
-| Agent | Requests and tokens | Connections |
-| --- | --- | --- |
-| Claude Code | yes | yes |
-| Codex | yes | yes |
-| OpenCode | yes | yes |
-| Crush | yes | yes |
-| Aider, Gemini CLI | only if their Python or Node.js uses the system's OpenSSL | yes |
-| [Your own](docs/configuration.md#profiles-and-attribution) | depends on its TLS library | yes |
+| Agent | Requests and tokens | Sessions | Subagents | Connections |
+| --- | --- | --- | --- | --- |
+| Claude Code | yes | yes | yes | yes |
+| Codex | yes | yes | yes | yes |
+| OpenCode | yes | yes | yes | yes |
+| Crush | yes | yes | as sessions of their own | yes |
+| Aider, Gemini CLI | only if their Python or Node.js uses the system's OpenSSL | no | no | yes |
+| [Your own](docs/configuration.md#profiles-and-attribution) | depends on its TLS library | no | no | yes |
 
 A new version of an agent can make its requests unreadable. aicapture then says
 so, and still shows its connections. `aicapture doctor` tells what works on your
@@ -95,6 +98,14 @@ sudo ./aicapture capture | jq -r '[.agent, .model, .ttft_ms, .output_tps] | @tsv
 
 [More about the export and its fields](docs/export.md)
 
+### Monitor
+
+```bash
+sudo ./aicapture prometheus                # http://127.0.0.1:9478/metrics
+```
+
+[The metrics, and how to collect them](docs/prometheus.md)
+
 ### Configure
 
 No config file is needed. To change something, put it in
@@ -125,6 +136,7 @@ flowchart LR
     ai --> tui["TUI"]
     ai --> json["JSON lines"]
     ai --> langfuse["Langfuse"]
+    ai --> prom["Prometheus"]
 ```
 
 eBPF probes in the kernel report what an agent passes to its TLS library, and
@@ -135,9 +147,10 @@ destinations. It only gets copies, and isn't part of the connection.
 
 ## Privacy
 
-Prompts, responses, headers and API keys are never exported or written to disk.
-Records hold metadata only: times, sizes, token counts, models, hosts and process
-names. `tui --capture-payloads` keeps messages in memory while it runs, for the
+Prompts, responses and API keys are never exported or written to disk. Records
+hold metadata only: times, sizes, token counts, models, hosts, process names, and
+the ids that agents give their sessions and subagents. Those ids are the only
+thing taken from headers. `tui --capture-payloads` keeps messages in memory while it runs, for the
 display only. [Details](docs/how-it-works.md#privacy)
 
 ## Limits
@@ -151,6 +164,7 @@ display only. [Details](docs/how-it-works.md#privacy)
 - [How it works](docs/how-it-works.md)
 - [The TUI](docs/tui.md): screens, keys and filters
 - [Exporting data](docs/export.md): flags, JSON fields and metric definitions
+- [Prometheus](docs/prometheus.md): metrics and labels
 - [Configuration](docs/configuration.md): all settings and profiles
 - [Requirements and deployment](docs/deployment.md): systemd, running without root, `doctor`
 - [Troubleshooting](docs/troubleshooting.md)
@@ -162,7 +176,14 @@ display only. [Details](docs/how-it-works.md#privacy)
 go test ./...
 
 # tests that load eBPF programs into the kernel
-sudo AICAPTURE_BPF_INTEGRATION=1 go test ./internal/bundledtls ./internal/flowspy
+sudo AICAPTURE_BPF_INTEGRATION=1 go test ./internal/bundledtls ./internal/flowspy ./internal/privdrop
+
+# the same on other kernels, in virtual machines
+scripts/test-kernels.sh 5.15 6.12
+
+# installed agents against a made-up API, in a private network: subagents,
+# --reset-connections, and the systemd unit
+sudo AICAPTURE_LIVE_TESTS=1 go test ./internal/livetest
 
 # can the latest releases of Claude Code, Codex and OpenCode still be read?
 scripts/check-agents.sh

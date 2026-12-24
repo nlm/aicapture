@@ -48,9 +48,18 @@ aicapture did. Below the table is the selected agent at a glance.
 ### One agent
 
 `Enter` on an agent opens its own page: speed over time, models, destinations
-and latest requests. `r` and `t` lead to its requests and its traffic.
+and latest requests. `r` and `t` lead to its requests and its traffic, and `s` to
+its sessions.
 
 ![The page of one agent](images/agent.png)
+
+### Sessions
+
+`s` on an agent's page lists its sessions, with their subagents below them. A
+session's numbers include those of its subagents. `Enter` shows the requests of
+the selected one.
+
+![The sessions of an agent](images/sessions.png)
 
 ### Requests
 
@@ -102,7 +111,8 @@ marked `incomplete` and left out of averages. `~` marks estimated tokens.
 
 The filter and the time window apply to every screen. A filter is one or more
 words that must all match, for example `claude github`; `agent:claude` matches
-only that agent.
+only that agent, and `session:` or `subagent:` with an id only that one's
+requests.
 
 | Key | Action |
 | --- | --- |
@@ -114,7 +124,7 @@ only that agent.
 | `s`, `S` | Sort by the next column, reverse |
 | `w` | Time window: `15m`, `1h`, `24h` |
 | `p` | Pause the display; the capture goes on |
-| `r`, `t` | On an agent: its requests, its traffic |
+| `r`, `t`, `s` | On an agent: its requests, its traffic, its sessions |
 | `e` | Requests: errors only |
 | `n`, `p`, `v` | On a request: next, previous, raw data |
 | `g` | Traffic: group differently |

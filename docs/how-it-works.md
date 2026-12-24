@@ -280,6 +280,21 @@ Requests and connections differ in scope. The traffic collector only watches
 profiled agents. `ecapture tls` sees every program that uses the system's
 OpenSSL, so requests of other programs can show up with an empty `agent`.
 
+### Sessions and subagents
+
+Agents tell their API which session a request belongs to. aicapture reads these
+ids from a few headers, and ignores all others:
+
+| Agent | Session | Subagent |
+| --- | --- | --- |
+| Claude Code | `x-claude-code-session-id` | `x-claude-code-agent-id`, `x-claude-code-parent-agent-id`, `x-claude-code-agent-type` |
+| Codex | `session-id` | `thread-id`, `x-codex-parent-thread-id`, `x-openai-subagent` |
+| OpenCode | `x-opencode-session-id`, `x-session-affinity` | `x-opencode-parent-session-id`, `x-parent-session-id` |
+| Crush | `x-session-id`, `x-session-affinity` | none |
+
+Over WebSockets, Codex sends them in the `client_metadata` of each message
+instead. Values that don't look like an id are dropped.
+
 ## Knowing what can't be seen
 
 A gap that nobody mentions looks like an agent that does nothing. So aicapture
@@ -315,24 +330,28 @@ flowchart LR
     choice -->|"aicapture capture"| queue["<b>Queue</b><br/>in memory, limited"]
     queue --> stdout["JSON lines<br/>on stdout"]
     queue --> batches["Batches to Langfuse<br/>retried for 15 minutes"]
+    choice -->|"aicapture prometheus"| totals["<b>Totals</b><br/>in memory"]
+    totals --> scrape["HTTP, /metrics"]
 ```
 
 aicapture stores nothing on disk. A slow reader never slows down the capture:
 when the queue is full, records are dropped and counted, and the count is
 reported. Langfuse gets requests only; connections and events go to JSON lines.
+Prometheus gets totals, without ids of sessions and without host names.
 
 ## Privacy
 
-- **Not exported, ever:** prompts, responses, headers, cookies, API keys, and
-  the paths of requests that aren't inference requests. The path of a request
+- **Not exported, ever:** prompts, responses, cookies, API keys, any header
+  except the [ids of sessions and subagents](#sessions-and-subagents), and the
+  paths of requests that aren't inference requests. The path of a request
   that is answered like one is named in a warning, without ids and query.
 - **Exported:** metadata, such as times, sizes, token counts, status and error
-  texts, the model, the endpoint, process names, addresses and host names. The
-  complete list is in [Exporting data](export.md#jsonl-schemas).
+  texts, the model, the endpoint, process names, addresses, host names, and the
+  ids of sessions and subagents. The complete list is in [Exporting data](export.md#jsonl-schemas).
 - **In memory:** to find the model, the tokens and errors, requests and
   responses are held while they run, and then discarded. Only
   `tui --capture-payloads` keeps their bodies for the display, up to 64 MiB, and
-  only until it ends. Headers are never kept.
+  only until it ends. Headers are never kept, except for those ids.
 - Langfuse keys are read only from the environment.
 
 aicapture itself needs root or strong capabilities, because it can read what

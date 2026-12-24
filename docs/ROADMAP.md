@@ -19,7 +19,7 @@ it would abort the answer.
   exports. Today one process does both, so a bug in a parser still gets
   [the remaining capabilities](deployment.md#giving-up-root).
 - **Attach without perf events**: `uprobe_multi` links (Linux 6.6) may not need
-  `CAP_SYS_ADMIN` on Ubuntu and Debian. eCapture would still need it.
+  `CAP_SYS_ADMIN`. eCapture would still need it.
 
 ## Deferred minors
 
@@ -37,9 +37,6 @@ it would abort the answer.
   not decrypted and do not produce inference metrics.
 - **Seeding coverage**: already-open sockets are seeded from `/proc` for scoped
   host PIDs; consider additional seed sources for long-lived sockets.
-- **Compatibility matrix**: validate CO-RE object layouts and socket tracing
-  across more kernel versions around the pre-6.3 `iov_iter` split and record a
-  supported kernel matrix.
 
 ## Out-of-scope futures
 

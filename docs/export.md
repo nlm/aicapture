@@ -77,7 +77,9 @@ resolution.
   `<host>/api/public/ingestion` using HTTP basic auth from
   `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY`, and the
   host from `--langfuse-host` / `LANGFUSE_HOST` / `[langfuse] host`. The agent
-  name is included in trace metadata (`agent`) and generation metadata. Its
+  name is included in trace metadata (`agent`) and generation metadata, and so are
+  the subagent's id and type. Requests of one session are grouped as a Langfuse
+  session. Its
   state stays in memory. During an outage each batch is retried for up to 15
   minutes while up to 10,000 further requests wait in memory. Requests that are
   given up, don't fit, or are rejected by Langfuse are counted on stderr.
@@ -107,6 +109,10 @@ Fields that aren't known are null or empty. See
   "pid": 1234,
   "process": "claude",
   "agent": "claude",
+  "session_id": "4c1f7a52-0b5e-4c55-9d7e-1f2a3b4c5d6e",
+  "subagent_id": "a480d494e25a2b370",
+  "parent_subagent_id": "",
+  "subagent_type": "Explore",
   "stream": true,
   "has_reasoning": false,
   "status": 200,
@@ -136,6 +142,13 @@ Fields that aren't known are null or empty. See
   "stop_reason": "end_turn"
 }
 ```
+
+`session_id` is the agent's own id of the session, and `subagent_id` that of the
+subagent that sent the request; it is empty for the main agent.
+`parent_subagent_id` is set if a subagent was started by another one, and
+`subagent_type` if the agent names it. Claude Code only does that with
+Anthropic's own API. Crush gives each subagent a session of its own, without
+telling which one started it.
 
 ### Traffic
 

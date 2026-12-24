@@ -7,7 +7,7 @@
   `ecapture_bin`) with pcapng text-source support and `--text-raw` output:
   `ecapture <module> --model text --text-source pcapng --text-raw`.
   The `tls`, `gotls`, and `gnutls` modules are supported for v1.
-- Capture privileges: run `capture` or `tui` as root, or grant the service
+- Capture privileges: run `capture`, `tui` or `prometheus` as root, or grant the service
   [the capabilities below](#ambient-capabilities-non-root) (kernel 5.8+).
 - Built-in probes for Claude Code, OpenCode and Codex: x86-64 and Linux 5.17 or
   newer. Elsewhere the rest works without them.
@@ -36,13 +36,15 @@ caught before startup. Use `capture --mode traffic` to stream the traffic audit
 JSONL sink, or run `aicapture tui` interactively for live inference and
 traffic views.
 
+For [Prometheus](prometheus.md), use `aicapture prometheus` in `ExecStart`.
+
 To run as root instead, remove `User=`, `Group=`, and `AmbientCapabilities=` from
 the unit and point `--config` at the root default
 (`/etc/aicapture/config.toml`).
 
 ## Giving up root
 
-Started as root, `capture` and `tui` first read their settings and then start
+Started as root, `capture`, `tui` and `prometheus` first read their settings and then start
 themselves again as the user `nobody`, before they look at any traffic. eCapture
 runs the same way. What they keep are the capabilities below, because agents
 that start later need new probes. So if captured data ever exploited a bug in
@@ -57,7 +59,7 @@ aicapture, it would
   eBPF programs.
 
 That last point is a real limit. eBPF is powerful, above all together with
-`CAP_SYS_ADMIN`, so this makes an attack much harder, but isn't a complete
+`CAP_SYS_ADMIN`, which only `--mode traffic` gives up, so this makes an attack much harder, but isn't a complete
 sandbox.
 
 `--keep-root`, or `keep_root = true`, turns it off. That is needed if eCapture or
@@ -70,12 +72,11 @@ To run as a dedicated unprivileged `aicapture` user, grant capabilities on the
 systemd unit:
 
 ```ini
-AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_SYS_PTRACE CAP_NET_ADMIN CAP_DAC_READ_SEARCH
+AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_SYS_PTRACE CAP_NET_ADMIN CAP_DAC_READ_SEARCH CAP_SYS_ADMIN
 ```
 
-Add `CAP_SYS_ADMIN` if `sysctl kernel.perf_event_paranoid` shows more than 2, as
-on Ubuntu and Debian: there, only that lets a program attach probes. Without
-`CAP_DAC_READ_SEARCH` the traffic collector can't start where only root can read
+`CAP_SYS_ADMIN` is for attaching probes to agents, for which Linux accepts
+nothing less. `--mode traffic` works without it. Without `CAP_DAC_READ_SEARCH` the traffic collector can't start where only root can read
 `/sys/kernel/tracing`. `doctor` checks both.
 
 Ambient capabilities are inherited by child `ecapture` processes. Setting file
