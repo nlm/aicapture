@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"slices"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -17,9 +18,11 @@ const nobody = 65534
 // anymore, and an error if root can't be given up, in which case nothing has
 // changed.
 //
+// With attach, it keeps the right to attach probes to programs, if root has it.
+//
 // Privileges belong to threads, and Go programs have many. Starting again is
 // what makes sure that none of them keeps more.
-func Drop(args []string) error {
+func Drop(args []string, attach bool) error {
 	if os.Geteuid() != 0 {
 		return nil
 	}
@@ -34,7 +37,7 @@ func Drop(args []string) error {
 	go func() {
 		// Without an unlock the thread ends with this function.
 		runtime.LockOSThread()
-		if err := dropThread(); err != nil {
+		if err := dropThread(attach); err != nil {
 			failed <- err
 			return
 		}
@@ -43,11 +46,15 @@ func Drop(args []string) error {
 	return <-failed
 }
 
-func dropThread() error {
+func dropThread(attach bool) error {
 	header := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
 	var have, keep [2]unix.CapUserData
 	if err := unix.Capget(&header, &have[0]); err != nil {
 		return fmt.Errorf("read capabilities: %w", err)
+	}
+	needed := needed
+	if attach && have[0].Permitted&(1<<sysAdmin) != 0 {
+		needed = append(slices.Clip(needed), sysAdmin)
 	}
 	for _, c := range needed {
 		word, bit := c/32, uint32(1)<<(c%32)

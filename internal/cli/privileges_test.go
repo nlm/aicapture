@@ -12,7 +12,7 @@ import (
 
 // TestMain keeps the tests from starting themselves again as nobody.
 func TestMain(m *testing.M) {
-	dropRoot = func([]string) error { return nil }
+	dropRoot = func([]string, bool) error { return nil }
 	os.Exit(m.Run())
 }
 
@@ -22,21 +22,27 @@ func TestRootIsGivenUpUnlessAskedNotTo(t *testing.T) {
 	var calls [][]string
 	old := dropRoot
 	defer func() { dropRoot = old }()
-	dropRoot = func(args []string) error {
-		calls = append(calls, args[1:])
+	attaches := false
+	dropRoot = func(args []string, attach bool) error {
+		calls, attaches = append(calls, args[1:]), attach
 		return errors.New("no way")
 	}
 	var stderr bytes.Buffer
 	// The new process isn't root, and would look for its settings elsewhere.
-	warning := giveUpRoot(config.Config{}, "tui", "", []string{"--since", "1h"}, &stderr)
+	warning := giveUpRoot(config.Config{}, "tui", "all", "", []string{"--since", "1h"}, &stderr)
 	if want := "tui --config " + path + " --since 1h"; len(calls) != 1 || strings.Join(calls[0], " ") != want {
 		t.Fatalf("started again with %q, want %q", calls, want)
 	}
 	if !strings.Contains(warning, "no way") || !strings.Contains(stderr.String(), warning) {
 		t.Errorf("warning %q, printed %q", warning, stderr.String())
 	}
-	if warning := giveUpRoot(config.Config{KeepRoot: true}, "tui", "", nil, &stderr); warning != "" || len(calls) != 1 {
+	if warning := giveUpRoot(config.Config{KeepRoot: true}, "tui", "all", "", nil, &stderr); warning != "" || len(calls) != 1 {
 		t.Errorf("not asked to: %q, %q", warning, calls)
+	}
+	for mode, want := range map[string]bool{captureModeAll: true, captureModeInference: true, captureModeTraffic: false} {
+		if giveUpRoot(config.Config{}, "capture", mode, "", nil, &stderr); attaches != want {
+			t.Errorf("mode %s: keeps the right to attach probes: %v", mode, attaches)
+		}
 	}
 }
 

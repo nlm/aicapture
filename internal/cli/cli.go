@@ -308,7 +308,7 @@ func runTUICmd(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	applyTUIOverrides(&cfg, parsed)
-	rootWarning := giveUpRoot(cfg, "tui", parsed.configPath, args, stderr)
+	rootWarning := giveUpRoot(cfg, "tui", parsed.mode, parsed.configPath, args, stderr)
 	mode := parsed.mode
 	since := parsed.since
 	liveStore := live.New(live.Options{MaxAge: 24 * time.Hour})

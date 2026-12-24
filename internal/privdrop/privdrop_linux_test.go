@@ -20,18 +20,43 @@ func TestDrop(t *testing.T) {
 		t.Skip("needs root")
 	}
 	if os.Getenv("PRIVDROP_TEST_DIR") != "" {
-		t.Fatalf("still root: %v", Drop(os.Args))
+		t.Fatalf("still root: %v", Drop(os.Args, os.Getenv("PRIVDROP_TEST_ATTACH") != ""))
 	}
-	dir := t.TempDir()
-	secret := filepath.Join(dir, "root-only")
-	if err := os.WriteFile(secret, []byte("agent"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestDrop$|^TestDropped$", "-test.v")
-	cmd.Env = append(os.Environ(), "PRIVDROP_TEST_DIR="+dir)
-	out, err := cmd.CombinedOutput()
-	if err != nil || !strings.Contains(string(out), "--- PASS: TestDropped") {
-		t.Fatalf("%v\n%s", err, out)
+	const all, noAdmin = "000000c000281004", "000000c000081004"
+	for _, c := range []struct {
+		name, attach string
+		without      uintptr // a capability that root doesn't have, as in containers
+		caps         string
+	}{
+		{"attaching probes", "1", 0, all},
+		{"only watching connections", "", 0, noAdmin},
+		{"root without CAP_SYS_ADMIN", "1", sysAdmin, noAdmin},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "root-only"), []byte("agent"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(os.Args[0], "-test.run=^TestDrop$|^TestDropped$", "-test.v")
+			cmd.Env = append(os.Environ(), "PRIVDROP_TEST_DIR="+dir, "PRIVDROP_TEST_ATTACH="+c.attach, "PRIVDROP_TEST_CAPS="+c.caps)
+			var out []byte
+			var err error
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				runtime.LockOSThread() // and never use it for anything else
+				if c.without != 0 {
+					if err = unix.Prctl(unix.PR_CAPBSET_DROP, c.without, 0, 0, 0); err != nil {
+						return
+					}
+				}
+				out, err = cmd.CombinedOutput()
+			}()
+			<-done
+			if err != nil || !strings.Contains(string(out), "--- PASS: TestDropped") {
+				t.Fatalf("%v\n%s", err, out)
+			}
+		})
 	}
 }
 
@@ -40,7 +65,7 @@ func TestDropped(t *testing.T) {
 	if dir == "" || os.Geteuid() == 0 {
 		t.Skip("run by TestDrop")
 	}
-	if err := Drop(os.Args); err != nil {
+	if err := Drop(os.Args, true); err != nil {
 		t.Errorf("dropping again: %v", err)
 	}
 	status, err := os.ReadFile("/proc/self/status")
@@ -48,7 +73,7 @@ func TestDropped(t *testing.T) {
 		t.Fatal(err)
 	}
 	fields := strings.Join(strings.Fields(string(status)), " ")
-	const caps = "000000c000281004"
+	caps := os.Getenv("PRIVDROP_TEST_CAPS")
 	for _, want := range []string{
 		"Uid: 65534 65534 65534 65534", "Gid: 65534 65534 65534 65534", "Groups: NStgid", "NoNewPrivs: 1", "Seccomp: 2",
 		"CapPrm: " + caps, "CapEff: " + caps, "CapBnd: " + caps, "CapAmb: " + caps,
@@ -78,7 +103,7 @@ func TestDropped(t *testing.T) {
 			t.Errorf("%s: %v", name, errno)
 		}
 	}
-	if err := attachProbe(); err != nil {
+	if err := attachProbe(); err != nil && caps == "000000c000281004" {
 		t.Errorf("attach a probe: %v", err)
 	}
 	// eCapture is a child process and needs the same.

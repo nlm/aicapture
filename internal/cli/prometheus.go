@@ -60,7 +60,7 @@ func runPrometheusCmd(args []string, stderr io.Writer) int {
 	if err != nil {
 		return fail(err)
 	}
-	giveUpRoot(cfg, "prometheus", *configPath, args, stderr)
+	giveUpRoot(cfg, "prometheus", *mode, *configPath, args, stderr)
 	matcher := profiles.NewMatcher(set, profiles.ProcFS{})
 	listener, err := net.Listen("tcp", *listen)
 	if err != nil {

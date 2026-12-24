@@ -190,7 +190,7 @@ func runCaptureCmd(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "aicapture capture: %v\n", err)
 		return 1
 	}
-	giveUpRoot(cfg, "capture", *configPath, args, stderr)
+	giveUpRoot(cfg, "capture", mode, *configPath, args, stderr)
 	matcher := profiles.NewMatcher(set, profiles.ProcFS{})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
